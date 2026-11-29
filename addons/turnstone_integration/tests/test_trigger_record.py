@@ -35,7 +35,7 @@ import logging
 from unittest.mock import patch
 
 from odoo.exceptions import AccessError
-from odoo.tests import TransactionCase, tagged
+from odoo.tests import TransactionCase, new_test_user, tagged
 
 from odoo.addons.turnstone_integration.models.turnstone_trigger_record import (
     MAX_RUNS_PER_TRANSACTION,
@@ -64,6 +64,23 @@ def _raise_for(rule):
     return matches
 
 
+def _raise_identity_for(rule, adapter_class):
+    """An `_is_automation_uid()` replacement that raises for `rule` only.
+
+    The same per-rule shape as `_raise_for()`, for the automation-identity check:
+    an identity configuration is validated on save and evaluated later, so a
+    broken one shows up as a raise at dispatch time, not at save time.
+    """
+    original = adapter_class._is_automation_uid
+
+    def is_automation_uid(self, candidate):
+        if candidate.id != rule.id:
+            return original(self, candidate)
+        raise ValueError("the automation identity cannot be resolved")
+
+    return is_automation_uid
+
+
 class RecordTriggerCase(TransactionCase):
     """Fixtures: a rule that watches partners, and helpers to make records.
 
@@ -88,6 +105,23 @@ class RecordTriggerCase(TransactionCase):
             "kind": "interactive",
         })
         cls.partner_model = cls.env["ir.model"]._get(PARTNER)
+        # The identity the automation runs as, deliberately NOT the user these
+        # tests write as. A `fixed_user` rule pins the identity the agent writes
+        # back as, so that same user's own write must not re-fire it — see
+        # `TestAutomationIdentity`. Production gives a rule a service identity
+        # (or the installation-wide `automation_user_id`) for exactly this
+        # reason, and the fixture has to as well: a rule whose run-as user is
+        # the person typing would make every case below assert the refusal path
+        # by accident instead of the firing path it means to test.
+        #
+        # `group_partner_manager` because the agent really does write partners
+        # through the MCP tool path, and `base.group_user` alone has read-only
+        # access to `res.partner`.
+        cls.run_as = new_test_user(
+            cls.env, login="record-adapter-run-as",
+            groups="base.group_user,turnstone_integration.group_turnstone_user,"
+                   "base.group_partner_manager",
+        )
 
     def setUp(self):
         super().setUp()
@@ -115,7 +149,7 @@ class RecordTriggerCase(TransactionCase):
             "target_model_id": self.partner_model.id,
             "prompt_template": "Greet {{ name }}.",
             "run_as": "fixed_user",
-            "run_as_user_id": self.env.user.id,
+            "run_as_user_id": self.run_as.id,
         }
         defaults.update(vals)
         rule = self.env["turnstone.automation"].create(defaults)
@@ -480,7 +514,7 @@ The rule needs an agent of *its* company: `_check_company` refuses a rule
             "target_model_id": self.partner_model.id,
             "prompt_template": "Greet {{ name }}.",
             "run_as": "fixed_user",
-            "run_as_user_id": self.env.user.id,
+            "run_as_user_id": self.run_as.id,
         })
         self.env["turnstone.trigger.record"]._refresh_watch_list()
 
@@ -684,4 +718,269 @@ class TestHookSafety(RecordTriggerCase):
 
         rule = self._rule()
         self._partner()
+        self.assertEqual(len(self._runs(rule)), 1)
+
+
+@tagged("post_install", "-at_install")
+class TestAutomationIdentity(RecordTriggerCase):
+    """The loop that closes: the automation's own write must not re-fire its rule.
+
+    A `record_write` rule on a model the agent maintains would otherwise be a
+    feedback loop with no bound: the drain launches the agent as the rule's
+    run-as user, the agent writes through the MCP allowlist as that user, the
+    write is a fresh event in a fresh transaction (new write token, new
+    idempotency key), and the rule fires again. Every iteration is its own
+    transaction, so the per-transaction bound never sees it.
+
+    The wall is the writer's identity, the same rule set #5753's chatter adapter
+    applies to message authors: the rule's `run_as_user_id` when it pins a user,
+    and the installation-wide `turnstone_integration.automation_user_id`.
+
+    Every case here needs BOTH sides. A test that only proves the refusal would
+    pass against an adapter that refuses everything; a test that only proves the
+    firing would pass against the adapter that has no wall at all.
+    """
+
+    def setUp(self):
+        super().setUp()
+        # The parameter is cached in `cr.cache`, which a `TransactionCase` keeps
+        # across cases — so a value set by one case would silently be in force in
+        # the next. `_forget_transaction_state()` in the base class clears it.
+        self.env["ir.config_parameter"].sudo().set_param(
+            "turnstone_integration.automation_user_id", "",
+        )
+        self.env["turnstone.trigger.record"]._forget_transaction_state()
+
+    def _write_rule(self, **vals):
+        """A `record_write` rule — the trigger a maintained model re-fires."""
+        return self._rule(trigger_type="record_write", **vals)
+
+    # -- the refusal, and the control beside it -----------------------------
+
+    def test_the_run_as_users_own_write_queues_no_run(self):
+        """The loop: the agent writes as the run-as user, and nothing fires."""
+        rule = self._write_rule()
+        partner = self._partner()
+        self.assertEqual(len(self._runs(rule)), 0, "a write rule ignores a create")
+
+        # The agent's write: the same user the rule runs as.
+        partner.with_user(self.run_as).write({"phone": "+1 555 0200"})
+
+        self.assertEqual(
+            len(self._runs(rule)), 0,
+            "a write by the rule's own run-as user is the automation's own work "
+            "coming back around; queueing it would close the loop",
+        )
+
+    def test_another_users_write_still_queues_exactly_one_run(self):
+        """The control: the same rule, the same record, a different writer."""
+        rule = self._write_rule()
+        partner = self._partner()
+        self.assertEqual(len(self._runs(rule)), 0)
+
+        partner.write({"phone": "+1 555 0201"})
+
+        self.assertEqual(
+            len(self._runs(rule)), 1,
+            "the wall must not swallow a real event — a customer's or a clerk's "
+            "write is what the rule exists for",
+        )
+
+    def test_the_automation_users_write_queues_no_run(self):
+        """The installation-wide identity: `run_as = automation_user`."""
+        automation_user = new_test_user(
+            self.env, login="record-adapter-automation",
+            groups="base.group_user,turnstone_integration.group_turnstone_user,"
+                   "base.group_partner_manager",
+        )
+        self.env["ir.config_parameter"].sudo().set_param(
+            "turnstone_integration.automation_user_id", str(automation_user.id),
+        )
+        self.env["turnstone.trigger.record"]._forget_transaction_state()
+        rule = self._write_rule(
+            run_as="automation_user", run_as_user_id=False,
+        )
+        partner = self._partner()
+        self.assertEqual(len(self._runs(rule)), 0)
+
+        partner.with_user(automation_user).write({"phone": "+1 555 0202"})
+
+        self.assertEqual(
+            len(self._runs(rule)), 0,
+            "the configured automation identity's own write is the loop; the "
+            "global parameter is the second wall, and it applies even when the "
+            "rule does not pin that user",
+        )
+
+    def test_the_global_identity_refuses_a_fixed_user_rule_too(self):
+        """The two walls are independent: a `fixed_user` rule that runs as the
+        global automation user is refused by the global check.
+
+        Production reaches this shape when an administrator pins the service
+        identity on the rule *and* declares it as the installation's automation
+        user — the two configurations agreeing, which is what a deployment wants.
+        """
+        automation_user = new_test_user(
+            self.env, login="record-adapter-global",
+            groups="base.group_user,turnstone_integration.group_turnstone_user,"
+                   "base.group_partner_manager",
+        )
+        self.env["ir.config_parameter"].sudo().set_param(
+            "turnstone_integration.automation_user_id", str(automation_user.id),
+        )
+        self.env["turnstone.trigger.record"]._forget_transaction_state()
+        rule = self._write_rule(run_as_user_id=automation_user.id)
+        partner = self._partner()
+
+        partner.with_user(automation_user).write({"phone": "+1 555 0203"})
+
+        self.assertEqual(len(self._runs(rule)), 0)
+
+    def test_the_global_identity_does_not_refuse_an_unrelated_writer(self):
+        """The control for the global wall: it must not refuse everybody."""
+        automation_user = new_test_user(
+            self.env, login="record-adapter-global-control",
+            groups="base.group_user,turnstone_integration.group_turnstone_user,"
+                   "base.group_partner_manager",
+        )
+        self.env["ir.config_parameter"].sudo().set_param(
+            "turnstone_integration.automation_user_id", str(automation_user.id),
+        )
+        self.env["turnstone.trigger.record"]._forget_transaction_state()
+        rule = self._write_rule(run_as_user_id=automation_user.id)
+        partner = self._partner()
+
+        partner.write({"phone": "+1 555 0204"})
+
+        self.assertEqual(len(self._runs(rule)), 1)
+
+    # -- the refusal has to be debuggable --------------------------------
+
+    def test_the_refusal_is_logged_with_the_rule_and_the_record(self):
+        """Criterion 2: a silent refusal is indistinguishable from a bug."""
+        rule = self._write_rule()
+        partner = self._partner()
+
+        with self.assertLogs(
+            "odoo.addons.turnstone_integration.models.turnstone_trigger_record",
+            level=logging.INFO,
+        ) as captured:
+            partner.with_user(self.run_as).write({"phone": "+1 555 0205"})
+
+        refusals = [line for line in captured.output if "refused" in line]
+        self.assertTrue(
+            refusals,
+            "the refusal must be logged, or an administrator cannot tell a "
+            "suppressed loop from a rule that never fired: %s" % captured.output,
+        )
+        line = refusals[0]
+        self.assertIn(rule.name, line, "the log must name the rule")
+        self.assertIn(
+            str(partner.id), line,
+            "and the record, so the event can be found in the database",
+        )
+        self.assertIn(PARTNER, line)
+
+    # -- a broken identity must not take the other rules down -------------
+
+    def test_one_broken_identity_does_not_stop_another_rule(self):
+        """Criterion 3: the check is per rule, in its own guard.
+
+        The break is simulated at the seam that can actually break: an identity
+        configuration is validated on save but *evaluated* later, against tables
+        another module or a concurrent transaction may have changed under it. So
+        `_is_automation_uid()` is made to raise for one rule — the same shape as
+        `_raise_for()` for a broken domain, and it keeps the other rule real,
+        which is what "one broken rule must not disable the rest" needs.
+        """
+        broken = self._write_rule(suffix="broken", name="Broken identity rule")
+        working = self._write_rule(suffix="working", name="Working identity rule")
+        partner = self._partner()
+        self.assertEqual(len(self._runs(broken)), 0)
+        self.assertEqual(len(self._runs(working)), 0)
+        adapter_class = type(self.env["turnstone.trigger.record"])
+
+        with patch.object(
+            adapter_class, "_is_automation_uid",
+            _raise_identity_for(broken, adapter_class),
+        ):
+            partner.write({"phone": "+1 555 0206"})
+
+        self.assertEqual(
+            len(self._runs(broken)), 0,
+            "the rule whose identity could not be evaluated skips its event",
+        )
+        self.assertEqual(
+            len(self._runs(working)), 1,
+            "one rule's broken identity configuration must not stop the rule "
+            "beside it from firing",
+        )
+
+    def test_a_broken_identity_does_not_break_the_save(self):
+        """The caller's write must succeed whatever the identity check does."""
+        rule = self._write_rule()
+        partner = self._partner()
+        adapter_class = type(self.env["turnstone.trigger.record"])
+        with patch.object(
+            adapter_class, "_is_automation_uid",
+            side_effect=ValueError("a broken identity lookup"),
+        ):
+            partner.write({"phone": "+1 555 0207"})
+
+        self.assertEqual(partner.phone, "+1 555 0207", "the write went through")
+        self.assertEqual(
+            len(self._runs(rule)), 0,
+            "the event is dropped rather than fired on an unknown identity — "
+            "refusing is the safe side of a loop",
+        )
+
+    # -- the hot path stays cheap -----------------------------------------
+
+    def test_the_parameter_is_read_once_per_transaction(self):
+        """Criterion 4: not one `ir.config_parameter` query per record per rule.
+
+        Asserted on the cache, which is the mechanism: the first read fills
+        `cr.cache`, and a second read must not go to the database even when the
+        stored parameter has changed underneath it. A query count would also
+        count the create's own ORM work and would not prove *which* read was
+        avoided.
+        """
+        adapter = self.env["turnstone.trigger.record"]
+        adapter._forget_transaction_state()
+        first = adapter._automation_uid()
+        self.assertIsNone(first, "the fixture starts with no automation user")
+
+        # Change the parameter behind the cache's back. A cached read must still
+        # return the old value: that is what "once per transaction" means.
+        automation_user = new_test_user(
+            self.env, login="record-adapter-cache",
+            groups="base.group_user,turnstone_integration.group_turnstone_user,"
+                   "base.group_partner_manager",
+        )
+        self.env["ir.config_parameter"].sudo().set_param(
+            "turnstone_integration.automation_user_id", str(automation_user.id),
+        )
+        self.assertIsNone(
+            adapter._automation_uid(),
+            "the identity is cached per transaction, so a second read must not "
+            "hit the database — one `get_param` per event per rule is the cost "
+            "this cache exists to avoid",
+        )
+
+        adapter._forget_transaction_state()
+        self.assertEqual(
+            adapter._automation_uid(), automation_user.id,
+            "and a fresh transaction sees the new value",
+        )
+
+    def test_a_plain_write_still_queues_a_run(self):
+        """The control for the whole class: the wall is not refusing everything.
+
+        Without this, a `record_write` rule that never fired at all would pass
+        every refusal case above.
+        """
+        rule = self._write_rule()
+        partner = self._partner()
+        self.assertEqual(len(self._runs(rule)), 0)
+        partner.write({"phone": "+1 555 0288"})
         self.assertEqual(len(self._runs(rule)), 1)

@@ -827,6 +827,11 @@ class TestHookPlacement(ChatterTriggerCase):
         Reading `.origin` of whatever is found is what makes the two wrap rather
         than replace each other — and a record rule must keep firing after this
         module's import.
+
+        The rule runs as a *different* user from the one writing here: since
+        OTI-5811 the record adapter refuses an event whose writer is the rule's
+        own `run_as_user_id`, which is the loop this case must not accidentally
+        walk into. The run-as identity is a service user in production too.
         """
         record_rule = self.env["turnstone.automation"].create({
             "name": "Record rule beside a chatter rule",
@@ -836,7 +841,7 @@ class TestHookPlacement(ChatterTriggerCase):
             "target_model_id": self.partner_model.id,
             "prompt_template": "Greet {{ name }}.",
             "run_as": "fixed_user",
-            "run_as_user_id": self.env.user.id,
+            "run_as_user_id": self.internal_user.id,
         })
         self.env["turnstone.trigger.record"]._refresh_watch_list()
 
