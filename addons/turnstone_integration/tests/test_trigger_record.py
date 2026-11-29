@@ -472,6 +472,134 @@ class TestWriteSemantics(RecordTriggerCase):
 
 
 @tagged("post_install", "-at_install")
+class TestCreateThenWriteIsOneEvent(RecordTriggerCase):
+    """OTI-5812: a create and the writes after it are one event, not two.
+
+    `create()` then `write()` on the new row is the ordinary shape of an Odoo
+    flow — a default computed after the insert, a wizard finishing the job — and
+    the agent must look at the record once, in its final state. Before this, the
+    create keyed `create:<model>,<id>` and the write keyed
+    `write:<model>,<id>:<token>`; the two could never collide, so one business
+    operation opened two `queued` runs and the drain launched two sessions. That
+    is the "the agent answered twice" an administrator reports.
+
+    Every case has its control beside it: a fix that simply suppressed writes
+    after any create would pass the first case and break the rest.
+    """
+
+    def test_a_create_then_a_write_queues_one_run(self):
+        """The ticket's symptom, on a `record_create_or_write` rule."""
+        rule = self._rule(trigger_type="record_create_or_write")
+        partner = self._partner()
+        partner.write({"function": "Mathematician"})
+
+        self.assertEqual(
+            len(self._runs(rule)), 1,
+            "a create and the write that follows it in one transaction are one "
+            "business operation: two runs here are two agent sessions for one "
+            "event",
+        )
+
+    def test_a_create_then_several_writes_queues_one_run(self):
+        """Three writes after the create are still the create's one event."""
+        rule = self._rule(trigger_type="record_create_or_write")
+        partner = self._partner()
+        partner.write({"phone": "+1 555 0211"})
+        partner.write({"function": "Mathematician"})
+        partner.write({"comment": "Filled in after the insert."})
+
+        self.assertEqual(len(self._runs(rule)), 1)
+
+    def test_the_one_run_is_the_creates_run(self):
+        """Not just "one run": it is the run the create opened, still queued."""
+        rule = self._rule(trigger_type="record_create_or_write")
+        partner = self._partner()
+        partner.write({"function": "Mathematician"})
+
+        run = self._runs(rule)
+        self.assertEqual(len(run), 1)
+        self.assertEqual(
+            run.idempotency_key, "create:%s,%s" % (PARTNER, partner.id),
+            "the surviving run must be the create's — the write folds into it, "
+            "so the website adapter's redelivery collapse keeps working",
+        )
+        self.assertEqual(run.state, "queued")
+
+    def test_the_same_record_created_in_a_later_transaction_queues_again(self):
+        """The control: the pending set is per transaction, not per record.
+
+        Driven without a second cursor, which a `TransactionCase` cannot honestly
+        fake: the create's entry is dropped from `cr.cache` exactly as a
+        transaction end drops it, then the same record is written. The write must
+        then be its own event with its own key — a fix keyed on the record rather
+        than on this transaction would fail here.
+        """
+        rule = self._rule(trigger_type="record_create_or_write")
+        partner = self._partner()
+        self.assertEqual(len(self._runs(rule)), 1, "the create fired")
+
+        # What the end of a transaction does to the adapter's bookkeeping.
+        self.env["turnstone.trigger.record"]._forget_transaction_state()
+
+        partner.write({"function": "Now"})
+
+        runs = self._runs(rule)
+        self.assertEqual(
+            len(runs), 2,
+            "a write in a later transaction is a genuinely separate event: the "
+            "pending set lives in cr.cache and a new transaction starts empty",
+        )
+        self.assertNotEqual(
+            runs[0].idempotency_key, runs[1].idempotency_key,
+            "two events must not share a key, or the second would have been "
+            "answered with the first run instead of queueing",
+        )
+
+    def test_a_pure_write_is_still_its_own_event(self):
+        """The other control: no create, so nothing to fold into."""
+        rule = self._rule(trigger_type="record_write")
+        partner = self._partner()
+        partner.write({"function": "Mathematician"})
+
+        runs = self._runs(rule)
+        self.assertEqual(len(runs), 1)
+        self.assertTrue(
+            runs.idempotency_key.startswith("write:%s,%s:" % (PARTNER, partner.id)),
+            "a pure write keeps the per-transaction write token, so the next "
+            "transaction's write is a new event rather than a collision",
+        )
+
+    def test_another_rule_still_hears_the_write_as_its_own_event(self):
+        """The pending set is keyed per rule, so a second rule does not borrow it.
+
+        A rule added to the model after the create — its own run was never opened,
+        so it must not be suppressed by a create that was not its event.
+        """
+        create_rule = self._rule(
+            trigger_type="record_create_or_write", suffix="creator",
+        )
+        partner = self._partner()
+        self.assertEqual(len(self._runs(create_rule)), 1)
+
+        # A second rule on the same model, created after the record existed.
+        write_rule = self._rule(
+            trigger_type="record_write", suffix="late",
+            target_domain="[('function', '=', 'Latecomer')]",
+        )
+        partner.write({"function": "Latecomer"})
+
+        self.assertEqual(
+            len(self._runs(create_rule)), 1,
+            "the create rule still has exactly the run its create opened",
+        )
+        self.assertEqual(
+            len(self._runs(write_rule)), 1,
+            "the later rule's first event is this write; borrowing the create "
+            "rule's pending entry would drop it entirely",
+        )
+
+
+@tagged("post_install", "-at_install")
 class TestNarrowing(RecordTriggerCase):
     """The rule's own filters: its domain and its company."""
 

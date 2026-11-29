@@ -83,7 +83,8 @@ handled immediately.
 
 WHAT ONE EVENT BECOMES
 
-For each matching rule and each changed record, one run:
+For each matching rule and each changed record, one run **per event, and one
+event per transaction**:
 
 * **A create** is the record: `create:<model>,<id>`, because a row is created
   once and a record created twice cannot happen. If the same create event is
@@ -97,6 +98,16 @@ For each matching rule and each changed record, one run:
   genuinely separate write later is its own event, and a transaction that is
   retried (whose rolled-back runs never existed) starts cleanly instead of
   colliding with its own ghost.
+* **A create *and* the writes that follow it in the same transaction are ONE
+  event.** `create()` then `write()` on the new row is the ordinary shape of an
+  Odoo flow (a default computed after the insert, a wizard finishing the job, a
+  `create()` whose `origin()` fills a field), and it is one business operation:
+  the agent must look at the record once, in its final state. So the create
+  registers itself in this transaction's pending set and the write that finds
+  it there reuses the create's key instead of minting a write key — the second
+  `_enqueue()` then finds the first run by its key and opens nothing. The
+  pending set lives in `env.cr.cache`, so a create in a *later* transaction is
+  still its own event, and a retried transaction starts with an empty set.
 * **The dedupe token** is `model,id`, set at create time because the field is
   frozen afterwards (a re-keyable run could be made to answer for another
   event). It is what the rule's `dedupe_window_minutes` searches when the run is
@@ -224,13 +235,22 @@ WATCH_LIST_FIELDS = frozenset({"active", "trigger_type", "target_model_id"})
 AUTOMATION_USER_PARAM = "turnstone_integration.automation_user_id"
 
 # Per-transaction bookkeeping in `env.cr.cache`: the run budget, the "already
-# warned about the ceiling" flag, the re-entrancy guard, the per-transaction
-# write token and the write events already queued.
+# warned about the ceiling" flag, the re-entrancy guard and the "records created
+# in this transaction" pending set.
 _BUDGET_KEY = "turnstone_record_adapter.runs_enqueued"
 _BOUND_LOGGED_KEY = "turnstone_record_adapter.bound_logged"
 _DISPATCHING_KEY = "turnstone_record_adapter.dispatching"
+# The per-transaction write token. A write's key must differ from the next
+# transaction's write of the same row — the unique constraint is
+# `(automation_id, idempotency_key)`, so without a token two genuinely separate
+# writes would be one event forever.
 _WRITE_TOKEN_KEY = "turnstone_record_adapter.write_token"
-_WRITE_EVENTS_KEY = "turnstone_record_adapter.write_events"
+# `(rule id, model, record id)` of every record this transaction queued a
+# *create* run for, so the write that follows a create in the same transaction
+# answers to the create's event instead of opening a second one (#5812). A set
+# of tuples, not of records: a model may be uninstalled later, and this is
+# identity, not data.
+_CREATED_KEY = "turnstone_record_adapter.created_this_transaction"
 # The installation-wide automation identity, read once per transaction. The
 # parameter itself is cached by the ORM on a registry-wide cache, but a
 # `get_param` call per record per rule is still a browse and a lookup on the hot
@@ -568,15 +588,30 @@ class TurnstoneTriggerRecord(models.AbstractModel):
 
     @api.model
     def _queue_create(self, rule, matching):
+        """Queue the create event of each record, and remember it for its writes.
+
+        A record whose create run exists is put into this transaction's pending
+        set, so the write that follows it in one business operation is the same
+        event (#5812): `_write_event_key()` finds the record there and returns
+        the create's key, `_open_for_event()` finds the run the create already
+        opened, and nothing second is queued.
+
+        Registered only when a run actually exists — a create the rule's domain
+        excluded, or one the transaction's ceiling dropped, is *not* an event for
+        this rule, so a later matching write is a genuinely new event and must
+        get its own key rather than borrow a run that is not there.
+        """
         for record in matching:
             if self._budget_spent():
                 self._log_bound_hit(rule, record)
                 return
-            self._enqueue(
+            run = self._enqueue(
                 rule, record,
-                idempotency_key="create:%s,%s" % (record._name, record.id),
+                idempotency_key=self._create_event_key(record),
                 matched=True,
             )
+            if run:
+                self._note_created(rule, record)
 
     @api.model
     def _queue_write(self, rule, matching, written):
@@ -728,6 +763,36 @@ class TurnstoneTriggerRecord(models.AbstractModel):
             return empty
 
     @api.model
+    def _create_event_key(self, record):
+        """This create event's idempotency key: `create:<model>,<id>`.
+
+        No transaction token, deliberately: a row is created exactly once, so the
+        key names one event forever, and handing the same create in twice (a
+        retried form post once the record exists, another adapter calling in)
+        collapses instead of queueing twice. `turnstone.trigger.website` relies
+        on it. The *writes* of that row inside the same transaction are folded
+        into this key by `_write_event_key()`, which is where the transaction
+        matters.
+        """
+        return "create:%s,%s" % (record._name, record.id)
+
+    @api.model
+    def _note_created(self, rule, record):
+        """Remember that this transaction queued `record`'s create for `rule`."""
+        cache = self.env.cr.cache
+        pending = cache.get(_CREATED_KEY)
+        if pending is None:
+            pending = set()
+            cache[_CREATED_KEY] = pending
+        pending.add((rule.id, record._name, record.id))
+
+    @api.model
+    def _created_this_transaction(self, rule, record):
+        """Whether this transaction already queued `record`'s create for `rule`."""
+        pending = self.env.cr.cache.get(_CREATED_KEY)
+        return bool(pending) and (rule.id, record._name, record.id) in pending
+
+    @api.model
     def _write_event_key(self, rule, record):
         """This write event's idempotency key.
 
@@ -737,7 +802,23 @@ class TurnstoneTriggerRecord(models.AbstractModel):
         per transaction, so a separate write later is a separate event, and a
         retried transaction — whose rolled-back runs never existed — starts
         cleanly rather than colliding with itself.
+
+        Keyed per rule as well as per record, because the pending set is: one
+        transaction may create a record that only rule A watches and then write
+        it, and rule B (added to the model later, or with a broader domain) must
+        still hear about that write as its own event rather than borrowing A's
+        run.
+
+        The exception, and the bug #5812 fixed: when *this* rule already queued
+        this record's create in this transaction, the write is the second half of
+        that one business operation, not a new event — the create's key is
+        returned so `_open_for_event()` finds the run the create opened. Without
+        it a create+write pair keyed `create:<model>,<id>` and
+        `write:<model>,<id>:<token>`, the two never collided, and one form save
+        became two sessions.
         """
+        if self._created_this_transaction(rule, record):
+            return self._create_event_key(record)
         cache = self.env.cr.cache
         token = cache.get(_WRITE_TOKEN_KEY)
         if not token:
@@ -759,7 +840,7 @@ class TurnstoneTriggerRecord(models.AbstractModel):
         """
         cache = self.env.cr.cache
         for key in (_BUDGET_KEY, _BOUND_LOGGED_KEY, _DISPATCHING_KEY,
-                    _WRITE_TOKEN_KEY, _AUTOMATION_UID_KEY):
+                    _WRITE_TOKEN_KEY, _CREATED_KEY, _AUTOMATION_UID_KEY):
             cache.pop(key, None)
 
     @api.model
