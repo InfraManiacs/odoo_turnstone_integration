@@ -105,6 +105,47 @@ For each matching rule and each changed record, one run:
 * **The trigger record** is kept as plain text plus an integer, because the
   model may be uninstalled later and the run still has to say what it was about.
 
+THE LOOP IS CLOSED BY THE WRITER'S IDENTITY
+
+The failure this adapter must not have is the one #5753's chatter adapter closes
+for messages: **the automation's own write firing the rule that launched it**.
+A `record_write` rule on a model the agent's job is to update is the ordinary
+configuration, not an edge case, and the loop closes like this:
+
+1. a customer's write fires the rule and queues a run;
+2. the drain launches the agent as the rule's run-as user;
+3. the agent writes back through the Odoo MCP tool allowlist, as that user;
+4. that write is a fresh `create`/`write` in a fresh transaction — a new write
+   token, so a new idempotency key, and `dedupe_window_minutes` defaults to 0,
+   so `_window_duplicate()` does not catch it;
+5. the new event fires the same rule, and back to step 2.
+
+Every iteration is its own transaction, so the per-transaction bound below never
+notices, and the cost of the loop closing is unbounded. The chatter adapter
+refuses the automation's own messages by *author identity*; a record event has
+no author, so this adapter uses the same identity set the ORM does know — the
+writing user, `env.uid`:
+
+* the rule's `run_as_user_id`, when `run_as == "fixed_user"`;
+* the installation-wide `turnstone_integration.automation_user_id` (the setting
+  #5747 introduced), whatever the rule's `run_as` is.
+
+An event whose `env.uid` is one of those is refused: it is the automation's own
+work coming back around. The refusal is logged with the rule name and the record
+ids, at INFO, because a silently dropped automation is undebuggable.
+
+The trade-off is deliberate and named: a rule whose run-as user is a *person*
+will not fire on that person's own edits. Give the automation its own identity —
+which is what `automation_user_id` is for — and the two never collide. The
+alternative is a loop that cannot be bounded.
+
+Per rule, and in its own guard: an identity check that cannot be evaluated
+(dangling configuration, an unreadable user) skips *that* rule's event and logs
+why, so one broken identity configuration cannot stop the other rules on the
+same model. The parameter is read once per transaction and kept in `cr.cache`,
+never once per record per rule: this runs on every `create` and `write` in the
+database.
+
 THE BOUND
 
 `MAX_RUNS_PER_TRANSACTION` caps how many runs one transaction may enqueue, so a
@@ -176,6 +217,12 @@ MAX_RUNS_PER_TRANSACTION = 50
 RULE_MODEL = "turnstone.automation"
 WATCH_LIST_FIELDS = frozenset({"active", "trigger_type", "target_model_id"})
 
+# The `ir.config_parameter` the installation-wide automation identity lives in.
+# Read here, never written: it is #5747's setting. The same key #5753's chatter
+# adapter reads, deliberately — the two adapters must agree about what "our own
+# work" means.
+AUTOMATION_USER_PARAM = "turnstone_integration.automation_user_id"
+
 # Per-transaction bookkeeping in `env.cr.cache`: the run budget, the "already
 # warned about the ceiling" flag, the re-entrancy guard, the per-transaction
 # write token and the write events already queued.
@@ -184,6 +231,11 @@ _BOUND_LOGGED_KEY = "turnstone_record_adapter.bound_logged"
 _DISPATCHING_KEY = "turnstone_record_adapter.dispatching"
 _WRITE_TOKEN_KEY = "turnstone_record_adapter.write_token"
 _WRITE_EVENTS_KEY = "turnstone_record_adapter.write_events"
+# The installation-wide automation identity, read once per transaction. The
+# parameter itself is cached by the ORM on a registry-wide cache, but a
+# `get_param` call per record per rule is still a browse and a lookup on the hot
+# path; this key makes it one read per transaction.
+_AUTOMATION_UID_KEY = "turnstone_record_adapter.automation_uid"
 
 # The attribute the watched-model set lives under on the registry. The registry
 # is per process and per database and is rebuilt on a module upgrade, which is
@@ -394,6 +446,8 @@ class TurnstoneTriggerRecord(models.AbstractModel):
             return
         for rule in self._rules_for(records._name, triggers):
             try:
+                if not self._accept_identity(rule, records):
+                    continue
                 queue(rule, self._matching_records(rule, records))
             except Exception:  # noqa: BLE001 - one bad rule may not stop the rest
                 _logger.exception(
@@ -401,6 +455,116 @@ class TurnstoneTriggerRecord(models.AbstractModel):
                     "the records were saved normally, and other rules still ran.",
                     rule.name, len(records), records._name,
                 )
+
+    # -- is this event the automation's own work? ---------------------------
+
+    @api.model
+    def _accept_identity(self, rule, records):
+        """Whether this event may fire `rule`, by the identity that wrote it.
+
+        False when the event is the automation's own work coming back around: a
+        `record_write` rule on a model the agent maintains would otherwise
+        re-fire itself forever. The check is in its own try so a broken identity
+        configuration on one rule cannot stop the other rules on the same model;
+        a failure here refuses this rule's event and logs why.
+
+        The refusal is logged at INFO naming the rule and the records, for the
+        reason #5753's chatter adapter logs its own: a silently dropped
+        automation is undebuggable, and "my rule fired once and then stopped" is
+        the report it prevents.
+
+        Runs *before* `_matching_records()` on purpose, and the log line says
+        "N record(s) of <model>" rather than "N matching record(s)" because of
+        it: the identity check is a comparison while the domain is a filter over
+        the records, so this is the cheaper one to run first. A refusal for a
+        record the rule's domain would have excluded anyway is one extra log line
+        and no wrong behaviour; the reverse order would put a domain evaluation
+        in front of the wall that exists to stop an unbounded loop.
+        """
+        try:
+            if self._is_automation_uid(rule):
+                _logger.info(
+                    "Turnstone automation %s refused %s record(s) of %s (%s) "
+                    "written by uid %s, which is this deployment's own automation "
+                    "identity; the automation's own write must not re-fire its "
+                    "rule. The records were saved normally.",
+                    rule.name, len(records), records._name,
+                    self._record_ids(records), self.env.uid,
+                )
+                return False
+        except Exception:  # noqa: BLE001 - a broken identity config must not stop the rest
+            _logger.exception(
+                "Turnstone automation %s could not evaluate its automation "
+                "identity, so this event was skipped for that rule only; the "
+                "records were saved normally, and other rules still ran.",
+                rule.name,
+            )
+            return False
+        return True
+
+    @api.model
+    def _record_ids(self, records):
+        """A bounded, log-safe rendering of which records an event was about.
+
+        Ten ids is enough to identify a form save, and a bulk import of ten
+        thousand rows must not become a ten-thousand-id log line.
+        """
+        ids = records.ids[:10]
+        rendered = ", ".join(str(record_id) for record_id in ids)
+        if len(records) > len(ids):
+            rendered = "%s, … (%s more)" % (rendered, len(records) - len(ids))
+        return rendered
+
+    @api.model
+    def _is_automation_uid(self, rule):
+        """Whether the writing user is one of the deployment's own identities.
+
+        The same rule set #5753's chatter adapter applies to message authors,
+        expressed for the ORM: the event's writer is `env.uid`, so the identities
+        are user ids rather than partners.
+
+        * the rule's own `run_as_user_id`, when it pins a user (`run_as ==
+          "fixed_user"`);
+        * the installation-wide `turnstone_integration.automation_user_id`,
+          whatever the rule's `run_as` is — an `automation_user` run writes as
+          that user, and a `fixed_user` rule may be configured to write as it
+          too.
+
+        The parameter is read once per transaction and kept in `cr.cache`, not
+        once per record per rule: this runs on every `create` and `write` of a
+        watched model.
+        """
+        uid = self.env.uid
+        if not uid:
+            return False
+        if rule.run_as == "fixed_user" and rule.run_as_user_id:
+            if rule.run_as_user_id.id == uid:
+                return True
+        return self._automation_uid() == uid
+
+    @api.model
+    def _automation_uid(self):
+        """The installation-wide automation user's id, read once per transaction.
+
+        Cached in `cr.cache` because the parameter is read on the hot path (every
+        `create`/`write` of a watched model) and the identity cannot change
+        inside one transaction. `None` when it is not configured, or names a user
+        that no longer exists — a dangling setting is not an identity, and must
+        not turn into an exception on somebody's save.
+        """
+        cache = self.env.cr.cache
+        if _AUTOMATION_UID_KEY in cache:
+            return cache[_AUTOMATION_UID_KEY]
+        raw = self.env["ir.config_parameter"].sudo().get_param(
+            AUTOMATION_USER_PARAM,
+        )
+        uid = None
+        if raw and str(raw).strip().isdigit():
+            candidate = int(str(raw).strip())
+            if self.env["res.users"].sudo().browse(candidate).exists():
+                uid = candidate
+        cache[_AUTOMATION_UID_KEY] = uid
+        return uid
 
     @api.model
     def _queue_create(self, rule, matching):
@@ -595,7 +759,7 @@ class TurnstoneTriggerRecord(models.AbstractModel):
         """
         cache = self.env.cr.cache
         for key in (_BUDGET_KEY, _BOUND_LOGGED_KEY, _DISPATCHING_KEY,
-                    _WRITE_TOKEN_KEY):
+                    _WRITE_TOKEN_KEY, _AUTOMATION_UID_KEY):
             cache.pop(key, None)
 
     @api.model

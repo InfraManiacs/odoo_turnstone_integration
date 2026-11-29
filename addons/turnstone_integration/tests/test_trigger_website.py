@@ -53,7 +53,7 @@ below would skip. `post_install` is what puts them after the last module.
 
 import logging
 
-from odoo.tests import TransactionCase, tagged
+from odoo.tests import TransactionCase, new_test_user, tagged
 
 WEBSITE = "website"
 PARTNER = "res.partner"
@@ -90,6 +90,16 @@ class WebsiteTriggerCase(TransactionCase):
             "kind": "interactive",
         })
         cls.partner_model = cls.env["ir.model"]._get(PARTNER)
+        # The identity the automation runs as — deliberately not the user these
+        # cases write as. `turnstone.trigger.record` now refuses an event whose
+        # `env.uid` is the rule's own `run_as_user_id` (OTI-5811): a `fixed_user`
+        # rule pins the identity the agent writes back as, so that same user's
+        # write must not re-fire it. A fixture that pinned the writing user would
+        # make every case below assert the refusal.
+        cls.run_as = new_test_user(
+            cls.env, login="website-adapter-run-as",
+            groups="base.group_user,turnstone_integration.group_turnstone_user",
+        )
 
     def setUp(self):
         super().setUp()
@@ -113,7 +123,7 @@ class WebsiteTriggerCase(TransactionCase):
             "target_model_id": self.partner_model.id,
             "prompt_template": "Greet {{ name }}.",
             "run_as": "fixed_user",
-            "run_as_user_id": self.env.user.id,
+            "run_as_user_id": self.run_as.id,
         }
         defaults.update(vals)
         rule = self.env[RULE].create(defaults)
