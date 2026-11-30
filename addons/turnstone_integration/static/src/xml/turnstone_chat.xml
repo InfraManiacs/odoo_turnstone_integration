@@ -2,7 +2,14 @@
 <templates xml:space="preserve">
 
 <t t-name="turnstone_integration.TurnstoneChat">
-    <div class="o_turnstone_chat d-flex h-100">
+    <!-- One root class says which of the two panes a phone is showing
+         (`o_ts_conv_open` / `o_ts_conv_list`, see `phonePaneClass`). Above the
+         phone breakpoint neither class does anything: both panes are side by
+         side there, exactly as they were. Component state rather than a
+         checkbox or `:target` because the session is polled every ~2s and a
+         pane the reader opened must survive every poll, not one. -->
+    <div class="o_turnstone_chat d-flex h-100"
+         t-att-class="this.phonePaneClass">
 
         <!-- Sessions -->
         <!-- ============================================================
@@ -430,8 +437,12 @@
             </div>
         </t>
 
-        <!-- Conversation -->
-        <section class="o_ts_main d-flex flex-column flex-grow-1">
+        <!-- Conversation. No `d-flex`/`flex-column` utilities on this element:
+             the stylesheet's `.o_ts_main` already declares both, and Bootstrap's
+             `.d-flex` is `display: flex !important` — which would out-rank the
+             phone block's `display: none` and leave this pane laid out beside
+             the rail at width 0, which is exactly the bug OTI-5875 fixes. -->
+        <section class="o_ts_main">
 
             <div t-if="state.loading" class="o_ts_loading">Loading…</div>
 
@@ -462,6 +473,22 @@
                      that acts on the session stays — Stop, Retry, Rewind, Close
                      are real capabilities, not decoration. -->
                 <header class="o_ts_header">
+                    <!-- The phone's back control: from the conversation to the
+                         list. Not `o_ts_back` (that walks the subagent stack and
+                         sits above the name) and not `Close` (that ends the
+                         session on the server). This one only changes which
+                         pane is on screen, so the conversation stays open and
+                         keeps polling. Hidden above the breakpoint, where both
+                         panes are already visible and there is nothing to go
+                         back to. -->
+                    <button type="button" class="o_ts_phone_back"
+                            t-on-click="() => this.showList()">
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <path d="M15 5 8 12l7 7" fill="none" stroke-width="1.7"
+                                  stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                        <span>Chats</span>
+                    </button>
                     <span class="o_ts_head_glyph" aria-hidden="true">
                         <t t-out="this.sessionGlyph"/>
                         <!-- The amber dot means the same thing here as on a rail
