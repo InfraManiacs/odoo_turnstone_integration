@@ -1,0 +1,551 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AvWare conversations — session list mockup v2</title>
+<!--
+  BUILDER NOTES (OTI-5824, v2)
+  Built on the AvWare design system (AVDS v1, org KB design-system/*): Newsreader display,
+  Public Sans UI, --av-* tokens, 44px targets, bottom sheets under 600px, ink = actions,
+  claret = brand ONLY (the wordmark and the current-item bar), teal = data (never used here —
+  no data on this screen), green = "up to date" only with words.
+  Mobile is the primary frame: the layout is the phone; desktop (>=1100px) is the same column
+  with more room around it. Organisation model: Pinned / Favourites / user-made named groups /
+  Everything else. "File in a group" is a bottom sheet (av-sheet), never a dialog, on phone.
+  Maps to: session list from /turnstone/bootstrap (name, agent name, message_count, last
+  activity, has_pending_approval, closed). NEW fields needed: is_favourite, is_pinned,
+  group_id (+ groups CRUD), first-user-message preview. Swipe actions are optional progressive
+  enhancement; the row's overflow menu (⋯) must carry the same actions for a11y.
+  One AvWare signature element (named on the ticket): THE QUIET PULSE.
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,450;6..72,500&family=Public+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+/* ---------- AVDS tokens (subset used here) ---------- */
+:root, [data-theme="light"]{
+  color-scheme: light;
+  --av-bg:#F4F3EF; --av-surface:#FFFFFF; --av-surface-2:#EBE9E3;
+  --av-line:#DCD9D1; --av-line-strong:#BDB9AF; --av-border-control:#7D8285;
+  --av-ink:#16191B; --av-ink-2:#3C4245; --av-ink-3:#52595D;
+  --av-action:#16191B; --av-action-hover:#2F3538; --av-on-action:#FFFFFF;
+  --av-action-text:#16191B; --av-action-soft:#E4E2DB; --av-focus:#16191B;
+  --av-brand:#8A1E4A; --av-logo-mark-from:#8A1E4A; --av-logo-mark-to:#C2477A; --av-logo-word:#16191B;
+  --av-success:#1D6B41; --av-success-soft:#DDEFE3;
+  --av-warning:#8A5800; --av-warning-soft:#F6EAD0;
+  --av-info:#24607A; --av-info-soft:#DDEBF1;
+  --av-skeleton:#E6E4DD; --av-shine:#F1F0EB;
+  --av-scrim:rgb(22 25 27 / 0.5);
+  --av-shadow-card:0 1px 2px rgb(20 25 27 / 0.05), 0 4px 14px rgb(20 25 27 / 0.04);
+  --av-shadow-raised:0 2px 4px rgb(20 25 27 / 0.06), 0 10px 28px rgb(20 25 27 / 0.09);
+  --av-shadow-overlay:0 4px 8px rgb(20 25 27 / 0.08), 0 24px 56px rgb(20 25 27 / 0.16);
+}
+[data-theme="dark"]{
+  color-scheme: dark;
+  --av-bg:#0C1113; --av-surface:#151C1F; --av-surface-2:#1D2629;
+  --av-line:#263236; --av-line-strong:#38464A; --av-border-control:#66777B;
+  --av-ink:#ECEFEC; --av-ink-2:#BFC7C6; --av-ink-3:#9AA6A5;
+  --av-action:#ECEFEC; --av-action-hover:#FFFFFF; --av-on-action:#0C1113;
+  --av-action-text:#ECEFEC; --av-action-soft:#263236; --av-focus:#ECEFEC;
+  --av-brand:#F08AB4; --av-logo-mark-from:#F08AB4; --av-logo-mark-to:#F7B8D1; --av-logo-word:#ECEFEC;
+  --av-success:#6FD39A; --av-success-soft:#12301F;
+  --av-warning:#F2C14E; --av-warning-soft:#352A10;
+  --av-info:#7CC7DD; --av-info-soft:#132E36;
+  --av-skeleton:#1D2629; --av-shine:#263134;
+  --av-scrim:rgb(0 0 0 / 0.65);
+  --av-shadow-card:0 0 0 1px var(--av-line);
+  --av-shadow-raised:0 0 0 1px var(--av-line-strong), 0 10px 28px rgb(0 0 0 / 0.45);
+  --av-shadow-overlay:0 0 0 1px var(--av-line-strong), 0 24px 56px rgb(0 0 0 / 0.6);
+}
+:root{
+  --av-font-display:"Newsreader", Georgia, "Times New Roman", serif;
+  --av-font-ui:"Public Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --av-space-1:.25rem; --av-space-2:.5rem; --av-space-3:.75rem; --av-space-4:1rem;
+  --av-space-5:1.25rem; --av-space-6:1.5rem; --av-space-8:2rem; --av-space-12:3rem;
+  --av-radius-sm:6px; --av-radius-control:8px; --av-radius-card:12px; --av-radius-panel:16px; --av-radius-pill:999px;
+  --av-target:2.75rem; --av-input-h:3rem;
+  --av-dur-fast:120ms; --av-dur-base:200ms; --av-dur-slow:320ms;
+  --av-ease-standard:cubic-bezier(0.2,0,0,1); --av-ease-enter:cubic-bezier(0,0,0,1);
+  --av-focus-ring:0 0 0 3px var(--av-focus);
+}
+@media (prefers-reduced-motion: reduce){
+  :root{ --av-dur-fast:0ms; --av-dur-base:0ms; --av-dur-slow:0ms; }
+  .pulse-dot{ animation:none !important; }
+}
+
+*{ box-sizing:border-box; margin:0; padding:0; }
+html{ font-size:100%; }
+body{
+  font-family:var(--av-font-ui); font-size:1rem; line-height:1.55;
+  background:var(--av-bg); color:var(--av-ink);
+  -webkit-font-smoothing:antialiased;
+}
+button{ font:inherit; color:inherit; background:none; border:0; cursor:pointer; }
+button:focus-visible, a:focus-visible, input:focus-visible{ outline:3px solid var(--av-focus); outline-offset:2px; border-radius:var(--av-radius-sm); }
+a{ color:var(--av-action-text); text-decoration:underline; text-underline-offset:2px; }
+svg.ic{ width:1.25em; height:1.25em; flex:none; stroke:currentColor; fill:none; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; vertical-align:-0.22em; }
+
+/* ---------- reviewer switcher (not product UI) ---------- */
+.states{
+  position:sticky; top:0; z-index:60; display:flex; flex-wrap:wrap; gap:.5rem; align-items:center;
+  padding:.5rem .75rem; background:#22262e; color:#e8eaf0; font-size:.8125rem;
+  border-bottom:1px solid #000;
+}
+.states b{ font-weight:600; margin-right:.25rem; }
+.states button{
+  padding:.3rem .7rem; border-radius:999px; background:#343a44; color:#dfe3ea; font-size:.8125rem;
+}
+.states button.on{ background:#e8eaf0; color:#16191b; font-weight:600; }
+.states .sep{ width:1px; height:1.2em; background:#4a5160; margin:0 .25rem; }
+
+/* ---------- app frame ---------- */
+.screen{ max-width:1100px; margin:0 auto; min-height:100dvh; display:flex; flex-direction:column; }
+
+.topbar{
+  display:flex; align-items:center; gap:var(--av-space-3);
+  padding:calc(var(--av-space-4) + env(safe-area-inset-top)) var(--av-space-4) var(--av-space-3);
+}
+.brand{ display:flex; align-items:center; gap:var(--av-space-2); min-height:var(--av-target); }
+.brand .mark{ width:30px; height:30px; }
+.brand .word{ font-family:var(--av-font-display); font-weight:500; font-size:1.375rem; letter-spacing:-0.015em; color:var(--av-logo-word); }
+.topbar .grow{ flex:1; }
+.icon-btn{
+  display:inline-flex; align-items:center; justify-content:center;
+  min-width:var(--av-target); min-height:var(--av-target); border-radius:var(--av-radius-control);
+  color:var(--av-ink-2);
+}
+.icon-btn:hover{ background:var(--av-action-soft); color:var(--av-ink); }
+.avatar-btn{
+  min-width:var(--av-target); min-height:var(--av-target); border-radius:50%;
+  display:inline-flex; align-items:center; justify-content:center;
+  background:var(--av-action); color:var(--av-on-action); font-weight:600; font-size:.9375rem;
+}
+
+.page-head{ padding:0 var(--av-space-4) var(--av-space-4); }
+.page-head h1{
+  font-family:var(--av-font-display); font-weight:450; letter-spacing:-0.015em;
+  font-size:clamp(1.75rem, 1.4rem + 1.2vw, 2.25rem); line-height:1.18;
+}
+.page-head .sub{ color:var(--av-ink-2); font-size:.9375rem; margin-top:2px; }
+
+/* search */
+.search{
+  display:flex; align-items:center; gap:var(--av-space-2);
+  margin:0 var(--av-space-4) var(--av-space-2);
+  background:var(--av-surface); border:1px solid var(--av-line);
+  border-radius:var(--av-radius-pill); padding:0 var(--av-space-4);
+  min-height:var(--av-input-h); box-shadow:var(--av-shadow-card);
+}
+.search input{ flex:1; border:0; background:none; font:inherit; color:var(--av-ink); min-height:calc(var(--av-input-h) - 2px); }
+.search input::placeholder{ color:var(--av-ink-3); }
+.search input:focus{ outline:none; }
+.search:focus-within{ border-color:var(--av-border-control); box-shadow:var(--av-focus-ring); }
+.search .ic{ color:var(--av-ink-3); }
+
+/* ---------- list sections ---------- */
+.list{ flex:1; padding-bottom:calc(var(--av-space-8) + env(safe-area-inset-bottom)); }
+.group-head{
+  display:flex; align-items:baseline; gap:var(--av-space-2);
+  padding:var(--av-space-6) var(--av-space-4) var(--av-space-2);
+}
+.group-head h2{
+  font-size:.8125rem; font-weight:600; letter-spacing:0.06em; text-transform:uppercase;
+  color:var(--av-ink-2);
+}
+.group-head .count{ font-size:.8125rem; color:var(--av-ink-3); }
+.group-head .ic{ color:var(--av-ink-3); align-self:center; }
+
+.row{
+  position:relative; display:flex; gap:var(--av-space-3); align-items:flex-start;
+  width:100%; text-align:left;
+  padding:var(--av-space-4);
+  background:var(--av-surface);
+  border-top:1px solid var(--av-line);
+}
+.row:last-child{ border-bottom:1px solid var(--av-line); }
+.row:active{ background:var(--av-action-soft); }
+@media (hover:hover){ .row:hover{ background:var(--av-action-soft); } }
+
+/* the claret current-bar: brand colour, one meaning only (AVDS rule) */
+.row.is-current::before{
+  content:""; position:absolute; left:0; top:0; bottom:0; width:3px; background:var(--av-brand);
+  border-radius:0 3px 3px 0;
+}
+
+/* THE QUIET PULSE — the one AvWare signature element.
+   An agent that needs you (approval) or is working gets a breathing pulse in brand-adjacent
+   ink, drawn as a soft ring around the avatar. Nothing else on the screen moves. */
+.ava{ position:relative; flex:none; width:44px; height:44px; }
+.ava .face{
+  width:44px; height:44px; border-radius:14px;
+  display:flex; align-items:center; justify-content:center;
+  background:var(--av-surface-2); color:var(--av-ink-2);
+  font-weight:600; font-size:.9375rem; letter-spacing:.01em;
+}
+.ava .pulse-dot{
+  position:absolute; right:-3px; bottom:-3px; width:14px; height:14px; border-radius:50%;
+  background:var(--av-action); border:3px solid var(--av-surface);
+}
+.ava .pulse-dot::after{
+  content:""; position:absolute; inset:-7px; border-radius:50%;
+  border:2px solid var(--av-action); opacity:.5;
+  animation:pulse 2.2s var(--av-ease-standard) infinite;
+}
+@keyframes pulse{ 0%{ transform:scale(.55); opacity:.55; } 70%{ transform:scale(1.05); opacity:0; } 100%{ opacity:0; } }
+.ava.is-needs .pulse-dot{ background:var(--av-warning); }
+.ava.is-needs .pulse-dot::after{ border-color:var(--av-warning); }
+
+.row .body{ flex:1; min-width:0; overflow:hidden; }
+.row .l1{ display:flex; align-items:baseline; gap:var(--av-space-2); min-width:0; }
+.row .title{
+  flex:1; min-width:0;
+  font-weight:600; font-size:1rem; line-height:1.35; color:var(--av-ink);
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+.row .when{ flex:none; font-size:.8125rem; color:var(--av-ink-3); font-variant-numeric:tabular-nums; }
+.row .preview{
+  margin-top:1px; font-size:.9375rem; color:var(--av-ink-2);
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  /* keep clear of the kebab hit area in the corner */
+  padding-right:2.5rem;
+}
+.row .l1{ padding-right:0; }
+.row .meta{ margin-top:var(--av-space-1); font-size:.8125rem; color:var(--av-ink-3); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.row .meta .dot-sep::before{ content:"·"; margin:0 var(--av-space-2); }
+.row .meta .flag{ margin-left:var(--av-space-2); vertical-align:1px; }
+
+.flag{
+  display:inline-flex; align-items:center; gap:6px;
+  font-size:.8125rem; font-weight:600; border-radius:var(--av-radius-pill);
+  padding:3px 10px; white-space:nowrap;
+}
+.flag .ic{ width:1em; height:1em; }
+.flag--needs{ background:var(--av-warning-soft); color:var(--av-warning); }
+.flag--ok{ background:var(--av-success-soft); color:var(--av-success); font-weight:500; }
+
+.row .kebab{
+  position:absolute; right:var(--av-space-1); bottom:var(--av-space-1);
+  min-width:36px; min-height:36px; width:36px; height:36px;
+  color:var(--av-ink-3); border-radius:var(--av-radius-control);
+  opacity:.55;
+}
+.row .kebab:hover, .row .kebab:focus-visible{ background:var(--av-surface-2); color:var(--av-ink); opacity:1; }
+@media (hover:hover) and (min-width:700px){
+  .row .kebab{ opacity:0; }
+  .row:hover .kebab, .row .kebab:focus-visible{ opacity:1; }
+}
+.row .pin-mark{ color:var(--av-ink-3); align-self:center; }
+.row.is-closed .title, .row.is-closed .preview{ color:var(--av-ink-3); }
+
+/* starred (favourite) indicator: sits inline before the time, never outside the row */
+.star-mark{ flex:none; align-self:baseline; color:var(--av-warning); }
+.star-mark .ic{ width:1em; height:1em; fill:currentColor; stroke:currentColor; }
+
+/* ---------- new conversation CTA ---------- */
+.cta-wrap{ padding:var(--av-space-4); }
+.cta{
+  display:flex; align-items:center; justify-content:center; gap:var(--av-space-2);
+  width:100%; min-height:var(--av-input-h);
+  background:var(--av-action); color:var(--av-on-action);
+  border-radius:var(--av-radius-pill); font-weight:600; font-size:.9375rem;
+  box-shadow:var(--av-shadow-raised);
+}
+.cta:hover{ background:var(--av-action-hover); }
+@media (min-width:600px){
+  .cta-wrap{ display:flex; justify-content:center; }
+  .cta{ width:auto; padding:0 var(--av-space-8); }
+}
+
+/* ---------- empty state ---------- */
+.empty{ text-align:center; padding:var(--av-space-12) var(--av-space-6); max-width:26rem; margin:0 auto; }
+.empty .motif{ width:120px; height:120px; margin:0 auto var(--av-space-6); }
+.empty h2{ font-family:var(--av-font-display); font-weight:450; letter-spacing:-0.015em; font-size:1.5rem; line-height:1.25; }
+.empty p{ color:var(--av-ink-2); margin:var(--av-space-3) 0 var(--av-space-6); }
+.empty .cta{ width:100%; }
+
+/* ---------- bottom sheet (phone) / dialog (desktop) ---------- */
+.scrim{
+  position:fixed; inset:0; background:var(--av-scrim); z-index:40;
+  display:flex; align-items:center; justify-content:center; padding:var(--av-space-4);
+}
+/* the reviewer state-switcher bar sits above the page; the sheet clears it */
+.scrim{ top:41px; }
+.sheet{
+  width:100%; max-width:24rem; background:var(--av-surface);
+  border-radius:var(--av-radius-panel);
+  padding:var(--av-space-4) var(--av-space-4) var(--av-space-5);
+  box-shadow:var(--av-shadow-overlay);
+}
+@media (max-width:599px){
+  .scrim{ align-items:flex-end; padding:0; }
+  .sheet{ max-width:none; border-radius:var(--av-radius-panel) var(--av-radius-panel) 0 0; padding-bottom:calc(var(--av-space-6) + env(safe-area-inset-bottom)); }
+}
+.sheet .grip{ width:36px; height:4px; border-radius:2px; background:var(--av-line-strong); margin:0 auto var(--av-space-3); }
+@media (min-width:600px){ .sheet .grip{ display:none; } }
+.sheet h3{ font-size:1.0625rem; font-weight:600; margin-bottom:2px; }
+.sheet .sheet-sub{ color:var(--av-ink-2); font-size:.875rem; margin-bottom:var(--av-space-3); }
+.sheet .opt{
+  display:flex; align-items:center; gap:var(--av-space-3); width:100%; text-align:left;
+  min-height:var(--av-target); padding:var(--av-space-1) var(--av-space-2);
+  border-radius:var(--av-radius-control);
+}
+.sheet .opt:hover{ background:var(--av-action-soft); }
+.sheet .opt .ic{ color:var(--av-ink-2); }
+.sheet .opt .lbl{ flex:1; font-size:1rem; }
+.sheet .opt .cnt{ color:var(--av-ink-3); font-size:.8125rem; }
+.sheet .opt.is-on .lbl{ font-weight:600; }
+.sheet .opt .check{ color:var(--av-action-text); opacity:0; }
+.sheet .opt.is-on .check{ opacity:1; }
+.sheet hr{ border:0; border-top:1px solid var(--av-line); margin:var(--av-space-2) 0; }
+.sheet .opt.new .ic{ color:var(--av-action-text); }
+.sheet .opt.new .lbl{ color:var(--av-action-text); font-weight:500; }
+
+/* ---------- state switching ---------- */
+[data-state] [data-show]{ display:none; }
+[data-state="filled"] [data-show~="filled"],
+[data-state="filtered"] [data-show~="filtered"],
+[data-state="empty"] [data-show~="empty"],
+[data-state="sheet"] [data-show~="sheet"]{ display:revert; }
+[data-state="sheet"] [data-show~="filled"]{ display:revert; }
+
+@media (min-width:1100px){
+  .topbar, .page-head, .search{ padding-left:var(--av-space-8); padding-right:var(--av-space-8); }
+  .group-head{ padding-left:var(--av-space-8); padding-right:var(--av-space-8); }
+  .row{ padding-left:var(--av-space-8); padding-right:var(--av-space-8); }
+  .cta-wrap{ padding-left:var(--av-space-8); padding-right:var(--av-space-8); justify-content:flex-start; }
+}
+@media (min-width:600px){
+  .list .section-block{ margin:0 var(--av-space-8); border:1px solid var(--av-line); border-radius:var(--av-radius-card); overflow:hidden; box-shadow:var(--av-shadow-card); }
+  .list .section-block .row{ border-top:1px solid var(--av-line); }
+  .list .section-block .row:first-child{ border-top:0; }
+  .group-head{ padding-top:var(--av-space-8); }
+  .row{ border-top:0; }
+}
+</style>
+</head>
+<body data-state="filled" data-theme="light">
+
+<div class="states" role="toolbar" aria-label="Mockup state">
+  <b>Mockup v2 ·</b>
+  <button data-setstate="filled" class="on">All conversations</button>
+  <button data-setstate="filtered">Search “lag”</button>
+  <button data-setstate="sheet">“File in a group” sheet</button>
+  <button data-setstate="empty">Empty</button>
+  <span class="sep"></span>
+  <button data-settheme="light" class="on">Light</button>
+  <button data-settheme="dark">Dark</button>
+</div>
+
+<div class="screen">
+  <header class="topbar">
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+        <defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#8A1E4A"/><stop offset="1" stop-color="#C2477A"/>
+        </linearGradient></defs>
+        <path d="M6 26 L16 6 L26 26 L16 20.5 Z" fill="url(#lg)"/>
+      </svg>
+      <span class="word">AvWare</span>
+    </div>
+    <div class="grow"></div>
+    <button class="avatar-btn" aria-label="Your account">JS</button>
+  </header>
+
+  <div class="page-head">
+    <h1>Conversations</h1>
+    <p class="sub">Pick up where you left off, or start something new.</p>
+  </div>
+
+  <div class="search" data-show="filled sheet empty">
+    <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+    <input type="search" placeholder="Search conversations" aria-label="Search conversations">
+  </div>
+  <div class="search" data-show="filtered">
+    <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+    <input type="search" value="lag" aria-label="Search conversations">
+  </div>
+
+  <div class="list" data-show="filled sheet">
+    <!-- PINNED -->
+    <div class="group-head">
+      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h6l1 7 3 3v2H5v-2l3-3z"/><path d="M12 16v5"/></svg>
+      <h2>Pinned</h2>
+    </div>
+    <div class="section-block">
+      <button class="row is-current">
+        <span class="ava is-needs"><span class="face">DO</span><span class="pulse-dot" aria-hidden="true"></span></span>
+        <span class="body">
+          <span class="l1"><span class="title">Kafka lag on the orders topic</span><span class="when">9:41 am</span></span>
+          <span class="preview">Two partitions are stuck; restart of the consumer group is ready when you are.</span>
+          <span class="meta"><span class="flag flag--needs"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r=".5" fill="currentColor"/></svg>Waiting for your go-ahead</span></span>
+        </span>
+        <span class="kebab icon-btn" role="button" aria-label="More actions for Kafka lag on the orders topic" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
+      </button>
+    </div>
+
+    <!-- FAVOURITES -->
+    <div class="group-head">
+      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z"/></svg>
+      <h2>Favourites</h2>
+    </div>
+    <div class="section-block">
+      <button class="row">
+        <span class="ava"><span class="face">WV</span></span>
+        <span class="body">
+          <span class="l1"><span class="title">Weekend traffic dip — worth worrying about?</span><span class="star-mark" aria-label="Favourite"><svg class="ic" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z"/></svg></span><span class="when">Yesterday</span></span>
+          <span class="preview">Looked at the last six weekends; the dip is seasonal, not a broken funnel.</span>
+          <span class="meta">Website vitals<span class="dot-sep">32 messages</span></span>
+        </span>
+        <span class="kebab icon-btn" role="button" aria-label="More actions for Weekend traffic dip" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
+      </button>
+    </div>
+
+    <!-- USER GROUP -->
+    <div class="group-head">
+      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>
+      <h2>Kafka war room</h2><span class="count">3</span>
+    </div>
+    <div class="section-block">
+      <!-- Two chats from the SAME configured agent, told apart by title + preview + count -->
+      <button class="row">
+        <span class="ava"><span class="face">DO</span></span>
+        <span class="body">
+          <span class="l1"><span class="title">Mirror-maker replication drift</span><span class="when">Yesterday</span></span>
+          <span class="preview">Drift is under 200 ms again after the throttle change; keeping an eye on it.</span>
+          <span class="meta">DevOps helper<span class="dot-sep">18 messages</span></span>
+        </span>
+        <span class="kebab icon-btn" role="button" aria-label="More actions for Mirror-maker replication drift" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
+      </button>
+      <button class="row">
+        <span class="ava"><span class="face">DO</span></span>
+        <span class="body">
+          <span class="l1"><span class="title">Broker 3 disk pressure</span><span class="when">Fri</span></span>
+          <span class="preview">Log segments cleaned up; headroom is back to 31 percent.</span>
+          <span class="meta">DevOps helper<span class="dot-sep">9 messages</span></span>
+        </span>
+        <span class="kebab icon-btn" role="button" aria-label="More actions for Broker 3 disk pressure" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
+      </button>
+      <button class="row">
+        <span class="ava"><span class="face">DO</span><span class="pulse-dot" aria-hidden="true"></span></span>
+        <span class="body">
+          <span class="l1"><span class="title">Consumer group rebalance storm</span><span class="when">Thu</span></span>
+          <span class="preview">Still watching: rebalances are down from 14 an hour to 2 since the timeout change.</span>
+          <span class="meta">DevOps helper<span class="dot-sep">27 messages</span><span class="dot-sep">Still working</span></span>
+        </span>
+        <span class="kebab icon-btn" role="button" aria-label="More actions for Consumer group rebalance storm" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
+      </button>
+    </div>
+
+    <!-- EVERYTHING ELSE -->
+    <div class="group-head"><h2>Everything else</h2></div>
+    <div class="section-block">
+      <button class="row">
+        <span class="ava"><span class="face">WV</span></span>
+        <span class="body">
+          <span class="l1"><span class="title">Slow product pages this week</span><span class="when">Wed</span></span>
+          <span class="preview">The image cache is the culprit; purging it bought back about 400 ms.</span>
+          <span class="meta">Website vitals<span class="dot-sep">11 messages</span></span>
+        </span>
+        <span class="kebab icon-btn" role="button" aria-label="More actions for Slow product pages" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
+      </button>
+      <button class="row">
+        <span class="ava"><span class="face">DO</span></span>
+        <span class="body">
+          <span class="l1"><span class="title">Staging deploy checklist</span><span class="when">Tue</span></span>
+          <span class="preview">All eight checks passed; the deploy window is booked for Thursday morning.</span>
+          <span class="meta">DevOps helper<span class="dot-sep">6 messages</span><span class="flag flag--ok"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5"/></svg>Up to date</span></span>
+        </span>
+        <span class="kebab icon-btn" role="button" aria-label="More actions for Staging deploy checklist" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
+      </button>
+      <button class="row is-closed">
+        <span class="ava"><span class="face">WV</span></span>
+        <span class="body">
+          <span class="l1"><span class="title">Fonts jumping on first load</span><span class="when">18 Nov</span></span>
+          <span class="preview">Wrapped up: preloading the two display faces removed the flash. This conversation is closed.</span>
+          <span class="meta">Website vitals<span class="dot-sep">14 messages</span><span class="dot-sep">Closed</span></span>
+        </span>
+        <span class="kebab icon-btn" role="button" aria-label="More actions for Fonts jumping on first load" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
+      </button>
+    </div>
+
+    <div class="cta-wrap">
+      <button class="cta"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New conversation</button>
+    </div>
+  </div>
+
+  <!-- FILTERED -->
+  <div class="list" data-show="filtered">
+    <div class="group-head"><h2>Matches for “lag”</h2><span class="count">1</span></div>
+    <div class="section-block">
+      <button class="row">
+        <span class="ava is-needs"><span class="face">DO</span><span class="pulse-dot" aria-hidden="true"></span></span>
+        <span class="body">
+          <span class="l1"><span class="title">Kafka lag on the orders topic</span><span class="when">9:41 am</span></span>
+          <span class="preview">Two partitions are stuck; restart of the consumer group is ready when you are.</span>
+          <span class="meta"><span class="flag flag--needs"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r=".5" fill="currentColor"/></svg>Waiting for your go-ahead</span></span>
+        </span>
+        <span class="kebab icon-btn" role="button" aria-label="More actions" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
+      </button>
+    </div>
+  </div>
+
+  <!-- EMPTY -->
+  <div class="list" data-show="empty">
+    <div class="empty">
+      <svg class="motif" viewBox="0 0 120 120" aria-hidden="true">
+        <circle cx="60" cy="60" r="44" fill="none" stroke="var(--av-line-strong)" stroke-width="1.5" stroke-dasharray="3 6"/>
+        <circle cx="60" cy="60" r="30" fill="none" stroke="var(--av-line-strong)" stroke-width="1.5" stroke-dasharray="3 6" opacity=".6"/>
+        <path d="M48 74 L60 46 L72 74 L60 66.5 Z" fill="var(--av-brand)" opacity=".9"/>
+      </svg>
+      <h2>No conversations yet</h2>
+      <p>Ask about a website, a deployment or a nagging error, and the answer — and the work behind it — lands here.</p>
+      <button class="cta"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Start your first conversation</button>
+    </div>
+  </div>
+</div>
+
+<!-- FILE-IN-GROUP SHEET -->
+<div class="scrim" data-show="sheet">
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-t">
+    <div class="grip" aria-hidden="true"></div>
+    <h3 id="sheet-t">File “Kafka lag on the orders topic”</h3>
+    <p class="sheet-sub">Put this conversation where you’ll find it again.</p>
+    <button class="opt">
+      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h6l1 7 3 3v2H5v-2l3-3z"/><path d="M12 16v5"/></svg>
+      <span class="lbl">Pin to the top</span><span class="check"><svg class="ic" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5"/></svg></span>
+    </button>
+    <button class="opt is-on">
+      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z"/></svg>
+      <span class="lbl">Favourite</span><span class="check"><svg class="ic" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5"/></svg></span>
+    </button>
+    <hr>
+    <button class="opt">
+      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>
+      <span class="lbl">Kafka war room</span><span class="cnt">3</span><span class="check"><svg class="ic" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5"/></svg></span>
+    </button>
+    <button class="opt">
+      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>
+      <span class="lbl">Website tune-ups</span><span class="cnt">2</span><span class="check"><svg class="ic" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5"/></svg></span>
+    </button>
+    <button class="opt new">
+      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+      <span class="lbl">New group…</span>
+    </button>
+  </div>
+</div>
+
+<script>
+(function(){
+  var body=document.body;
+  function mark(sel,btn){ document.querySelectorAll(sel).forEach(function(b){b.classList.remove('on')}); if(btn)btn.classList.add('on'); }
+  document.querySelectorAll('[data-setstate]').forEach(function(b){
+    b.addEventListener('click',function(){ body.dataset.state=b.dataset.setstate; mark('[data-setstate]',b); });
+  });
+  document.querySelectorAll('[data-settheme]').forEach(function(b){
+    b.addEventListener('click',function(){ body.dataset.theme=b.dataset.settheme; mark('[data-settheme]',b); });
+  });
+})();
+</script>
+</body>
+</html>
