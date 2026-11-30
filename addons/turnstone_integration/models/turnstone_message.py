@@ -74,13 +74,24 @@ class TurnstoneMessage(models.Model):
         enormous, memory pointers and other plumbing are noise, and an output
         guard notice is a warning rather than a turn. All three are handled
         here, in one place, so the stored transcript is what the chat shows.
+
+        A turn with no TEXT is not the same thing as plumbing, and treating the
+        two alike is how a user's own message disappeared (OTI-5825 finding 7,
+        fixed by OTI-5834). An attachment-only turn — content parts with no
+        ``text`` part, or an empty body beside tool calls — has nothing for the
+        bubble to say, but it is something the user sent, and it is theirs. So
+        the blank-turn skip below is scoped to the roles it was written for: a
+        blank ``user`` turn is kept and given a marker describing what it
+        carried, because a missing turn reads as data loss and an empty bubble
+        reads as one the user did not finish writing.
         """
         rows = []
         for idx, msg in enumerate(messages):
             role = msg.get("role")
             if role not in ("user", "assistant", "tool", "system"):
                 continue
-            body = msg.get("content")
+            content = msg.get("content")
+            body = content
             if isinstance(body, list):
                 body = " ".join(str(p.get("text") or "") for p in body)
             body = (body or "").strip()
@@ -99,7 +110,18 @@ class TurnstoneMessage(models.Model):
             if role == "system" and not is_guard:
                 continue
             if not body and not tool_names:
-                continue
+                # Nothing to show. Plumbing for every role but one: an
+                # `assistant`/`tool`/`system` row with neither prose nor a tool
+                # call is Turnstone's own bookkeeping, and dropping it is the
+                # whole point of this filter. A `user` row is not — it is the
+                # one thing in the transcript a person knows they sent, so it
+                # is kept with a marker instead of vanishing. That is what an
+                # attachment-only turn (content parts with no `text` part)
+                # used to do, silently, because this skip was applied to every
+                # role (OTI-5825 finding 7, fixed by OTI-5834).
+                if role != "user":
+                    continue
+                body = self._textless_marker(content)
 
             rows.append({
                 "session_id": session.id,
@@ -110,6 +132,37 @@ class TurnstoneMessage(models.Model):
                 "is_guard_notice": is_guard,
             })
         return rows
+
+    @staticmethod
+    def _textless_marker(content):
+        """The body a textless user turn is rendered with, instead of ``""``.
+
+        An attachment-only turn has no words to show, but it is still something
+        the user sent, so it is kept and this is what the bubble says. Saying
+        *what* it carried is the difference between "my message is gone" and
+        "that was the one with the screenshot"; a bare empty bubble would be
+        only marginally better than the missing turn.
+
+        Turnstone sends a multimodal turn as a content LIST: a text part carries
+        ``text``, while an image or file part carries its payload under some
+        other key. Only the count is used — the mirror keeps text, not bytes —
+        and a part that exposes neither a type nor any text is not guessed at.
+        """
+        attachments = 0
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, str):
+                    continue  # bare strings are text, as the mock normalises them
+                if isinstance(part, dict) and (
+                    part.get("type") == "text" or "text" in part
+                ):
+                    continue
+                attachments += 1
+        if attachments == 1:
+            return _("(1 attachment)")
+        if attachments > 1:
+            return _("(%(count)s attachments)") % {"count": attachments}
+        return _("(no text)")
 
     @staticmethod
     def _comparable(rows):
