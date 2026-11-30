@@ -22,15 +22,18 @@ fact, and "resume where I was, on the other laptop" cannot be read off the
 session without saying *whose* open it was.
 
 ``favourite``, ``pinned`` and ``last_opened_at`` are the state; the routes and the
-sidebar payload that expose them are OTI-5872, and the folder a session can be
-filed into (``group_id``) arrives with ``turnstone.session.group`` in OTI-5871 —
-deliberately not in this ticket, because a many2one to a model that does not exist
-yet cannot be installed.
+sidebar payload that expose them are OTI-5872. The folder a session can be filed
+into (``group_id``) arrived with ``turnstone.session.group`` in OTI-5871, and it
+is a field *here* rather than on the session for the same reason the star is:
+``rule_session_manager`` lets a manager read every session, so a ``group_id`` on
+the session would be one folder shared by its owner and every manager who can
+open it, and a manager filing a chat would move it in somebody else's sidebar.
 """
 
 from psycopg2 import IntegrityError
 
-from odoo import api, fields, models
+from odoo import _, api, fields, models
+from odoo.exceptions import AccessError
 
 
 class TurnstoneSessionPreference(models.Model):
@@ -66,6 +69,14 @@ class TurnstoneSessionPreference(models.Model):
              "upsert_for() so opening a chat is one call, not a create followed "
              "by an update.",
     )
+    group_id = fields.Many2one(
+        "turnstone.session.group", string="Group", index=True,
+        ondelete="set null",
+        domain="[('user_id', '=', uid)]",
+        help="The folder this user filed the chat into. One folder per chat "
+             "per user, and no folder at all is the normal state: an unfiled "
+             "chat sits in the plain list.",
+    )
 
     _session_user_uniq = models.Constraint(
         "unique(session_id, user_id)",
@@ -73,6 +84,82 @@ class TurnstoneSessionPreference(models.Model):
     )
 
     # -- reading and writing ------------------------------------------------
+
+    @api.model
+    def _own_by_session(self, session_ids):
+        """The **caller's** preference for each of ``session_ids``, in one query.
+
+        The sidebar needs a star, a pin and a folder on every row, and a
+        session list is polled every couple of seconds: a search per row would
+        turn a 60-row page into 60 queries on every poll. So the whole page is
+        answered by ONE ``_read_group`` here, keyed by the session ids the
+        caller is already being shown.
+
+        **Whose rows these are is the whole point.** The domain carries
+        ``user_id = the caller``, and that term is not redundant with the record
+        rules: ``rule_preference_manager`` widens *reading* to every preference,
+        so for a manager the rules alone would return the **owner's** star on a
+        chat the manager is only looking at — and the rail would then show (and
+        the next click would edit) somebody else's folder. The explicit domain
+        term is what makes the answer per-caller, for a manager exactly as for
+        an ordinary user. Read in the caller's own environment on purpose, so a
+        bug in this method cannot reach a row the rules forbid.
+
+        Grouping by the value columns as well as ``session_id`` is safe because
+        ``unique(session_id, user_id)`` allows one row per pair: each session
+        therefore appears exactly once in the result, carrying its own values,
+        and nothing has to be aggregated or picked apart.
+
+        Returns ``{session_id: {favourite, pinned, group_id, group_name}}``.
+        A session with no row is simply absent — the caller has no opinion of
+        it, which is not the same as a row that says "false". Both render as an
+        unstarred, unpinned, unfiled row.
+        """
+        ids = [int(session_id) for session_id in session_ids]
+        if not ids:
+            return {}
+        # `env.uid`, not `env.user.id`: a sudo() recordset keeps the original
+        # uid, so `sudo()` cannot change whose preferences these are. The
+        # explicit `user_id` term below is the scope, and it is a strict subset
+        # of what the record rules allow — which is why this stays correct even
+        # where a manager's read-all rule is in force.
+        data = self._read_group(
+            [
+                ("session_id", "in", ids),
+                ("user_id", "=", self.env.uid),
+            ],
+            ["session_id", "favourite", "pinned", "group_id"],
+            ["__count"],
+        )
+        if not data:
+            return {}
+        # Folder names in one more query rather than one per row, and through
+        # sudo for one reason only: a row whose folder this caller may no longer
+        # read (a folder of theirs deleted in another tab, a group id inherited
+        # from an older schema) must not make the whole sidebar raise. The name
+        # is on the caller's own preference row either way; `_check_group_owned`
+        # is what stops a foreign folder id from ever being stored.
+        names = self._group_names([group.id for _, _, _, group, _ in data if group])
+        return {
+            session.id: {
+                "favourite": bool(favourite),
+                "pinned": bool(pinned),
+                "group_id": group.id or None,
+                "group_name": names.get(group.id) if group else None,
+            }
+            for session, favourite, pinned, group, _count in data
+        }
+
+    @api.model
+    def _group_names(self, group_ids):
+        """``{group_id: name}`` in a single read, with no record rules in play."""
+        ids = [group_id for group_id in group_ids if group_id]
+        if not ids:
+            return {}
+        return {
+            row["id"]: row["name"]
+            for row in self.env["turnstone.session.group"].sudo().browse(ids).read(["name"])
+        }
 
     @api.model
     def _find_for(self, session_id, user_id):
@@ -106,6 +193,38 @@ class TurnstoneSessionPreference(models.Model):
             return
         sessions = self.env["turnstone.session"].browse(list(session_ids))
         sessions.check_access("read")
+
+    @api.model
+    def _check_group_owned(self, group_ids, user_id):
+        """Refuse a row filed into a folder that is not this row's user's.
+
+        ``rule_group_own`` scopes a group to ``user_id``, so a *search* never
+        offers somebody else's folder — but the rule says nothing about the
+        ``group_id`` a preference row stores, and a write is not a search. A
+        crafted request could file a chat into another person's folder id, and
+        the owner of that folder would then find a chat they cannot open
+        sitting inside it (and the writer would hold a readable handle on the
+        folder's name). Same shape as ``_check_session_visible`` above, and
+        closed here for the same reason: at the write, not at whichever route
+        happens to write it first.
+
+        The invariant is per **row**, not per caller: a preference belongs to
+        ``user_id``, and the folder it points at must belong to that same
+        person. A manager filing their own chat therefore has to make their own
+        folder, which is what a personal sidebar means.
+        """
+        if self.env.su:
+            return
+        ids = [group_id for group_id in group_ids if group_id]
+        if not ids:
+            return
+        # Read through sudo to give one clear refusal rather than whatever the
+        # record rule says when the caller cannot see the group at all.
+        groups = self.env["turnstone.session.group"].sudo().browse(ids).exists()
+        if any(group.user_id.id != user_id for group in groups):
+            raise AccessError(
+                _("You can only file a chat into one of your own groups.")
+            )
 
     @api.model
     def upsert_for(self, session, user=None, opened=True, **vals):
@@ -190,6 +309,11 @@ class TurnstoneSessionPreference(models.Model):
         self._check_session_visible(
             [vals["session_id"] for vals in vals_list if vals.get("session_id")]
         )
+        for vals in vals_list:
+            self._check_group_owned(
+                [vals.get("group_id")],
+                vals.get("user_id") or self.env.user.id,
+            )
         return super().create(vals_list)
 
     def write(self, vals):
@@ -197,4 +321,10 @@ class TurnstoneSessionPreference(models.Model):
         # re-points a row is the same handle as a create that points it.
         if "session_id" in vals and vals["session_id"]:
             self._check_session_visible([vals["session_id"]])
+        if "group_id" in vals or "user_id" in vals:
+            for record in self:
+                self._check_group_owned(
+                    [vals.get("group_id", record.group_id.id)],
+                    vals.get("user_id") or record.user_id.id,
+                )
         return super().write(vals)
