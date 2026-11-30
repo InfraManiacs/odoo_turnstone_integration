@@ -86,6 +86,82 @@ class TurnstoneSessionPreference(models.Model):
     # -- reading and writing ------------------------------------------------
 
     @api.model
+    def _own_by_session(self, session_ids):
+        """The **caller's** preference for each of ``session_ids``, in one query.
+
+        The sidebar needs a star, a pin and a folder on every row, and a
+        session list is polled every couple of seconds: a search per row would
+        turn a 60-row page into 60 queries on every poll. So the whole page is
+        answered by ONE ``_read_group`` here, keyed by the session ids the
+        caller is already being shown.
+
+        **Whose rows these are is the whole point.** The domain carries
+        ``user_id = the caller``, and that term is not redundant with the record
+        rules: ``rule_preference_manager`` widens *reading* to every preference,
+        so for a manager the rules alone would return the **owner's** star on a
+        chat the manager is only looking at — and the rail would then show (and
+        the next click would edit) somebody else's folder. The explicit domain
+        term is what makes the answer per-caller, for a manager exactly as for
+        an ordinary user. Read in the caller's own environment on purpose, so a
+        bug in this method cannot reach a row the rules forbid.
+
+        Grouping by the value columns as well as ``session_id`` is safe because
+        ``unique(session_id, user_id)`` allows one row per pair: each session
+        therefore appears exactly once in the result, carrying its own values,
+        and nothing has to be aggregated or picked apart.
+
+        Returns ``{session_id: {favourite, pinned, group_id, group_name}}``.
+        A session with no row is simply absent — the caller has no opinion of
+        it, which is not the same as a row that says "false". Both render as an
+        unstarred, unpinned, unfiled row.
+        """
+        ids = [int(session_id) for session_id in session_ids]
+        if not ids:
+            return {}
+        # `env.uid`, not `env.user.id`: a sudo() recordset keeps the original
+        # uid, so `sudo()` cannot change whose preferences these are. The
+        # explicit `user_id` term below is the scope, and it is a strict subset
+        # of what the record rules allow — which is why this stays correct even
+        # where a manager's read-all rule is in force.
+        data = self._read_group(
+            [
+                ("session_id", "in", ids),
+                ("user_id", "=", self.env.uid),
+            ],
+            ["session_id", "favourite", "pinned", "group_id"],
+            ["__count"],
+        )
+        if not data:
+            return {}
+        # Folder names in one more query rather than one per row, and through
+        # sudo for one reason only: a row whose folder this caller may no longer
+        # read (a folder of theirs deleted in another tab, a group id inherited
+        # from an older schema) must not make the whole sidebar raise. The name
+        # is on the caller's own preference row either way; `_check_group_owned`
+        # is what stops a foreign folder id from ever being stored.
+        names = self._group_names([group.id for _, _, _, group, _ in data if group])
+        return {
+            session.id: {
+                "favourite": bool(favourite),
+                "pinned": bool(pinned),
+                "group_id": group.id or None,
+                "group_name": names.get(group.id) if group else None,
+            }
+            for session, favourite, pinned, group, _count in data
+        }
+
+    @api.model
+    def _group_names(self, group_ids):
+        """``{group_id: name}`` in a single read, with no record rules in play."""
+        ids = [group_id for group_id in group_ids if group_id]
+        if not ids:
+            return {}
+        return {
+            row["id"]: row["name"]
+            for row in self.env["turnstone.session.group"].sudo().browse(ids).read(["name"])
+        }
+
+    @api.model
     def _find_for(self, session_id, user_id):
         """The row for this pair as the **caller** may see it, or empty.
 

@@ -36,7 +36,7 @@ folder could silently empty their sidebar.
 "Kafka war room", which is the whole point of the folders being personal.
 """
 
-from odoo import fields, models
+from odoo import api, fields, models
 
 
 class TurnstoneSessionGroup(models.Model):
@@ -68,3 +68,22 @@ class TurnstoneSessionGroup(models.Model):
         "unique(user_id, name)",
         "This user already has a group with that name.",
     )
+
+    @api.model
+    def _mine(self):
+        """The caller's OWN folders, in their own order.
+
+        Not `search([])`. `rule_group_manager` widens *reading* to every folder
+        in the database, so for a manager the rules alone answer with the whole
+        team's folders — and this list is what a *chooser for the caller's own
+        sidebar* is built from. Offering somebody else's folder there is a
+        button whose only possible outcome is `_check_group_owned()`'s refusal,
+        and it puts a colleague's folder names on a rail that is supposed to be
+        personal.
+
+        A manager still reads every folder through `search([])` (that is the
+        team-organisation question the manager rule exists for); this method is
+        the narrower read the sidebar wants, and the explicit `user_id` term is
+        what makes it narrower.
+        """
+        return self.search([("user_id", "=", self.env.uid)])
