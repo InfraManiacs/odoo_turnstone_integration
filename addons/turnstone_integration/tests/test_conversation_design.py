@@ -228,6 +228,23 @@ class TestConversationDesign(TransactionCase):
         # And an empty body says so rather than rendering an empty box.
         self.assertIn("No output stored for this call.", self.xml)
 
+    def test_a_tool_result_keeps_its_columns(self):
+        """Tool output is read as a table, so it must not be re-wrapped.
+
+        The mirror stores tool results as the tool printed them — `kubectl get
+        pods` separates its columns with runs of spaces. Wrapped to fit, a value
+        moves under the wrong heading and the table stops meaning anything: on a
+        390px phone `STATUS` wrapped onto the next line and `CrashLoopBackOff`
+        was no longer in its column. The mockup scrolls the block sideways
+        instead, which is what `pre` + `overflow: auto` does and `pre-wrap` does
+        not.
+        """
+        body = _rule_body(self.scss, ".o_ts_step_body")
+        self.assertRegex(body, r"white-space:\s*pre\s*;", "the tool output re-wraps")
+        self.assertNotIn("pre-wrap", body)
+        # The horizontal axis has to be reachable, or `pre` just clips the table.
+        self.assertRegex(body, r"overflow:\s*auto")
+
     # -- criterion 3: nothing is faked -------------------------------------
 
     def test_no_duration_is_invented(self):

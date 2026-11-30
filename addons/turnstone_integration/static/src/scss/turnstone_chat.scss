@@ -1287,8 +1287,13 @@
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
         font-size: 11.5px;
         line-height: 1.55;
-        white-space: pre-wrap;
-        overflow-wrap: anywhere;
+        // `pre`, not `pre-wrap`: this is a tool's output, and its meaning is
+        // its columns — `kubectl get pods` on a 390px phone wrapped the STATUS
+        // value onto the next line and turned the table into noise. So it
+        // keeps its own line breaks and scrolls sideways instead (the rule the
+        // approved mockup draws). `overflow: auto` already gives the horizontal
+        // axis; `pre` is what stops the wrap that made it unreachable.
+        white-space: pre;
     }
 
     .o_ts_step_none {
