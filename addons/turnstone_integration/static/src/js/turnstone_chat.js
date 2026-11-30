@@ -8,7 +8,7 @@ import { _t } from "@web/core/l10n/translation";
 import { user } from "@web/core/user";
 import { browser } from "@web/core/browser/browser";
 import { renderMarkdown } from "@turnstone_integration/js/markdown";
-import { RailMixin } from "@turnstone_integration/js/turnstone_rail";
+import { RailMixin, glyphInitial } from "@turnstone_integration/js/turnstone_rail";
 
 /**
  * Where the chat remembers what this user was looking at.
@@ -150,7 +150,14 @@ export class TurnstoneChat extends RailMixin(Component) {
             showTools: true,
             children: [],
             showChildren: false,
-            expandedTools: {},
+            // Which folded tool runs are open, by run key. Collapsed by default:
+            // the whole point of the redesign is that a conversation reads as
+            // prose, and the machinery is available rather than in the way.
+            openRuns: {},
+            // The approval action surface. Closed by default — the in-flow line
+            // in the thread is what says a decision is waiting, and the mockup
+            // draws that line, not the sheet, as the resting state.
+            approvalOpen: false,
             agents: [],
             mode: "agent",          // "agent" picker, or "custom" full form
             attachments: [],
@@ -166,6 +173,13 @@ export class TurnstoneChat extends RailMixin(Component) {
         // Rendered markdown is cached per message id + body so a poll that
         // changes nothing does not re-parse the whole transcript every 2s.
         this._mdCache = new Map();
+
+        // The grouped transcript for the last body list seen, so a 2s poll that
+        // changes nothing does not rebuild (or re-key) the whole conversation.
+        // Rebuilding is cheap; re-keying is not — a new run key every poll would
+        // close every panel the user had opened.
+        this._blocks = null;
+        this._blocksSig = null;
 
         // localStorage is the only place this survives a reload, and it is
         // namespaced by the signed-in user (see storageKey).
@@ -922,6 +936,12 @@ export class TurnstoneChat extends RailMixin(Component) {
                 return this.fail(res.error);
             }
             this.state.session = res.session;
+            // One decision is one cycle, and the surface always shows the cycle
+            // the server resolves next. Closing it here would hide a second
+            // pending request that just became the current one.
+            if (!(res.session?.pending_approvals || []).length) {
+                this.state.approvalOpen = false;
+            }
             this.maybePoll();
         });
     }
@@ -1060,14 +1080,231 @@ export class TurnstoneChat extends RailMixin(Component) {
         return this._mdCache.get(key);
     }
 
-    toggleTool(messageId) {
-        this.state.expandedTools[messageId] = !this.state.expandedTools[messageId];
+    // -- the conversation as blocks -----------------------------------------
+
+    /**
+     * The transcript, grouped for the prose column.
+     *
+     * Three kinds of block, and the grouping is the redesign:
+     *
+     * * `turn`    — one speaker's texto, rendered as markdown under a speaker
+     *               label. No bubble, no avatar, no alternating alignment: the
+     *               column reads like a transcript, not like a chat app.
+     * * `tools`   — ONE block for a whole run of tool activity, however many
+     *               rows it took. Collapsed by default, summarised by count.
+     * * `guard`   — a Turnstone output-guard notice, which is a warning rather
+     *               than a turn and stays its own line.
+     *
+     * A run opens at the first row that carries tool activity and closes at the
+     * next prose turn, so it sits BETWEEN two spoken turns — which is where the
+     * work happened, and what makes "You said X, it did Y, it answered Z"
+     * readable without the machinery in the middle.
+     *
+     * Every step is a stored row. Nothing here is inferred: `tool_names` holds
+     * the names (arguments are not in the mirror), a `tool` row holds the
+     * result body (truncated to 280 characters at sync, marker and all), and a
+     * run with no name for a result says "Result" rather than inventing one.
+     *
+     * Cached against a signature of the rows that can change a block, because
+     * `conversation` is read on every render and polling runs every 2s.
+     */
+    get conversation() {
+        const session = this.state.session;
+        const msgs = session?.messages ?? [];
+        const showTools = this.state.showTools;
+        const sig = `${showTools}:` + msgs.map((m) => `${m.id}:${m.body?.length ?? 0}:${m.tool_names || ""}`).join("|");
+        if (this._blocks && this._blocksSig === sig) {
+            return this._blocks;
+        }
+
+        const blocks = [];
+        let run = null;
+
+        const openRun = (message) => {
+            if (!run) {
+                run = { kind: "tools", key: "run-" + message.id, steps: [] };
+            }
+            return run;
+        };
+        const flush = () => {
+            if (run) {
+                blocks.push(run);
+                run = null;
+            }
+        };
+
+        for (const message of msgs) {
+            if (message.is_guard_notice) {
+                flush();
+                blocks.push({ kind: "guard", key: "guard-" + message.id, message });
+                continue;
+            }
+            if (message.role === "tool") {
+                if (!showTools) {
+                    continue;
+                }
+                // A result belongs to the call it answers. The mirror stores
+                // the assistant row that made the calls first, then one `tool`
+                // row per result in that order, so the open step is the one
+                // this result answers. When there is no open step (a window
+                // that starts mid-run, say) the result stands alone under
+                // "Result" — unnamed, because no name is stored for it.
+                const block = openRun(message);
+                const waiting = block.steps.find((step) => step.body === null);
+                if (waiting) {
+                    waiting.body = message.body || "";
+                } else {
+                    block.steps.push({ name: null, body: message.body || "" });
+                }
+                continue;
+            }
+            // A user or assistant turn. The prose closes any run in progress:
+            // the work came before the words that summarise it.
+            if (message.body) {
+                flush();
+                blocks.push({ kind: "turn", key: "turn-" + message.id, message });
+            }
+            if (message.tool_names && showTools) {
+                for (const name of String(message.tool_names).split(",")) {
+                    const trimmed = name.trim();
+                    if (trimmed) {
+                        openRun(message).steps.push({ name: trimmed, body: null });
+                    }
+                }
+            }
+        }
+        flush();
+        this._blocks = blocks;
+        this._blocksSig = sig;
+        return blocks;
     }
 
-    /** First line of a tool result, for the collapsed summary. */
-    toolSummary(body) {
-        const first = (body || "").split("\n").find((l) => l.trim()) || "";
-        return first.length > 110 ? first.slice(0, 110) + "\u2026" : first;
+    /**
+     * Who said this. "You" for the person, the agent's own name for the agent.
+     *
+     * `agent_name` is in the session payload; falling back to "Agent" describes
+     * the row's role rather than naming a particular agent, which is what an
+     * assistant row without a configured agent actually is.
+     */
+    speakerFor(message) {
+        if (message.role === "user") {
+            return _t("You");
+        }
+        return this.state.session?.agent_name || _t("Agent");
+    }
+
+    /**
+     * "2 tool calls" — counted from the stored rows, never estimated.
+     *
+     * A step with a name is a call the mirror recorded. A step without one is a
+     * result the mirror recorded but cannot name. Both are counted, and the two
+     * are said separately when both are present, because "3 tool calls" over a
+     * run of three orphan results would be a number nothing supports.
+     */
+    runSummary(block) {
+        const calls = block.steps.filter((step) => step.name).length;
+        const results = block.steps.length - calls;
+        const parts = [];
+        if (calls) {
+            parts.push(calls === 1 ? _t("1 tool call") : _t("%s tool calls", calls));
+        }
+        if (results) {
+            parts.push(results === 1 ? _t("1 result") : _t("%s results", results));
+        }
+        return parts.join(" · ");
+    }
+
+    /** The label on one expanded step: the stored tool name, or what it is. */
+    stepLabel(step) {
+        return step.name ? _t("Ran — %s", step.name) : _t("Result");
+    }
+
+    /**
+     * "1 tool call", "3 tool calls" — for the header's own count where the
+     * number is already on the session. Not used for the folded runs: those
+     * count their own stored steps (see runSummary).
+     */
+    toolCallLabel(count) {
+        return count === 1 ? _t("1 tool call") : _t("%s tool calls", count);
+    }
+
+    /**
+     * Open or close one folded run.
+     *
+     * Held in state rather than left to `<details>` so a re-render restores what
+     * the user chose: the transcript is re-rendered on every 2s poll, and an
+     * uncontrolled disclosure would be rebuilt shut under the reader's cursor.
+     */
+    toggleRun(key) {
+        this.state.openRuns[key] = !this.state.openRuns[key];
+    }
+
+    // -- approvals ----------------------------------------------------------
+
+    /**
+     * The approval the Decide buttons act on, or null.
+     *
+     * `POST /turnstone/session/approve` resolves the FIRST pending cycle, and
+     * `pending_approvals` is every cycle flattened. So the surface presents one
+     * decision — the one the server will actually resolve — and counts the rest
+     * instead of offering buttons that would act on a different cycle than the
+     * one they are drawn beside.
+     */
+    get pendingApproval() {
+        return (this.state.session?.pending_approvals || [])[0] || null;
+    }
+
+    get approvalCount() {
+        return (this.state.session?.pending_approvals || []).length;
+    }
+
+    /**
+     * What is true about the preview on the approval surface.
+     *
+     * Two separate facts, and both matter to someone deciding:
+     *
+     * * the preview is Turnstone's own text for the call, stored verbatim —
+     *   this is not a summary the client wrote;
+     * * tool OUTPUT is truncated to 280 characters when it is mirrored
+     *   (`turnstone_message._render`), so a long command or argument list can
+     *   be short of its end, and a truncated body carries a `…` marker.
+     *
+     * Saying the number is the point: a person approving a destructive command
+     * is entitled to know what they are not being shown.
+     */
+    get approvalTruncationNote() {
+        return _t(
+            "Tool output is stored truncated at 280 characters, so a long command may be cut off. " +
+                "The preview above is Turnstone's own text for this call, stored as it arrived."
+        );
+    }
+
+    openApproval() {
+        this.state.approvalOpen = true;
+    }
+
+    closeApproval() {
+        this.state.approvalOpen = false;
+    }
+
+    /**
+     * The line under the composer.
+     *
+     * The keyboard convention is worth stating once (Enter sends, which is not
+     * every app's choice) and so is the attach limit, because both are things a
+     * person otherwise discovers by losing a message or a file.
+     */
+    get composerNote() {
+        const keys = _t("Enter to send · Shift+Enter for a new line");
+        if (!this.state.session?.supports_attachments) {
+            return keys;
+        }
+        return _t("%(keys)s · attach images, PDF, text/CSV/JSON", { keys });
+    }
+
+    /** The header glyph: the same initial the rail's row draws for this session. */
+    get sessionGlyph() {
+        return glyphInitial(this.state.session?.name);
     }
 
     /**
