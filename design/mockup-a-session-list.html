@@ -1,237 +1,161 @@
 <!DOCTYPE html>
 <!--
-  OTI-5824 — Mockup A v3: Turnstone "Chats" (session list) inside the Odoo 19 backend shell.
-  DRAWN FROM refs/muse images/ (owner's own Muse screenshots, 2026-11-30):
-    - bubble-free reading surfaces, near-black field, grey text, ~1.7 line height (screenshot 1)
-    - 64px left icon rail carries navigation (all three screenshots)
-    - search overlay with "Recents" rows: name + first-line preview + relative time (screenshot 2)
-    - empty state = centered icon, one line, one filled pill button (screenshot 3)
-    - header carries only a "Chats" pill + Call/Invite (screenshot 1); Odoo's bar/breadcrumb replace Call/Invite here
-  Odoo shell (top bar + breadcrumb) is drawn around the OWL content region so reviewers see
-  it is a client action, not a standalone page. Shell follows Odoo 19: aubergine #4F3760 navbar, Inter.
-  States: data-setstate on the switcher; themes: data-settheme. capture.mjs reads these.
-  Builder notes: rows map to turnstone.session._as_list_item(); pin/favourite/group are new
-  per-user prefs; "waiting for your go-ahead" maps to has_pending_approval (amber dot).
+  OTI-5824 — Mockup A v4: "Your conversations" — session list, drawn ONLY from
+  design/chat-inventory.md (#5844). Every element is backed; the map is on the ticket.
+
+  WHAT THIS FRAME IS: the content region of the OWL client action `turnstone_integration.chat`.
+  The action declares NO control panel (grep o_control_panel → 0), so there is no breadcrumb,
+  no search view chrome — and none is drawn. Odoo's own navbar sits above this region but is
+  not ours to draw, so it is not here. What you see is what the action owns.
+
+  NOTHING FROM THE CUT LIST IS DRAWN: no 64px icon rail (Notes/Ideas/Tasks/Boards/Exports/
+  Settings/search-as-icon), no Odoo navbar/breadcrumb/systray/control-panel pills as our chrome,
+  no search-row ···, no ★/··· as control-panel pills, no mic, no context-panel strip,
+  no "See all scheduled tasks", NO SUGGESTION CHIPS.
+
+  ELEMENT → BACKING (inventory verdict):
+    filter field ............ client-side filter over name/skill/agent_name in _as_list_item — DERIVABLE (titles only; labelled)
+    + New chat .............. the `+` in the sidebar head today (turnstone_chat.xml:12) — EXISTS
+    ✎ Rename ................ name is writable, sync preserves user renames (:866-871); needs ~20 lines of UI/route — EXISTS (capability)
+    📌 Pin / ★ Favourite .... turnstone.session.preference{pinned,favourite} — NEEDS BACKEND (badged ·1)
+    Groups (Kafka war room) . turnstone.session.group + group_id on the preference row — NEEDS BACKEND (badged ·1)
+    Archive ................. turnstone.session.active Boolean — NEEDS BACKEND one field (badged ·1)
+    relative time ........... last_activity in _as_list_item, drawn nowhere today — DERIVABLE
+    agent · N messages ...... agent_name (in payload, unrendered) + message_count — EXISTS/DERIVABLE
+    preview line ............ turnstone.session.preview Char written on sync — NEEDS BACKEND one field (badged ·1)
+    Waiting for you ......... has_pending_approval — EXISTS (today an `!` badge; restyled as words)
+    Recents group ........... ring buffer in the existing localStorage key — DERIVABLE (one device; badged ·2)
+    window note ............. _session_list is 60 open + 20 closed, no offset/has_more — EXISTS (constraint, stated honestly)
+    archived row ............ closed sessions are served (20) and today drawn with state label — EXISTS (dimmed)
+  States: data-setstate; themes: data-settheme. capture.mjs reads these.
 -->
 <html lang="en" data-theme="dark" data-state="filled">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Turnstone Chats — session list mockup v3</title>
+<title>Turnstone chats — session list v4</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;450;500;600&display=swap" rel="stylesheet">
 <style>
-  /* ---------- tokens: dark is lifted from the Muse screenshots; light is DESIGNED, not inverted ---------- */
   :root[data-theme="dark"]{
-    --odoo-bar:#4F3760; --odoo-bar-ink:#fff;
-    --field:#0f0f10;            /* muse near-black */
-    --rail:#0a0a0b;             /* slightly darker icon rail */
-    --surface:#161617;          /* composer / hover surfaces */
-    --surface-2:#1c1c1e;
-    --prose:#c9c9c9;            /* assistant/list body grey */
-    --prose-dim:#8f8f92;
-    --faint:#5c5c60;
-    --rule:rgba(255,255,255,.08);
-    --rule-dash:rgba(255,255,255,.22);
-    --ink:#f2f2f3;
-    --amber:#e0a63c;            /* waiting-for-you dot */
-    --green:#3fb950;            /* live dot, muse "Connected" */
-    --accent:#f2f2f3;
-    --accent-ink:#111;
-    --sheet:#1a1a1c;
+    --field:#0f0f10; --surface:#161617; --surface-2:#1c1c1e;
+    --prose:#c9c9c9; --prose-dim:#8f8f92; --faint:#5c5c60;
+    --rule:rgba(255,255,255,.08); --rule-dash:rgba(255,255,255,.22);
+    --ink:#f2f2f3; --amber:#e0a63c; --green:#3fb950;
+    --accent:#f2f2f3; --accent-ink:#111; --sheet:#1a1a1c;
+    --badge-bg:rgba(224,166,60,.14); --badge-ink:#e0a63c;
   }
   :root[data-theme="light"]{
-    --odoo-bar:#4F3760; --odoo-bar-ink:#fff;
-    --field:#f8f7f5;            /* warm paper, calm from separation not low contrast */
-    --rail:#f1efec;
-    --surface:#ffffff;
-    --surface-2:#efedea;
-    --prose:#37342f;            /* strong, warm body text */
-    --prose-dim:#6d6a64;
-    --faint:#a09c95;
-    --rule:rgba(40,35,30,.10);
-    --rule-dash:rgba(40,35,30,.30);
-    --ink:#1b1a17;
-    --amber:#a06a08;
-    --green:#2e7d3a;
-    --accent:#1b1a17;           /* ink pill buttons — weight, not colour */
-    --accent-ink:#f8f7f5;
-    --sheet:#ffffff;
+    --field:#f8f7f5; --surface:#ffffff; --surface-2:#efedea;
+    --prose:#37342f; --prose-dim:#6d6a64; --faint:#a09c95;
+    --rule:rgba(40,35,30,.10); --rule-dash:rgba(40,35,30,.30);
+    --ink:#1b1a17; --amber:#a06a08; --green:#2e7d3a;
+    --accent:#1b1a17; --accent-ink:#f8f7f5; --sheet:#ffffff;
+    --badge-bg:rgba(160,106,8,.10); --badge-ink:#7a5206;
   }
   *{box-sizing:border-box;margin:0;padding:0}
   html,body{height:100%}
-  body{
-    font-family:'Inter',system-ui,sans-serif;
-    background:var(--field);color:var(--prose);
-    font-size:15px;line-height:1.7;
-    -webkit-font-smoothing:antialiased;
-  }
-
-  /* ===================== ODOO SHELL ===================== */
-  .o_navbar{
-    height:46px;background:var(--odoo-bar);color:var(--odoo-bar-ink);
-    display:flex;align-items:center;gap:14px;padding:0 12px;
-    font-size:14px;flex:none;
-  }
-  .o_navbar .burger{width:34px;height:34px;border-radius:6px;display:grid;place-items:center;opacity:.9}
-  .o_navbar .brand{font-weight:600;letter-spacing:.01em;display:flex;align-items:center;gap:10px}
-  .o_navbar .brand .appdot{width:20px;height:20px;border-radius:5px;background:rgba(255,255,255,.18);display:grid;place-items:center;font-size:11px}
-  .o_navbar .menu{display:flex;gap:2px;margin-left:8px}
-  .o_navbar .menu span{padding:5px 10px;border-radius:6px;opacity:.75;white-space:nowrap}
-  .o_navbar .menu span.on{background:rgba(255,255,255,.16);opacity:1}
-  .o_navbar .sp{flex:1}
-  .o_navbar .systray{display:flex;align-items:center;gap:4px;opacity:.9}
-  .o_navbar .systray i{width:30px;height:30px;border-radius:6px;display:grid;place-items:center;font-style:normal}
-  .o_navbar .avatar{width:28px;height:28px;border-radius:50%;background:rgba(255,255,255,.25);display:grid;place-items:center;font-size:11px;font-weight:600}
-
-  .o_control{
-    height:44px;flex:none;display:flex;align-items:center;gap:10px;padding:0 16px;
-    background:var(--field);border-bottom:1px solid var(--rule);
-  }
-  .o_control .crumb{font-size:15px;color:var(--prose-dim);display:flex;align-items:center;gap:8px;white-space:nowrap;overflow:hidden}
-  .o_control .crumb b{color:var(--ink);font-weight:600}
-  .o_control .crumb .sep{opacity:.5}
-  .o_control .sp{flex:1}
-  .o_control .cp-btn{
-    height:30px;padding:0 12px;border-radius:999px;border:1px solid var(--rule);
-    color:var(--prose-dim);font-size:12.5px;display:flex;align-items:center;gap:6px;white-space:nowrap;
-  }
-
-  /* ===================== CONTENT REGION (the OWL client action) ===================== */
-  .ts{flex:1;display:flex;min-height:0}
+  body{font-family:'Inter',system-ui,sans-serif;background:var(--field);color:var(--prose);font-size:15px;line-height:1.7;-webkit-font-smoothing:antialiased}
   .app{height:100vh;display:flex;flex-direction:column}
 
-  /* 64px icon rail — navigation lives here (Muse screenshots 1–3) */
-  .rail{
-    width:64px;flex:none;background:var(--rail);border-right:1px solid var(--rule);
-    display:flex;flex-direction:column;align-items:center;padding:14px 0;gap:6px;
-  }
-  .rail a{
-    width:42px;height:42px;border-radius:12px;display:grid;place-items:center;color:var(--prose-dim);
-    text-decoration:none;position:relative;
-  }
-  .rail a.on{color:var(--ink);background:var(--surface)}
-  .rail a.on::before{content:"";position:absolute;left:-11px;top:10px;bottom:10px;width:2px;border-radius:2px;background:var(--ink)}
-  .rail svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
-  .rail .sp{flex:1}
-  .rail .pulse-anchor{position:relative}
-  .pulse{position:absolute;top:7px;right:7px;width:7px;height:7px;border-radius:50%;background:var(--green);animation:breath 2.2s ease-in-out infinite}
-  .pulse.amber{background:var(--amber)}
-  @keyframes breath{0%,100%{opacity:.45;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}
-  @media (prefers-reduced-motion:reduce){.pulse{animation:none;opacity:1}}
+  /* the OWL action owns a content region: list column + detail pane, nothing above it */
+  .ts{flex:1;display:flex;min-height:0}
 
-  /* list column */
-  .list{
-    width:400px;flex:none;border-right:1px solid var(--rule);display:flex;flex-direction:column;min-height:0;background:var(--field);
+  .list{width:400px;flex:none;border-right:1px solid var(--rule);display:flex;flex-direction:column;min-height:0;background:var(--field)}
+  .list-head{padding:14px 16px 8px;flex:none}
+  .list-head .top{display:flex;align-items:center;gap:10px}
+  .list-head h1{color:var(--ink);font-size:17px;font-weight:600;flex:1;letter-spacing:-.01em}
+  .newchat{
+    height:32px;padding:0 14px;border-radius:999px;background:var(--accent);color:var(--accent-ink);
+    font-weight:600;font-size:12.5px;border:none;display:inline-flex;align-items:center;gap:6px;cursor:pointer;
   }
-  .list-head{padding:14px 16px 10px;flex:none}
-  .chats-pill{
-    display:inline-flex;align-items:center;gap:8px;height:36px;padding:0 16px;border-radius:999px;
-    border:1px solid var(--rule);color:var(--ink);font-weight:500;font-size:14.5px;background:transparent;
-  }
-  .chats-pill svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round}
-  .searchrow{display:flex;gap:8px;align-items:center;margin-top:12px}
   .search{
-    flex:1;height:38px;border-radius:999px;border:1px solid var(--rule);background:transparent;
+    margin-top:12px;height:38px;border-radius:999px;border:1px solid var(--rule);background:transparent;
     display:flex;align-items:center;gap:9px;padding:0 14px;color:var(--prose-dim);font-size:13.5px;
   }
-  .search svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round}
+  .search svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;flex:none}
   .search input{background:none;border:none;outline:none;color:var(--ink);font:inherit;width:100%}
   .search input::placeholder{color:var(--faint)}
-  .overflow-dot{width:36px;height:36px;border-radius:50%;display:grid;place-items:center;color:var(--prose-dim);letter-spacing:2px;font-weight:600}
+  .search-note{font-size:11px;color:var(--faint);padding:5px 14px 0}
 
   .list-body{flex:1;overflow-y:auto;padding:2px 8px 20px}
-  .group-label{
-    font-size:11.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--faint);
-    padding:16px 10px 6px;display:flex;align-items:center;gap:8px;font-weight:500;
-  }
+  .group-label{font-size:11.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--faint);padding:16px 10px 6px;display:flex;align-items:center;gap:8px;font-weight:500}
   .group-label .n{font-weight:400;opacity:.8}
-
-  .row{
-    position:relative;display:flex;gap:12px;padding:11px 10px;border-radius:14px;cursor:pointer;align-items:flex-start;
+  .nb{ /* needs-backend badge — the honesty layer */
+    font-size:9.5px;letter-spacing:.05em;text-transform:none;color:var(--badge-ink);
+    background:var(--badge-bg);border-radius:999px;padding:1px 8px;font-weight:600;vertical-align:1px;
   }
+
+  .row{position:relative;display:flex;gap:12px;padding:11px 10px;border-radius:14px;cursor:pointer;align-items:flex-start}
   .row:hover{background:var(--surface)}
   .row.on{background:var(--surface)}
-  .row .glyph{
-    width:36px;height:36px;border-radius:50%;flex:none;display:grid;place-items:center;
-    background:var(--surface-2);color:var(--prose-dim);font-size:13px;font-weight:500;position:relative;
-  }
+  .row .glyph{width:36px;height:36px;border-radius:50%;flex:none;display:grid;place-items:center;background:var(--surface-2);color:var(--prose-dim);font-size:13px;font-weight:500;position:relative}
   .row .glyph .dot{position:absolute;bottom:-1px;right:-1px;width:9px;height:9px;border-radius:50%;border:2px solid var(--field)}
   .row .glyph .dot.amber{background:var(--amber)}
   .row .glyph .dot.green{background:var(--green);animation:breath 2.2s ease-in-out infinite}
+  @keyframes breath{0%,100%{opacity:.45;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}
+  @media (prefers-reduced-motion:reduce){.dot,.waitdot{animation:none!important;opacity:1}}
   .row .mid{flex:1;min-width:0}
-  .row .t1{display:flex;align-items:baseline;gap:8px}
+  .row .t1{display:flex;align-items:baseline;gap:7px}
   .row .name{color:var(--ink);font-weight:500;font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
   .row .star{color:var(--amber);flex:none;font-size:13px}
   .row .time{color:var(--faint);font-size:12px;flex:none}
-  .row .preview{color:var(--prose-dim);font-size:13px;line-height:1.45;margin-top:1px;
-    display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden}
+  .row .preview{color:var(--prose-dim);font-size:13px;line-height:1.45;margin-top:1px;display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden}
   .row .preview .you{color:var(--faint)}
-  .row .meta{display:flex;align-items:center;gap:8px;margin-top:3px;font-size:11.5px;color:var(--faint)}
-  .row .meta .agent{color:var(--faint)}
-  .row .meta .msgs{opacity:.8}
+  .row .meta{display:flex;align-items:center;gap:6px;margin-top:3px;font-size:11.5px;color:var(--faint)}
   .row .waiting{color:var(--amber);font-size:12px;display:flex;align-items:center;gap:6px;margin-top:3px}
-  .row .waiting i{width:6px;height:6px;border-radius:50%;background:var(--amber);font-style:normal;animation:breath 2.2s ease-in-out infinite}
+  .waitdot{width:6px;height:6px;border-radius:50%;background:var(--amber);display:inline-block;animation:breath 2.2s ease-in-out infinite}
   .row .kebab{position:absolute;right:6px;top:8px;width:28px;height:28px;border-radius:8px;display:none;place-items:center;color:var(--faint);font-weight:600;letter-spacing:1px}
   .row:hover .kebab{display:grid}
+  .row.archived .mid{opacity:.55}
+  .row .closedtag{font-size:10px;color:var(--faint);border:1px solid var(--rule);border-radius:999px;padding:0 8px;flex:none}
 
-  /* empty state (screenshot 3) */
+  /* window note — the honest statement about the 60+20 listing */
+  .window-note{margin:18px 10px 4px;border-top:1px solid var(--rule);padding-top:12px;font-size:12px;color:var(--faint);line-height:1.6}
+  .window-note b{color:var(--prose-dim);font-weight:500}
+  .window-note a{color:var(--prose-dim);text-decoration:underline;text-underline-offset:2px}
+
   .empty{flex:1;display:none;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:40px 28px;color:var(--prose-dim)}
   .empty svg{width:44px;height:44px;stroke:var(--faint);fill:none;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round;margin-bottom:18px}
   .empty h2{color:var(--ink);font-weight:500;font-size:16px;margin-bottom:6px}
   .empty p{font-size:13.5px;max-width:30ch;line-height:1.6}
-  .empty .cta{
-    margin-top:20px;height:38px;padding:0 20px;border-radius:999px;background:var(--accent);color:var(--accent-ink);
-    font-weight:500;font-size:13.5px;display:inline-flex;align-items:center;border:none;
-  }
+  .empty .cta{margin-top:20px;height:38px;padding:0 20px;border-radius:999px;background:var(--accent);color:var(--accent-ink);font-weight:500;font-size:13.5px;display:inline-flex;align-items:center;border:none;cursor:pointer}
 
-  /* detail pane placeholder (desktop only, keeps composition honest) */
   .detail{flex:1;display:flex;align-items:center;justify-content:center;color:var(--faint);font-size:13.5px;min-width:0}
-  .detail .hint{max-width:34ch;text-align:center;line-height:1.7}
+  .detail .hint{max-width:36ch;text-align:center;line-height:1.7}
+  .detail .hint b{color:var(--prose-dim);font-weight:500}
 
-  /* bottom sheet (file into a group) */
+  /* row sheet (the kebab's menu — drawn as a bottom sheet, works on phone and desktop) */
   .scrim{position:fixed;inset:0;background:rgba(20,15,10,.5);display:none;z-index:40}
-  .sheet{
-    position:fixed;left:50%;bottom:0;transform:translateX(-50%);width:min(480px,100%);
-    background:var(--sheet);border:1px solid var(--rule);border-bottom:none;border-radius:20px 20px 0 0;
-    padding:10px 8px calc(14px + env(safe-area-inset-bottom));display:none;z-index:41;
-  }
+  .sheet{position:fixed;left:50%;bottom:0;transform:translateX(-50%);width:min(480px,100%);background:var(--sheet);border:1px solid var(--rule);border-bottom:none;border-radius:20px 20px 0 0;padding:10px 8px calc(14px + env(safe-area-inset-bottom));display:none;z-index:41}
   .sheet .grab{width:36px;height:4px;border-radius:2px;background:var(--rule-dash);margin:2px auto 12px}
-  .sheet h3{color:var(--ink);font-size:14px;font-weight:500;padding:0 16px 8px}
-  .sheet .opt{
-    display:flex;align-items:center;gap:12px;padding:12px 16px;border-radius:12px;color:var(--prose);font-size:14.5px;
-  }
+  .sheet h3{color:var(--ink);font-size:14px;font-weight:500;padding:0 16px 4px}
+  .sheet .opt{display:flex;align-items:center;gap:12px;padding:11px 16px;border-radius:12px;color:var(--prose);font-size:14.5px}
   .sheet .opt:hover{background:var(--surface)}
   .sheet .opt svg{width:18px;height:18px;stroke:var(--prose-dim);fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex:none}
-  .sheet .opt .star-ic{stroke:var(--amber)}
+  .sheet .opt .lbl{flex:1}
   .sheet .sep{height:1px;background:var(--rule);margin:6px 14px}
   .sheet .sub{color:var(--faint);font-size:11.5px;letter-spacing:.06em;text-transform:uppercase;padding:10px 16px 2px}
+  .sheet .rename{margin:6px 16px 2px;height:38px;border-radius:10px;border:1px solid var(--rule-dash);background:transparent;display:flex;align-items:center;padding:0 12px;color:var(--ink);font-size:14px}
+  .sheet .rename span{border-bottom:1px dashed var(--rule-dash)}
 
-  [data-state="empty"] .list-body,[data-state="empty"] .list-head .searchrow{display:none}
+  [data-state="empty"] .list-body,[data-state="empty"] .list-head .search,[data-state="empty"] .list-head .search-note{display:none}
   [data-state="empty"] .empty{display:flex}
   [data-state="sheet"] .scrim,[data-state="sheet"] .sheet{display:block}
-  [data-state="search"] .list-body .nosearch{display:none}
-  [data-state="search"] .list-body .onlysearch{display:block}
-  .onlysearch{display:none}
+  .onlyfilter,.onlyrecents{display:none}
+  [data-state="filter"] .list-body .nofilter{display:none}
+  [data-state="filter"] .list-body .onlyfilter{display:block}
+  [data-state="recents"] .list-body .nofilter{display:none}
+  [data-state="recents"] .list-body .onlyrecents{display:block}
+  [data-state="recents"] .list-head .search input{color:var(--faint)}
 
-  /* ===================== phone ===================== */
   @media (max-width:760px){
-    .o_navbar{height:44px;gap:8px;padding:0 8px}
-    .o_navbar .menu,.o_navbar .systray i.hideable{display:none}
-    .o_navbar .brand span.appname{display:none}
-    .o_control{height:40px;padding:0 12px}
-    .o_control .cp-btn{display:none}
-    .rail{display:none}              /* rail folds away on phone; list goes full-bleed */
     .list{width:100%;border-right:none}
     .detail{display:none}
     .list-head{padding-top:10px}
   }
 
-  /* ===================== dev switcher ===================== */
-  .devbar{
-    position:fixed;right:10px;top:56px;z-index:99;background:#222;border:1px solid #444;border-radius:10px;
-    padding:8px;display:flex;flex-direction:column;gap:6px;font:11px system-ui;color:#ddd;max-width:170px;
-  }
+  .devbar{position:fixed;right:10px;top:10px;z-index:99;background:#222;border:1px solid #444;border-radius:10px;padding:8px;display:flex;flex-direction:column;gap:6px;font:11px system-ui;color:#ddd;max-width:180px}
   @media (max-width:760px){ .devbar{transform:scale(.72);transform-origin:top right} }
   .devbar b{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:#999}
   .devbar button{background:#333;color:#eee;border:1px solid #555;border-radius:6px;padding:3px 8px;font:11px system-ui;cursor:pointer;text-align:left}
@@ -240,113 +164,77 @@
 </head>
 <body>
 <div class="app">
-
-  <!-- ======== Odoo 19 top bar ======== -->
-  <div class="o_navbar">
-    <span class="burger"><svg width="18" height="18" viewBox="0 0 24 24" stroke="#fff" fill="none" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></span>
-    <span class="brand"><span class="appdot">T</span><span class="appname">Turnstone</span></span>
-    <nav class="menu">
-      <span class="on">Chats</span><span>Agents</span><span>Sessions</span><span>Live</span><span>Schedules</span><span>Audit</span><span>Configuration</span>
-    </nav>
-    <span class="sp"></span>
-    <span class="systray">
-      <i class="hideable">◔</i><i class="hideable">✉</i><i class="hideable">⚙</i>
-      <span class="avatar">JS</span>
-    </span>
-  </div>
-
-  <!-- ======== Odoo breadcrumb / control panel ======== -->
-  <div class="o_control">
-    <div class="crumb"><b>Turnstone</b><span class="sep">›</span><span>Chats</span></div>
-    <span class="sp"></span>
-    <span class="cp-btn">⚙&nbsp; Preferences</span>
-    <span class="cp-btn">?&nbsp; Help</span>
-  </div>
-
-  <!-- ======== OWL client action region ======== -->
+  <!-- ======== OWL client action content region (no chrome above it: the action declares no control panel) ======== -->
   <div class="ts">
-    <!-- icon rail -->
-    <nav class="rail">
-      <a class="on pulse-anchor" title="Chats"><svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/></svg><span class="pulse amber"></span></a>
-      <a title="Search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></a>
-      <a title="Notes"><svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg></a>
-      <a title="Ideas"><svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10c.8.8 1 1.6 1 3h6c0-1.4.2-2.2 1-3a6 6 0 0 0-4-10z"/></svg></a>
-      <a title="Tasks"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/></svg></a>
-      <a title="Boards"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg></a>
-      <a title="New chat"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M12 9v6M9 12h6"/></svg></a>
-      <span class="sp"></span>
-      <a title="Exports"><svg viewBox="0 0 24 24"><path d="M12 4v10m0 0 4-4m-4 4-4-4"/><path d="M5 19h14"/></svg></a>
-      <a title="Settings"><svg viewBox="0 0 24 24"><path d="M4 8h10M18 8h2M4 16h2M10 16h10"/><circle cx="16" cy="8" r="2.2"/><circle cx="8" cy="16" r="2.2"/></svg></a>
-    </nav>
-
-    <!-- list column -->
     <section class="list">
       <div class="list-head">
-        <span class="chats-pill"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>Chats</span>
-        <div class="searchrow">
-          <div class="search">
-            <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-            <input placeholder="Search" value="">
-          </div>
-          <span class="overflow-dot">···</span>
+        <div class="top">
+          <h1>Your conversations</h1>
+          <button class="newchat">+ New chat</button>
         </div>
+        <div class="search">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input placeholder="Filter by name, agent or skill" value="">
+        </div>
+        <div class="search-note">Titles only — searching inside conversations needs transcript search (backend).</div>
       </div>
 
       <div class="list-body">
-        <!-- ============ FILLED state ============ -->
-        <div class="nosearch">
-          <div class="group-label">Pinned <span class="n">2</span></div>
+        <!-- ============ FILLED ============ -->
+        <div class="nofilter">
+          <div class="group-label">Recents <span class="nb">local, this device</span></div>
 
           <div class="row on">
             <span class="glyph">K<span class="dot amber"></span></span>
             <div class="mid">
-              <div class="t1"><span class="name">Kafka lag on fulfilment consumers</span><span class="star">★</span><span class="time">11:41</span></div>
-              <div class="preview">Both consumers are healthy after the restart — lag is draining and should clear in ~20 minutes.</div>
-              <div class="waiting"><i></i>Waiting for your go-ahead</div>
+              <div class="t1"><span class="name">Kafka lag on fulfilment consumers</span><span class="star">★</span><span class="time">2h ago</span></div>
+              <div class="preview">Both consumers are healthy after the restart — lag is draining and should clear in ~20 minutes. <span class="nb">preview ·1</span></div>
+              <div class="meta"><span>Kafka Ops</span><span>·</span><span>86 messages</span><span>·</span><span>renamed by you</span></div>
+              <div class="waiting"><span class="waitdot"></span>Waiting for your go-ahead</div>
             </div>
             <span class="kebab">···</span>
           </div>
 
           <div class="row">
-            <span class="glyph">C<span class="dot green"></span></span>
+            <span class="glyph">C</span>
             <div class="mid">
-              <div class="t1"><span class="name">Chevelle vs Florence — Monday run</span><span class="time">09:12</span></div>
-              <div class="preview">Did the Chevelle seller reply, and can you leave by 8:00 AM? If yes, go Chevelle today.</div>
-              <div class="meta"><span class="agent">Scout</span><span>·</span><span class="msgs">86 messages</span></div>
+              <div class="t1"><span class="name">Chevelle vs Florence — Monday run</span><span class="time">5h ago</span></div>
+              <div class="preview">Did the Chevelle seller reply, and can you leave by 8:00 AM? If yes, go Chevelle today. <span class="nb">preview ·1</span></div>
+              <div class="meta"><span>Scout</span><span>·</span><span>23 messages</span></div>
             </div>
             <span class="kebab">···</span>
           </div>
 
-          <div class="group-label">Favourites <span class="n">2</span></div>
+          <div class="group-label">Pinned <span class="n">2</span> <span class="nb">·1 pref model</span></div>
+
+          <div class="row">
+            <span class="glyph">W</span>
+            <div class="mid">
+              <div class="t1"><span class="name">Weekly invoices digest</span><span class="time">Fri</span></div>
+              <div class="preview">14 invoices went out, 11 paid, 2 overdue past 30 days — the two that matter are listed first. <span class="nb">preview ·1</span></div>
+              <div class="meta"><span>Ledger</span><span>·</span><span>31 messages</span></div>
+            </div>
+            <span class="kebab">···</span>
+          </div>
 
           <div class="row">
             <span class="glyph">3</span>
             <div class="mid">
               <div class="t1"><span class="name">300ZX timing belt quote</span><span class="star">★</span><span class="time">Yesterday</span></div>
-              <div class="preview"><span class="you">You:</span> What should a timing belt job run on a '86 300ZX in this area?</div>
-              <div class="meta"><span class="agent">Scout</span><span>·</span><span class="msgs">12 messages</span></div>
+              <div class="preview"><span class="you">You:</span> What should a timing belt job run on a '86 300ZX in this area? <span class="nb">preview ·1</span></div>
+              <div class="meta"><span>Scout</span><span>·</span><span>12 messages</span><span>·</span><span>favourite</span></div>
             </div>
             <span class="kebab">···</span>
           </div>
 
-          <div class="row">
-            <span class="glyph">W</span>
-            <div class="mid">
-              <div class="t1"><span class="name">Weekly invoices digest</span><span class="star">★</span><span class="time">Fri</span></div>
-              <div class="preview">14 invoices went out, 11 paid, 2 overdue past 30 days — the two that matter are listed first.</div>
-              <div class="meta"><span class="agent">Ledger</span><span>·</span><span class="msgs">31 messages</span></div>
-            </div>
-            <span class="kebab">···</span>
-          </div>
-
-          <div class="group-label">Kafka war room <span class="n">3</span></div>
+          <div class="group-label">Kafka war room <span class="n">3</span> <span class="nb">·1 group model</span></div>
 
           <div class="row">
             <span class="glyph">R</span>
             <div class="mid">
               <div class="t1"><span class="name">Rebalance after broker 2 restart</span><span class="time">Yesterday</span></div>
-              <div class="preview">Partition leadership is back to even; no under-replicated partitions left.</div>
-              <div class="meta"><span class="agent">Kafka Ops</span><span>·</span><span class="msgs">18 messages</span></div>
+              <div class="preview">Partition leadership is back to even; no under-replicated partitions left. <span class="nb">preview ·1</span></div>
+              <div class="meta"><span>Kafka Ops</span><span>·</span><span>18 messages</span></div>
             </div>
             <span class="kebab">···</span>
           </div>
@@ -355,18 +243,8 @@
             <span class="glyph">S</span>
             <div class="mid">
               <div class="t1"><span class="name">Schema registry 409s on orders-v3</span><span class="time">Tue</span></div>
-              <div class="preview">The 409s were one producer still on the old subject naming; it's been redeployed.</div>
-              <div class="meta"><span class="agent">Kafka Ops</span><span>·</span><span class="msgs">9 messages</span></div>
-            </div>
-            <span class="kebab">···</span>
-          </div>
-
-          <div class="row">
-            <span class="glyph">L</span>
-            <div class="mid">
-              <div class="t1"><span class="name">Lag alerts tuning</span><span class="time">Nov 21</span></div>
-              <div class="preview">Alert threshold moved to 10k messages for 5 minutes so nightly batch stops paging you.</div>
-              <div class="meta"><span class="agent">Kafka Ops</span><span>·</span><span class="msgs">22 messages</span></div>
+              <div class="preview">The 409s were one producer still on the old subject naming; it's been redeployed. <span class="nb">preview ·1</span></div>
+              <div class="meta"><span>Kafka Ops</span><span>·</span><span>9 messages</span></div>
             </div>
             <span class="kebab">···</span>
           </div>
@@ -377,30 +255,37 @@
             <span class="glyph">H</span>
             <div class="mid">
               <div class="t1"><span class="name">House hunting — Boiling Springs</span><span class="time">Nov 20</span></div>
-              <div class="preview">Two listings under budget with a garage; the larger one is 12 minutes from work.</div>
-              <div class="meta"><span class="agent">Scout</span><span>·</span><span class="msgs">47 messages</span></div>
+              <div class="preview">Two listings under budget with a garage; the larger one is 12 minutes from work. <span class="nb">preview ·1</span></div>
+              <div class="meta"><span>Scout</span><span>·</span><span>47 messages</span></div>
             </div>
             <span class="kebab">···</span>
           </div>
 
-          <div class="row">
+          <div class="row archived">
             <span class="glyph">O</span>
             <div class="mid">
-              <div class="t1"><span class="name">Odoo upgrade runbook</span><span class="time">Nov 18</span></div>
-              <div class="preview">Stage the 18 → 19 upgrade on the mirror first; the risky part is the payroll localisation.</div>
-              <div class="meta"><span class="agent">Ledger</span><span>·</span><span class="msgs">15 messages</span></div>
+              <div class="t1"><span class="name">Odoo upgrade runbook</span><span class="closedtag">Closed</span><span class="time">Nov 18</span></div>
+              <div class="preview">Stage the 18 → 19 upgrade on the mirror first; the risky part is the payroll localisation. <span class="nb">preview ·1</span></div>
+              <div class="meta"><span>Ledger</span><span>·</span><span>15 messages</span><span>·</span><span>archive to hide <span class="nb">·1</span></span></div>
             </div>
             <span class="kebab">···</span>
+          </div>
+
+          <!-- the honest window note: the listing is a window, not a corpus -->
+          <div class="window-note">
+            <b>Showing your 60 most recent open conversations and 20 most recent closed ones</b> — that is all the server sends today.
+            Older conversations live in <a>Turnstone → Sessions</a>, which already has filters (Waiting for approval, Open, Touched Odoo records) and group-bys (Owner, Agent, Skill, Status).
+            Paging deeper here needs <b>offset/has_more</b> on the session list <span class="nb">backend</span>.
           </div>
         </div>
 
-        <!-- ============ SEARCH state ("lag") ============ -->
-        <div class="onlysearch">
-          <div class="group-label">Recents</div>
+        <!-- ============ FILTER state ("lag") ============ -->
+        <div class="onlyfilter">
+          <div class="group-label">Filter “lag” — titles, agent names, skills</div>
           <div class="row on">
             <span class="glyph">K<span class="dot amber"></span></span>
             <div class="mid">
-              <div class="t1"><span class="name">Kafka lag on fulfilment consumers</span><span class="time">11:41</span></div>
+              <div class="t1"><span class="name">Kafka lag on fulfilment consumers</span><span class="time">2h ago</span></div>
               <div class="preview">Both consumers are healthy after the restart — lag is draining and should clear in ~20 minutes.</div>
             </div>
           </div>
@@ -411,45 +296,75 @@
               <div class="preview">Alert threshold moved to 10k messages for 5 minutes so nightly batch stops paging you.</div>
             </div>
           </div>
+          <div class="window-note">Filtering matches <b>titles, agent names and skills already on the screen</b> — it cannot find words inside a conversation. That needs transcript search <span class="nb">backend</span>.</div>
+        </div>
+
+        <!-- ============ RECENTS state (what the buffer is FOR) ============ -->
+        <div class="onlyrecents">
+          <div class="group-label">Continue where you left off <span class="nb">local, this device</span></div>
+          <div class="row on">
+            <span class="glyph">K<span class="dot amber"></span></span>
+            <div class="mid">
+              <div class="t1"><span class="name">Kafka lag on fulfilment consumers</span><span class="time">2h ago</span></div>
+              <div class="preview">You left off at the restart approval.</div>
+            </div>
+          </div>
+          <div class="row">
+            <span class="glyph">C</span>
+            <div class="mid">
+              <div class="t1"><span class="name">Chevelle vs Florence — Monday run</span><span class="time">5h ago</span></div>
+              <div class="preview">You asked whether the seller replied.</div>
+            </div>
+          </div>
+          <div class="row">
+            <span class="glyph">3</span>
+            <div class="mid">
+              <div class="t1"><span class="name">300ZX timing belt quote</span><span class="time">Yesterday</span></div>
+              <div class="preview">Last opened yesterday evening.</div>
+            </div>
+          </div>
+          <div class="window-note">The app already restores your <b>one</b> last conversation from localStorage. This list is the same idea kept for the last ~8 — a ring buffer in the existing key, no server work. Carrying it to another device needs <b>last_opened_at</b> on the preference row <span class="nb">·1</span>.</div>
         </div>
       </div>
 
       <!-- empty state -->
       <div class="empty">
         <svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/><path d="M9 11h.01M12.5 11h.01M16 11h.01"/></svg>
-        <h2>Start a conversation</h2>
-        <p>Chats are where you talk with your agents. Organise them into groups later if you like.</p>
+        <h2>No conversations yet</h2>
+        <p>Pick an agent and start a chat. Once you have a few, you can rename them, pin the important ones, and file them into groups.</p>
         <button class="cta">New chat</button>
       </div>
     </section>
 
-    <!-- desktop detail hint -->
     <section class="detail">
-      <div class="hint">Pick a conversation on the left — or start a new one.<br>The conversation opens here, in this same window.</div>
+      <div class="hint"><b>Pick a conversation on the left — or start a new one.</b><br>The conversation opens here, in this same window. On a phone this list is the whole screen; tapping a row takes it.</div>
     </section>
   </div>
 </div>
 
-<!-- ======== file-into-group sheet ======== -->
+<!-- ======== row sheet: the kebab's menu. Every item states its backing. ======== -->
 <div class="scrim"></div>
 <div class="sheet">
   <div class="grab"></div>
   <h3>Kafka lag on fulfilment consumers</h3>
-  <div class="opt"><svg viewBox="0 0 24 24"><path d="M12 21s-7-4.5-7-10a7 7 0 0 1 14 0c0 5.5-7 10-7 10z"/><path d="M12 4v8m0 0 3-3m-3 3-3-3" transform="rotate(180 12 12)"/></svg>Pin to top</div>
-  <div class="opt"><svg class="star-ic" viewBox="0 0 24 24"><path d="m12 3 2.7 5.6 6.1.8-4.5 4.2 1.1 6L12 16.7 6.6 19.6l1.1-6L3.2 9.4l6.1-.8z"/></svg>Favourite</div>
+  <div class="rename">✎&nbsp;&nbsp;<span>Rename — works today; your title survives sync</span></div>
   <div class="sep"></div>
-  <div class="sub">File in a group</div>
-  <div class="opt"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Kafka war room</div>
-  <div class="opt"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Cars</div>
-  <div class="opt"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8.5v7M8.5 12h7"/></svg>New group…</div>
+  <div class="opt"><svg viewBox="0 0 24 24"><path d="M12 21s-7-4.5-7-10a7 7 0 0 1 14 0c0 5.5-7 10-7 10z"/><path d="M12 4v8m0 0 3-3m-3 3-3-3" transform="rotate(180 12 12)"/></svg><span class="lbl">Pin to top</span><span class="nb">·1 preference.pinned</span></div>
+  <div class="opt"><svg viewBox="0 0 24 24"><path d="m12 3 2.7 5.6 6.1.8-4.5 4.2 1.1 6L12 16.7 6.6 19.6l1.1-6L3.2 9.4l6.1-.8z"/></svg><span class="lbl">Favourite</span><span class="nb">·1 preference.favourite</span></div>
+  <div class="sub">File in a group <span class="nb">·1 group model</span></div>
+  <div class="opt"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="lbl">Kafka war room</span></div>
+  <div class="opt"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="lbl">Cars</span></div>
+  <div class="opt"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8.5v7M8.5 12h7"/></svg><span class="lbl">New group…</span></div>
+  <div class="sep"></div>
+  <div class="opt"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="14" rx="2"/><path d="M4 9h16"/></svg><span class="lbl">Archive — hides this row; the chat stays intact</span><span class="nb">·1 active field</span></div>
 </div>
 
-<!-- dev switcher (not part of the design) -->
 <div class="devbar">
   <b>State</b>
   <button data-setstate="filled">Filled (default)</button>
-  <button data-setstate="search">Search “lag”</button>
-  <button data-setstate="sheet">File-in-group sheet</button>
+  <button data-setstate="filter">Filter “lag”</button>
+  <button data-setstate="recents">Recents / resume</button>
+  <button data-setstate="sheet">Row sheet (kebab)</button>
   <button data-setstate="empty">Empty</button>
   <b>Theme</b>
   <button data-settheme="dark">Dark</button>
@@ -459,6 +374,8 @@
 <script>
   document.querySelectorAll('[data-setstate]').forEach(b=>b.addEventListener('click',()=>{
     document.documentElement.dataset.state=b.dataset.setstate;
+    var inp=document.querySelector('.search input');
+    if(inp) inp.value = (b.dataset.setstate==='filter') ? 'lag' : '';
   }));
   document.querySelectorAll('[data-settheme]').forEach(b=>b.addEventListener('click',()=>{
     document.documentElement.dataset.theme=b.dataset.settheme;

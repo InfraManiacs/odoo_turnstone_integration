@@ -1,111 +1,94 @@
 <!DOCTYPE html>
 <!--
-  OTI-5824 — Mockup B v3: Turnstone conversation view inside the Odoo 19 backend shell.
-  DRAWN FROM refs/muse images/ (owner's own Muse screenshots, 2026-11-30):
-    - THE REPLY IS ONE PROSE COLUMN, not bubbles (screenshot 1): five paragraphs, em-dash voice,
-      grey text on near-black, ~1.7 line height, ~66ch measure. v1/v2 drew bubbles and were rejected.
-    - suggestion chips = DASHED-outline rounded rectangles in plain language, after the reply
-    - one large pill composer, + left, mic right, NO toolbar above it
-    - right context panel: avatar, name, small green dot + "Connected", icon strip, collapsible
-      grouped sections with chevrons ("4 scheduled tasks", "Today", "Yesterday")
-    - status is a small dot, never a badge
-  Thinking element: one collapsed "Thought for N seconds" per run; the "expanded" state shows one open.
-  No tool names / IDs / token counts / Odoo field labels in the default view — machine detail only
-  inside the expanded thinking element (audience ≈ a Muse user).
+  OTI-5824 — Mockup B v4: the conversation, drawn ONLY from design/chat-inventory.md (#5844).
+  WHAT THIS FRAME IS: the content region of the OWL client action `turnstone_integration.chat`.
+  The action declares NO control panel, so no breadcrumb/chrome is drawn — this is what the
+  action owns, desktop and phone.
+
+  KEEPS FROM v3 (it worked): the bubble-free prose column; light and dark themes; phone layout.
+  CUT (inventory verdicts): suggestion chips (#66), mic (#68), context-panel strip (#76),
+  Today/Yesterday activity panel (#80-83), "Connected" dot faked from state (#75),
+  per-message times and "Thought for N seconds" (#51/#55 — no sent_at exists).
+
+  ELEMENT → BACKING:
+    prose column ............ messages[].body via markdown, max-width/whitespace is styling — EXISTS
+    speaker names ........... agent_name / "You" — DERIVABLE
+    thinking element ........ EXISTS parts: tool_names + truncated tool body + "2 tool calls".
+                              Duration & reasoning prose need sent_at + reasoning column — drawn
+                              as a plain summary now, with a ·1-tagged variant showing what backend unlocks
+    approval card ........... pending_approvals[]{tool, preview, judge} + POST approve — EXISTS
+                              (the "exact command" is the truncated 280-char preview, honestly labelled)
+    header meta ............. state, agent, skill, model, tool_calls, context_ratio — EXISTS (today's header)
+    rename in header ........ name writable + survives sync — EXISTS capability, needs the input/route
+    ★ / ··· in header ....... preference model + row sheet — NEEDS BACKEND (badged ·1)
+    composer ................ textarea + Send + attach when supports_attachments — EXISTS (restyled pill)
+    live activity line ...... session.activity while state=thinking — EXISTS (today's o_ts_activity)
   States: data-setstate; themes: data-settheme. capture.mjs reads these.
 -->
 <html lang="en" data-theme="dark" data-state="collapsed">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Turnstone conversation — mockup v3</title>
+<title>Turnstone conversation — v4</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;450;500;600&display=swap" rel="stylesheet">
 <style>
   :root[data-theme="dark"]{
-    --odoo-bar:#4F3760; --odoo-bar-ink:#fff;
-    --field:#0f0f10; --rail:#0a0a0b; --surface:#161617; --surface-2:#1c1c1e;
+    --field:#0f0f10; --surface:#161617; --surface-2:#1c1c1e;
     --prose:#c9c9c9; --prose-dim:#8f8f92; --faint:#5c5c60;
     --rule:rgba(255,255,255,.08); --rule-dash:rgba(255,255,255,.22);
     --ink:#f2f2f3; --amber:#e0a63c; --green:#3fb950;
-    --accent:#f2f2f3; --accent-ink:#111; --sheet:#1a1a1c;
-    --think:#141415;
+    --accent:#f2f2f3; --accent-ink:#111; --sheet:#1a1a1c; --think:#141415;
+    --badge-bg:rgba(224,166,60,.14); --badge-ink:#e0a63c;
   }
   :root[data-theme="light"]{
-    --odoo-bar:#4F3760; --odoo-bar-ink:#fff;
-    --field:#f8f7f5; --rail:#f1efec; --surface:#ffffff; --surface-2:#efedea;
+    --field:#f8f7f5; --surface:#ffffff; --surface-2:#efedea;
     --prose:#37342f; --prose-dim:#6d6a64; --faint:#a09c95;
     --rule:rgba(40,35,30,.10); --rule-dash:rgba(40,35,30,.30);
     --ink:#1b1a17; --amber:#a06a08; --green:#2e7d3a;
-    --accent:#1b1a17; --accent-ink:#f8f7f5; --sheet:#ffffff;
-    --think:#f2f0ed;
+    --accent:#1b1a17; --accent-ink:#f8f7f5; --sheet:#ffffff; --think:#f2f0ed;
+    --badge-bg:rgba(160,106,8,.10); --badge-ink:#7a5206;
   }
   *{box-sizing:border-box;margin:0;padding:0}
   html,body{height:100%}
   body{font-family:'Inter',system-ui,sans-serif;background:var(--field);color:var(--prose);font-size:15px;line-height:1.7;-webkit-font-smoothing:antialiased}
   .app{height:100vh;display:flex;flex-direction:column}
 
-  /* ======== Odoo shell ======== */
-  .o_navbar{height:46px;background:var(--odoo-bar);color:var(--odoo-bar-ink);display:flex;align-items:center;gap:14px;padding:0 12px;font-size:14px;flex:none}
-  .o_navbar .brand{font-weight:600;display:flex;align-items:center;gap:10px}
-  .o_navbar .brand .appdot{width:20px;height:20px;border-radius:5px;background:rgba(255,255,255,.18);display:grid;place-items:center;font-size:11px}
-  .o_navbar .menu{display:flex;gap:2px;margin-left:8px}
-  .o_navbar .menu span{padding:5px 10px;border-radius:6px;opacity:.75;white-space:nowrap}
-  .o_navbar .menu span.on{background:rgba(255,255,255,.16);opacity:1}
-  .o_navbar .sp{flex:1}
-  .o_navbar .systray{display:flex;align-items:center;gap:4px;opacity:.9}
-  .o_navbar .systray i{width:30px;height:30px;border-radius:6px;display:grid;place-items:center;font-style:normal}
-  .o_navbar .avatar{width:28px;height:28px;border-radius:50%;background:rgba(255,255,255,.25);display:grid;place-items:center;font-size:11px;font-weight:600}
-  .o_control{height:44px;flex:none;display:flex;align-items:center;gap:10px;padding:0 16px;background:var(--field);border-bottom:1px solid var(--rule)}
-  .o_control .crumb{font-size:15px;color:var(--prose-dim);display:flex;align-items:center;gap:8px;white-space:nowrap;overflow:hidden;min-width:0}
-  .o_control .crumb b{color:var(--ink);font-weight:600}
-  .o_control .crumb .sep{opacity:.5}
-  .o_control .crumb .tail{overflow:hidden;text-overflow:ellipsis}
-  .o_control .sp{flex:1}
-  .o_control .cp-btn{height:30px;padding:0 12px;border-radius:999px;border:1px solid var(--rule);color:var(--prose-dim);font-size:12.5px;display:flex;align-items:center;gap:6px;white-space:nowrap}
-
-  /* ======== content region ======== */
+  /* content region: session header (OURS — today's chat header, restyled) + conversation + composer */
   .ts{flex:1;display:flex;min-height:0}
-  .rail{width:64px;flex:none;background:var(--rail);border-right:1px solid var(--rule);display:flex;flex-direction:column;align-items:center;padding:14px 0;gap:6px}
-  .rail a{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;color:var(--prose-dim);text-decoration:none;position:relative}
-  .rail a.on{color:var(--ink);background:var(--surface)}
-  .rail svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
-  .rail .sp{flex:1}
-  .rail .pulse-anchor{position:relative}
-  .pulse{position:absolute;top:7px;right:7px;width:7px;height:7px;border-radius:50%;background:var(--green);animation:breath 2.2s ease-in-out infinite}
-  .pulse.amber{background:var(--amber)}
-  @keyframes breath{0%,100%{opacity:.45;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}
-  @media (prefers-reduced-motion:reduce){.pulse,.rowdot{animation:none!important;opacity:1}}
-
-  /* conversation column */
   .conv{flex:1;display:flex;flex-direction:column;min-width:0;position:relative}
-  .conv-scroll{flex:1;overflow-y:auto}
-  .measure{max-width:700px;margin:0 auto;padding:34px 28px 12px}
 
-  /* turn header — speaker + relative time, quiet */
-  .who{display:flex;align-items:baseline;gap:10px;margin:34px 0 8px}
+  .chead{flex:none;display:flex;align-items:center;gap:12px;padding:12px 22px;border-bottom:1px solid var(--rule)}
+  .chead .glyph{width:34px;height:34px;border-radius:50%;background:var(--surface-2);display:grid;place-items:center;color:var(--prose-dim);font-size:13px;font-weight:500;flex:none;position:relative}
+  .chead .glyph .dot{position:absolute;bottom:-1px;right:-1px;width:9px;height:9px;border-radius:50%;border:2px solid var(--field);background:var(--amber)}
+  .chead .whoami{min-width:0;flex:1}
+  .chead .t{display:flex;align-items:center;gap:8px;min-width:0}
+  .chead .name{color:var(--ink);font-weight:600;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .chead .rename{color:var(--faint);flex:none;display:grid;place-items:center;width:26px;height:26px;border-radius:7px}
+  .chead .rename:hover{background:var(--surface);color:var(--prose-dim)}
+  .chead .rename svg{width:13px;height:13px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+  .chead .meta{color:var(--faint);font-size:12px;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .chead .acts{display:flex;align-items:center;gap:6px;flex:none}
+  .chead .act{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;color:var(--prose-dim);position:relative;border:1px solid transparent}
+  .chead .act:hover{background:var(--surface)}
+  .chead .act svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+  .chead .act .mini{position:absolute;bottom:-14px;left:50%;transform:translateX(-50%);white-space:nowrap}
+  .nb{font-size:9.5px;letter-spacing:.05em;color:var(--badge-ink);background:var(--badge-bg);border-radius:999px;padding:1px 8px;font-weight:600;vertical-align:1px;white-space:nowrap}
+
+  .conv-scroll{flex:1;overflow-y:auto}
+  .measure{max-width:700px;margin:0 auto;padding:26px 28px 12px}
+
+  .who{display:flex;align-items:baseline;gap:10px;margin:32px 0 8px}
   .who:first-child{margin-top:0}
   .who .speaker{color:var(--ink);font-weight:600;font-size:13.5px}
-  .who .when{color:var(--faint);font-size:12px}
-  .who.you .speaker{color:var(--ink)}
-
-  /* user turn: plain words, no bubble — distinguished by weight only */
   .user-said{color:var(--ink);font-weight:450;font-size:15.5px;max-width:60ch}
-
-  /* assistant reply: continuous prose document */
   .reply p{max-width:66ch;margin:0 0 1.15em;color:var(--prose)}
   .reply p:last-child{margin-bottom:0}
   .reply strong{color:var(--ink);font-weight:550}
 
-  /* thinking element — one per run, collapsed by default */
-  .think{
-    margin:6px 0 22px;border:1px solid var(--rule);border-radius:12px;background:var(--think);
-    overflow:hidden;
-  }
-  .think > summary{
-    list-style:none;display:flex;align-items:center;gap:9px;padding:9px 14px;cursor:pointer;
-    color:var(--faint);font-size:12.5px;user-select:none;
-  }
+  /* thinking element — drawn from what EXISTS: tool names + truncated body + call count */
+  .think{margin:6px 0 22px;border:1px solid var(--rule);border-radius:12px;background:var(--think);overflow:hidden}
+  .think > summary{list-style:none;display:flex;align-items:center;gap:9px;padding:9px 14px;cursor:pointer;color:var(--faint);font-size:12.5px;user-select:none}
   .think > summary::-webkit-details-marker{display:none}
   .think > summary .rowdot{width:6px;height:6px;border-radius:50%;background:var(--faint);flex:none}
   .think > summary .chev{margin-left:auto;transition:transform .15s;color:var(--faint)}
@@ -114,110 +97,54 @@
   .think .inside .step{margin-bottom:10px}
   .think .inside .step:last-child{margin-bottom:0}
   .think .inside .cmd{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;background:var(--surface-2);border:1px solid var(--rule);border-radius:8px;padding:8px 10px;margin-top:6px;overflow-x:auto;white-space:pre;color:var(--prose-dim)}
-  .think .inside .lbl{color:var(--faint);font-size:10.5px;text-transform:uppercase;letter-spacing:.07em;margin-bottom:4px}
+  .think .inside .lbl{color:var(--faint);font-size:10.5px;text-transform:uppercase;letter-spacing:.07em;margin-bottom:4px;display:flex;align-items:center;gap:8px}
+  .think .inside .future{border:1px dashed var(--rule-dash);border-radius:8px;padding:8px 10px;margin-top:6px;color:var(--faint);font-size:12px;line-height:1.55}
 
-  /* live thinking ("working now" state) */
   .think.live > summary{color:var(--prose-dim)}
   .think.live .rowdot{background:var(--green);animation:breath 2.2s ease-in-out infinite}
+  @keyframes breath{0%,100%{opacity:.45;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}
+  @media (prefers-reduced-motion:reduce){.rowdot,.apvdot{animation:none!important;opacity:1}}
 
-  /* suggestion chips — dashed outline, plain language (screenshot 1) */
-  .chips{margin:18px 0 6px;display:flex;flex-direction:column;gap:8px;max-width:520px}
-  .chip{
-    border:1px dashed var(--rule-dash);border-radius:12px;padding:10px 16px;color:var(--prose);
-    font-size:13.5px;cursor:pointer;background:transparent;text-align:left;
-  }
-  .chip:hover{background:var(--surface);color:var(--ink)}
-
-  /* waiting-for-approval line in-flow (small dot, no badge) */
+  /* approval — drawn strictly from pending_approvals{tool, preview} */
   .approval-line{display:flex;align-items:center;gap:9px;margin:20px 0 4px;color:var(--amber);font-size:13px}
-  .approval-line i{width:7px;height:7px;border-radius:50%;background:var(--amber);font-style:normal;animation:breath 2.2s ease-in-out infinite}
-  .approval-line button{
-    border:1px dashed var(--rule-dash);background:transparent;color:var(--prose);border-radius:999px;
-    padding:4px 14px;font-size:12.5px;cursor:pointer;margin-left:4px;
-  }
+  .apvdot{width:7px;height:7px;border-radius:50%;background:var(--amber);display:inline-block;animation:breath 2.2s ease-in-out infinite}
+  .approval-line button{border:1px dashed var(--rule-dash);background:transparent;color:var(--prose);border-radius:999px;padding:4px 14px;font-size:12.5px;cursor:pointer;margin-left:4px}
 
-  /* composer — one large pill, + left, mic right, nothing above it */
-  .composer{flex:none;padding:12px 20px calc(16px + env(safe-area-inset-bottom));}
-  .composer .pill{
-    max-width:700px;margin:0 auto;height:56px;border-radius:999px;background:var(--surface);
-    display:flex;align-items:center;gap:6px;padding:0 10px 0 18px;
-  }
+  /* composer — today's textarea+Send+attach, restyled as one pill; no mic, no chips */
+  .composer{flex:none;padding:12px 20px calc(16px + env(safe-area-inset-bottom))}
+  .composer .pill{max-width:700px;margin:0 auto;min-height:56px;border-radius:28px;background:var(--surface);display:flex;align-items:center;gap:6px;padding:6px 10px 6px 18px}
   .composer .plus{color:var(--prose-dim);display:grid;place-items:center;width:30px;height:30px;flex:none}
   .composer .plus svg{width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round}
   .composer input{flex:1;background:none;border:none;outline:none;color:var(--ink);font:inherit;font-size:15px;min-width:0}
   .composer input::placeholder{color:var(--faint)}
-  .composer .mic{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;color:var(--prose-dim);flex:none}
-  .composer .mic svg{width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
-  .composer .send{width:40px;height:40px;border-radius:50%;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;flex:none;border:none}
+  .composer .send{width:40px;height:40px;border-radius:50%;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;flex:none;border:none;cursor:pointer}
   .composer .send svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 
-  /* ======== right context panel (desktop) ======== */
-  .ctx{
-    width:320px;flex:none;border-left:1px solid var(--rule);background:var(--field);
-    overflow-y:auto;padding:20px 18px;display:flex;flex-direction:column;gap:4px;
-  }
-  .ctx .head{display:flex;flex-direction:column;align-items:center;text-align:center;padding:6px 0 14px}
-  .ctx .ava{width:64px;height:64px;border-radius:50%;background:var(--surface-2);display:grid;place-items:center;font-size:22px;color:var(--prose-dim);margin-bottom:10px}
-  .ctx .name{color:var(--ink);font-weight:600;font-size:16px}
-  .ctx .conn{display:flex;align-items:center;gap:7px;color:var(--prose-dim);font-size:12.5px;margin-top:3px}
-  .ctx .conn i{width:7px;height:7px;border-radius:50%;background:var(--green);font-style:normal;animation:breath 2.2s ease-in-out infinite}
-  .ctx .iconstrip{display:flex;justify-content:center;gap:6px;margin:10px 0 16px}
-  .ctx .iconstrip span{width:38px;height:38px;border-radius:10px;background:var(--surface);display:grid;place-items:center;color:var(--prose-dim)}
-  .ctx .iconstrip svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
-  .ctx details{margin-bottom:4px}
-  .ctx details > summary{
-    list-style:none;display:flex;align-items:center;gap:8px;padding:10px 6px;cursor:pointer;
-    color:var(--ink);font-weight:600;font-size:14px;user-select:none;
-  }
-  .ctx details > summary::-webkit-details-marker{display:none}
-  .ctx details > summary .chev{margin-left:auto;color:var(--faint);transition:transform .15s;font-size:12px}
-  .ctx details[open] > summary .chev{transform:rotate(180deg)}
-  .ctx .item{display:flex;gap:12px;padding:9px 6px;border-radius:10px}
-  .ctx .item:hover{background:var(--surface)}
-  .ctx .item .ic{width:34px;height:34px;border-radius:10px;background:var(--surface-2);display:grid;place-items:center;color:var(--prose-dim);flex:none}
-  .ctx .item .ic svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
-  .ctx .item .tt{color:var(--prose);font-size:13.5px;font-weight:500;line-height:1.4}
-  .ctx .item .ss{color:var(--faint);font-size:12px;line-height:1.45;margin-top:2px}
-  .ctx .seeall{text-align:center;color:var(--prose-dim);font-size:12.5px;padding:8px 0 2px}
-
-  /* approval bottom sheet */
+  /* approval sheet — tool name + truncated preview, honestly labelled */
   .scrim{position:fixed;inset:0;background:rgba(20,15,10,.5);display:none;z-index:40}
-  .sheet{
-    position:fixed;left:50%;bottom:0;transform:translateX(-50%);width:min(560px,100%);
-    background:var(--sheet);border:1px solid var(--rule);border-bottom:none;border-radius:20px 20px 0 0;
-    padding:10px 22px calc(18px + env(safe-area-inset-bottom));display:none;z-index:41;
-  }
+  .sheet{position:fixed;left:50%;bottom:0;transform:translateX(-50%);width:min(560px,100%);background:var(--sheet);border:1px solid var(--rule);border-bottom:none;border-radius:20px 20px 0 0;padding:10px 22px calc(18px + env(safe-area-inset-bottom));display:none;z-index:41}
   .sheet .grab{width:36px;height:4px;border-radius:2px;background:var(--rule-dash);margin:2px auto 14px}
   .sheet h3{color:var(--ink);font-size:16px;font-weight:600;line-height:1.4}
-  .sheet .plain{color:var(--prose);font-size:13.5px;line-height:1.65;margin:8px 0 12px}
-  .sheet .cmd{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;background:var(--surface-2);border:1px solid var(--rule);border-radius:10px;padding:10px 12px;color:var(--prose-dim);overflow-x:auto;white-space:pre}
+  .sheet .sub{color:var(--faint);font-size:12px;margin-top:4px}
+  .sheet .cmd{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;background:var(--surface-2);border:1px solid var(--rule);border-radius:10px;padding:10px 12px;color:var(--prose-dim);overflow-x:auto;white-space:pre;margin-top:12px}
+  .sheet .truth{color:var(--faint);font-size:11.5px;margin-top:8px;line-height:1.55}
   .sheet .acts{display:flex;gap:10px;margin-top:16px}
-  .sheet .go{flex:1;height:44px;border-radius:999px;background:var(--accent);color:var(--accent-ink);font-weight:600;font-size:14px;border:none}
-  .sheet .later{flex:1;height:44px;border-radius:999px;border:1px solid var(--rule-dash);background:transparent;color:var(--prose);font-size:14px}
+  .sheet .go{flex:1;height:44px;border-radius:999px;background:var(--accent);color:var(--accent-ink);font-weight:600;font-size:14px;border:none;cursor:pointer}
+  .sheet .later{flex:1;height:44px;border-radius:999px;border:1px solid var(--rule-dash);background:transparent;color:var(--prose);font-size:14px;cursor:pointer}
 
-  /* state switches */
   [data-state="approval"] .scrim,[data-state="approval"] .sheet{display:block}
   .think.live{display:none}
   [data-state="working"] .think.live{display:block}
   [data-state="working"] .think.static-last{display:none}
-  .streamed{display:none}
-  [data-state="working"] .streamed{display:block}
 
-  /* ======== phone ======== */
-  @media (max-width:900px){ .ctx{display:none} }
   @media (max-width:760px){
-    .o_navbar{height:44px;gap:8px;padding:0 8px}
-    .o_navbar .menu,.o_navbar .systray i{display:none}
-    .o_navbar .brand .appname{display:none}
-    .o_control{height:40px;padding:0 12px}
-    .o_control .cp-btn{display:none}
-    .rail{display:none}
-    .measure{padding:22px 18px 8px;max-width:100%}
+    .chead{padding:10px 14px}
+    .chead .meta{display:none}
+    .measure{padding:20px 18px 8px;max-width:100%}
     .composer{padding:10px 12px calc(12px + env(safe-area-inset-bottom))}
   }
 
-  /* dev switcher */
-  .devbar{position:fixed;right:10px;top:56px;z-index:99;background:#222;border:1px solid #444;border-radius:10px;padding:8px;display:flex;flex-direction:column;gap:6px;font:11px system-ui;color:#ddd;max-width:180px}
+  .devbar{position:fixed;right:10px;top:10px;z-index:99;background:#222;border:1px solid #444;border-radius:10px;padding:8px;display:flex;flex-direction:column;gap:6px;font:11px system-ui;color:#ddd;max-width:190px}
   @media (max-width:760px){ .devbar{transform:scale(.72);transform-origin:top right} }
   .devbar b{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:#999}
   .devbar button{background:#333;color:#eee;border:1px solid #555;border-radius:6px;padding:3px 8px;font:11px system-ui;cursor:pointer;text-align:left}
@@ -226,191 +153,118 @@
 </head>
 <body>
 <div class="app">
-
-  <!-- ======== Odoo 19 top bar ======== -->
-  <div class="o_navbar">
-    <span class="brand"><span class="appdot">T</span><span class="appname">Turnstone</span></span>
-    <nav class="menu">
-      <span class="on">Chats</span><span>Agents</span><span>Sessions</span><span>Live</span><span>Schedules</span><span>Audit</span><span>Configuration</span>
-    </nav>
-    <span class="sp"></span>
-    <span class="systray"><i>◔</i><i>✉</i><i>⚙</i><span class="avatar">JS</span></span>
-  </div>
-
-  <!-- ======== breadcrumb ======== -->
-  <div class="o_control">
-    <div class="crumb"><b>Turnstone</b><span class="sep">›</span><span>Chats</span><span class="sep">›</span><span class="tail">Kafka lag on fulfilment consumers</span></div>
-    <span class="sp"></span>
-    <span class="cp-btn">★&nbsp; Favourite</span>
-    <span class="cp-btn">⋯&nbsp; More</span>
-  </div>
-
   <div class="ts">
-    <!-- icon rail -->
-    <nav class="rail">
-      <a class="on pulse-anchor" title="Chats"><svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/></svg><span class="pulse amber"></span></a>
-      <a title="Search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></a>
-      <a title="Notes"><svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg></a>
-      <a title="Ideas"><svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10c.8.8 1 1.6 1 3h6c0-1.4.2-2.2 1-3a6 6 0 0 0-4-10z"/></svg></a>
-      <a title="Tasks"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/></svg></a>
-      <a title="Boards"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg></a>
-      <a title="New chat"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M12 9v6M9 12h6"/></svg></a>
-      <span class="sp"></span>
-      <a title="Exports"><svg viewBox="0 0 24 24"><path d="M12 4v10m0 0 4-4m-4 4-4-4"/><path d="M5 19h14"/></svg></a>
-      <a title="Settings"><svg viewBox="0 0 24 24"><path d="M4 8h10M18 8h2M4 16h2M10 16h10"/><circle cx="16" cy="8" r="2.2"/><circle cx="8" cy="16" r="2.2"/></svg></a>
-    </nav>
-
-    <!-- conversation column -->
     <section class="conv">
+      <!-- session header — today's chat header (name, state·agent·skill·model·tool calls·%context, Stop/Retry/Rewind/Close), restyled -->
+      <div class="chead">
+        <span class="glyph">K<span class="dot"></span></span>
+        <div class="whoami">
+          <div class="t">
+            <span class="name">Kafka lag on fulfilment consumers</span>
+            <span class="rename" title="Rename — works today; your title survives sync"><svg viewBox="0 0 24 24"><path d="M4 20h4L19.5 8.5a2.1 2.1 0 0 0-3-3L5 17z"/><path d="m13.5 6.5 3 3"/></svg></span>
+          </div>
+          <div class="meta">Kafka Ops · ops skill · claude-sonnet · 14 tool calls · 38% context · idle</div>
+        </div>
+        <div class="acts">
+          <span class="act" title="Favourite — needs the preference model"><svg viewBox="0 0 24 24"><path d="m12 3 2.7 5.6 6.1.8-4.5 4.2 1.1 6L12 16.7 6.6 19.6l1.1-6L3.2 9.4l6.1-.8z"/></svg><span class="mini nb">·1</span></span>
+          <span class="act" title="More — rename / pin / group / archive (the row sheet)"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg><span class="mini nb">·1</span></span>
+        </div>
+      </div>
+
       <div class="conv-scroll">
         <div class="measure">
 
-          <div class="who you"><span class="speaker">You</span><span class="when">11:02</span></div>
+          <div class="who" style="margin-top:8px"><span class="speaker">You</span></div>
           <p class="user-said">Morning — fulfilment orders are piling up again. Can you check whether the Kafka consumers are behind, and tell me if it's the same thing as last Tuesday?</p>
 
+          <!-- thinking element as it can exist TODAY: tool names + truncated output + call count. No duration, no reasoning prose. -->
           <details class="think">
-            <summary><span class="rowdot"></span>Thought for 9 seconds · checked 2 things<svg class="chev" width="10" height="10" viewBox="0 0 10 10"><path d="M3 1.5 7 5 3 8.5" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round"/></svg></summary>
+            <summary><span class="rowdot"></span>2 tool calls<svg class="chev" width="10" height="10" viewBox="0 0 10 10"><path d="M3 1.5 7 5 3 8.5" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round"/></svg></summary>
             <div class="inside">
               <div class="step">
-                <div class="lbl">Reasoning</div>
-                Lag symptoms match last Tuesday (orders topic, same consumer group). Check the group's lag first, then confirm both consumers are actually running before concluding anything.
+                <div class="lbl">Ran — kubectl</div>
+                <div class="cmd">NAME                                 READY   STATUS    RESTARTS
+orders-consumer-7d9f4b8c5-x2vqa   1/1     Running   0
+orders-consumer-7d9f4b8c5-p8wzk   0/1     CrashLoopBackOff   6
+…</div>
               </div>
               <div class="step">
-                <div class="lbl">Ran</div>
-                <div class="cmd">kubectl -n fulfilment get pods -l app=orders-consumer
-kubectl exec deploy/orders-consumer -- kafka-consumer-groups --describe --group fulfilment-orders</div>
+                <div class="lbl">Ran — kafka-consumer-groups</div>
+                <div class="cmd">GROUP             TOPIC    PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG
+fulfilment-orders orders   0          118420          131900          13480
+fulfilment-orders orders   1          119204          133512          14308 …</div>
               </div>
+              <div class="future">What this element could say with backend work <span class="nb">·1</span>: <b>“Thought for 9 seconds · checked 2 things”</b> with the reasoning prose here — that needs a <b>sent_at</b> timestamp per message and a <b>reasoning</b> column in the sync (both are discarded today). Full commands too: tool output is truncated at 280 characters in the mirror.</div>
             </div>
           </details>
 
-          <div class="who"><span class="speaker">Kafka Ops</span><span class="when">11:02</span></div>
+          <div class="who"><span class="speaker">Kafka Ops</span></div>
           <div class="reply">
             <p><strong>It is the same thing as last Tuesday — one of the two fulfilment consumers is down, and the other is carrying the whole topic on its own.</strong> Lag on the orders topic is at 48,200 messages and growing about 600 a minute. At that rate you have roughly an hour before the backlog becomes visible to customers as missing fulfilment confirmations.</p>
             <p>The dead consumer didn't crash — it was OOM-killed at 10:47 during the morning burst, exactly like last week. Kubernetes restarted it, but it keeps failing its startup probe because the schema registry is slow to answer this morning, so it sits in a restart loop while the healthy one does all the work.</p>
             <p>The fix that held last week was a plain restart of both pods once the schema registry calmed down, which rebalanced the partitions evenly. No config drift since then — the threshold tuning we did on the 21st is unrelated and still fine.</p>
           </div>
 
-          <!-- one thinking element shown expanded in the "expanded" state -->
           <details class="think static-last">
-            <summary><span class="rowdot"></span>Thought for 14 seconds · checked 3 things<svg class="chev" width="10" height="10" viewBox="0 0 10 10"><path d="M3 1.5 7 5 3 8.5" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round"/></svg></summary>
+            <summary><span class="rowdot"></span>3 tool calls<svg class="chev" width="10" height="10" viewBox="0 0 10 10"><path d="M3 1.5 7 5 3 8.5" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round"/></svg></summary>
             <div class="inside">
               <div class="step">
-                <div class="lbl">Reasoning</div>
-                Restarting mid-burst is safe here: the healthy consumer re-takes the paused partitions within one rebalance (~2–3s), and uncommitted offsets are re-read from the last commit. Last Tuesday's restart lost no messages; the same commit interval is configured now.
+                <div class="lbl">Ran — rollout status</div>
+                <div class="cmd">Waiting for deployment "orders-consumer" rollout to finish: 1 old replicas pending termination…</div>
               </div>
               <div class="step">
-                <div class="lbl">Ran</div>
-                <div class="cmd">kubectl -n fulfilment rollout status deploy/orders-consumer
-kubectl -n fulfilment top pod -l app=orders-consumer
-kubectl exec deploy/orders-consumer -- kafka-consumer-groups --describe --group fulfilment-orders --state</div>
-              </div>
-              <div class="step">
-                <div class="lbl">Checked last Tuesday's record</div>
+                <div class="lbl">Ran — odoo_search_read · incident records</div>
                 <div class="cmd">Nov 24 10:52 — restart both pods, rebalance in 3s, lag drained in 18 min, zero redeliveries.</div>
               </div>
+              <div class="future">With <b>sent_at</b> <span class="nb">·1</span>: each step shows when it ran, and the summary line gains “· took 14 seconds”.</div>
             </div>
           </details>
 
-          <!-- live state (working now) -->
           <details class="think live" open>
             <summary><span class="rowdot"></span>Working — checking the pods…<svg class="chev" width="10" height="10" viewBox="0 0 10 10"><path d="M3 1.5 7 5 3 8.5" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round"/></svg></summary>
           </details>
 
-          <div class="who"><span class="speaker">Kafka Ops</span><span class="when">11:04</span></div>
+          <div class="who"><span class="speaker">Kafka Ops</span></div>
           <div class="reply">
-            <p><strong>I'd restart the two fulfilment consumers now.</strong> It's the same move that fixed this last week, it's low-risk during the burst, and waiting another hour makes the customer-visible gap much harder to close quietly. I won't touch anything until you say go — the exact command is in the approval card.</p>
+            <p><strong>I'd restart the two fulfilment consumers now.</strong> It's the same move that fixed this last week, it's low-risk during the burst, and waiting another hour makes the customer-visible gap much harder to close quietly. I won't touch anything until you say go — the tool call and its arguments are in the approval card.</p>
           </div>
-          <p class="streamed reply" style="margin-top:0"><span style="color:var(--faint)">Drafting the restart plan…</span></p>
 
-          <div class="approval-line"><i></i>Waiting for your go-ahead<button type="button">Review</button></div>
-
-          <div class="chips">
-            <button class="chip">Go ahead — restart both consumers</button>
-            <button class="chip">Wait and watch — tell me if lag passes 60k</button>
-            <button class="chip">Why did it OOM in the first place?</button>
-          </div>
+          <div class="approval-line"><span class="apvdot"></span>Waiting for your go-ahead<button type="button">Review</button></div>
 
         </div>
       </div>
 
-      <!-- composer -->
+      <!-- composer: today's textarea + Send + attach (attach only when supports_attachments), restyled -->
       <div class="composer">
         <div class="pill">
-          <span class="plus"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span>
-          <input placeholder="Message">
-          <span class="mic"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></span>
+          <span class="plus" title="Attach — coordinator sessions only (supports_attachments)"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span>
+          <input placeholder="Ask the agent to do something…">
           <button class="send" aria-label="Send"><svg viewBox="0 0 24 24"><path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg></button>
         </div>
       </div>
     </section>
-
-    <!-- right context panel -->
-    <aside class="ctx">
-      <div class="head">
-        <span class="ava">K</span>
-        <span class="name">Kafka Ops</span>
-        <span class="conn"><i></i>Connected</span>
-      </div>
-      <div class="iconstrip">
-        <span><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></svg></span>
-        <span><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/></svg></span>
-        <span><svg viewBox="0 0 24 24"><path d="M12 3a7 7 0 0 1 7 7c0 2-1 3.5-2 5H7c-1-1.5-2-3-2-5a7 7 0 0 1 7-7z"/><path d="M10 19h4"/></svg></span>
-        <span><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="14" rx="2"/><path d="M8 21h8"/></svg></span>
-      </div>
-
-      <details open>
-        <summary>2 waiting on you <span class="chev">▾</span></summary>
-        <div class="item">
-          <span class="ic"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 3"/></svg></span>
-          <div><div class="tt">Restart the two fulfilment consumers?</div><div class="ss">Your go-ahead is the only thing holding it</div></div>
-        </div>
-        <div class="item">
-          <span class="ic"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 3"/></svg></span>
-          <div><div class="tt">Raise the memory limit on orders-consumer</div><div class="ss">Suggested after two OOM kills in a week</div></div>
-        </div>
-      </details>
-
-      <details open>
-        <summary>Today <span class="chev">▾</span></summary>
-        <div class="item">
-          <span class="ic"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/></svg></span>
-          <div><div class="tt">Checked orders-topic lag</div><div class="ss">Found one consumer down, 48,200 behind · 11:02</div></div>
-        </div>
-        <div class="item">
-          <span class="ic"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/></svg></span>
-          <div><div class="tt">Matched last Tuesday's incident</div><div class="ss">Same OOM kill, same restart fix · 11:03</div></div>
-        </div>
-      </details>
-
-      <details>
-        <summary>Yesterday <span class="chev">▾</span></summary>
-        <div class="item">
-          <span class="ic"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/></svg></span>
-          <div><div class="tt">Rebalanced after broker 2 restart</div><div class="ss">Partitions even, nothing under-replicated</div></div>
-        </div>
-      </details>
-    </aside>
   </div>
 </div>
 
-<!-- approval bottom sheet -->
+<!-- approval sheet — pending_approvals{tool, preview}: the tool name, and the preview as mirrored (truncated at 280 chars — said so) -->
 <div class="scrim"></div>
 <div class="sheet">
   <div class="grab"></div>
-  <h3>Restart the two fulfilment consumers?</h3>
-  <p class="plain">Both pods restart together; the healthy one briefly carries all partitions, then they rebalance — about 3 seconds of pause, no messages lost. This is the same fix that worked last Tuesday. Nothing else is touched.</p>
-  <div class="cmd">kubectl -n fulfilment rollout restart deploy/orders-consumer</div>
+  <h3>Kafka Ops wants to run a tool — your call</h3>
+  <div class="sub">Tool: <b style="color:var(--prose-dim)">kubectl_rollout_restart</b> · approval from Turnstone</div>
+  <div class="cmd">kubectl -n fulfilment rollout restart deploy/orders-consumer
+--timeout=120s</div>
+  <div class="truth">This is the tool name and argument preview exactly as mirrored — arguments are truncated at 280 characters today, so a very long command may be cut off. A fuller preview, and a plain-language sentence instead of the tool name, need <b>un-truncated tool bodies</b> and <b>approval_label</b> carried through <span class="nb">·1</span>.</div>
   <div class="acts">
     <button class="go">Go ahead</button>
     <button class="later">Not now</button>
   </div>
 </div>
 
-<!-- dev switcher -->
 <div class="devbar">
   <b>State</b>
   <button data-setstate="collapsed">Thinking collapsed (default)</button>
-  <button data-setstate="expanded">One thinking span expanded</button>
+  <button data-setstate="expanded">One span expanded</button>
   <button data-setstate="approval">Approval sheet</button>
   <button data-setstate="working">Working now (live)</button>
   <b>Theme</b>
