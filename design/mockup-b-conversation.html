@@ -1,465 +1,434 @@
-<!doctype html>
-<html lang="en">
+<!DOCTYPE html>
+<!--
+  OTI-5824 — Mockup B v3: Turnstone conversation view inside the Odoo 19 backend shell.
+  DRAWN FROM refs/muse images/ (owner's own Muse screenshots, 2026-11-30):
+    - THE REPLY IS ONE PROSE COLUMN, not bubbles (screenshot 1): five paragraphs, em-dash voice,
+      grey text on near-black, ~1.7 line height, ~66ch measure. v1/v2 drew bubbles and were rejected.
+    - suggestion chips = DASHED-outline rounded rectangles in plain language, after the reply
+    - one large pill composer, + left, mic right, NO toolbar above it
+    - right context panel: avatar, name, small green dot + "Connected", icon strip, collapsible
+      grouped sections with chevrons ("4 scheduled tasks", "Today", "Yesterday")
+    - status is a small dot, never a badge
+  Thinking element: one collapsed "Thought for N seconds" per run; the "expanded" state shows one open.
+  No tool names / IDs / token counts / Odoo field labels in the default view — machine detail only
+  inside the expanded thinking element (audience ≈ a Muse user).
+  States: data-setstate; themes: data-settheme. capture.mjs reads these.
+-->
+<html lang="en" data-theme="dark" data-state="collapsed">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>AvWare conversation — mockup v2</title>
-<!--
-  BUILDER NOTES (OTI-5824, v2)
-  AVDS v1 tokens and voice (org KB design-system/*). Muse-grade reading experience: one calm
-  column, the person's words on quiet cards right, the assistant's words full-width left (no
-  bubble-in-bubble), answers lead with the answer (AVDS principle 1). NO tool names, IDs,
-  token counts or Odoo field labels in the default view — machine detail lives ONLY inside
-  the collapsed "thought for a moment" element (three states: collapsed default / expanded /
-  live-working). Approval arrives as a bottom SHEET (phone) / card (wide), with plain words:
-  what it wants to do, why, and the exact thing it will run shown in quotes — never "Approve
-  tool call". The composer is full-bleed, safe-area aware, Ask→Stop per AVDS chat composer.
-  Same-agent disambiguation and the Quiet Pulse are carried from the list mockup.
--->
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Turnstone conversation — mockup v3</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,450;6..72,500&family=Public+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;450;500;600&display=swap" rel="stylesheet">
 <style>
-:root, [data-theme="light"]{
-  color-scheme: light;
-  --av-bg:#F4F3EF; --av-surface:#FFFFFF; --av-surface-2:#EBE9E3;
-  --av-line:#DCD9D1; --av-line-strong:#BDB9AF; --av-border-control:#7D8285;
-  --av-ink:#16191B; --av-ink-2:#3C4245; --av-ink-3:#52595D;
-  --av-action:#16191B; --av-action-hover:#2F3538; --av-on-action:#FFFFFF;
-  --av-action-text:#16191B; --av-action-soft:#E4E2DB; --av-focus:#16191B;
-  --av-brand:#8A1E4A;
-  --av-success:#1D6B41; --av-success-soft:#DDEFE3;
-  --av-warning:#8A5800; --av-warning-soft:#F6EAD0;
-  --av-skeleton:#E6E4DD; --av-shine:#F1F0EB;
-  --av-scrim:rgb(22 25 27 / 0.5);
-  --av-shadow-card:0 1px 2px rgb(20 25 27 / 0.05), 0 4px 14px rgb(20 25 27 / 0.04);
-  --av-shadow-raised:0 2px 4px rgb(20 25 27 / 0.06), 0 10px 28px rgb(20 25 27 / 0.09);
-  --av-shadow-overlay:0 4px 8px rgb(20 25 27 / 0.08), 0 24px 56px rgb(20 25 27 / 0.16);
-}
-[data-theme="dark"]{
-  color-scheme: dark;
-  --av-bg:#0C1113; --av-surface:#151C1F; --av-surface-2:#1D2629;
-  --av-line:#263236; --av-line-strong:#38464A; --av-border-control:#66777B;
-  --av-ink:#ECEFEC; --av-ink-2:#BFC7C6; --av-ink-3:#9AA6A5;
-  --av-action:#ECEFEC; --av-action-hover:#FFFFFF; --av-on-action:#0C1113;
-  --av-action-text:#ECEFEC; --av-action-soft:#263236; --av-focus:#ECEFEC;
-  --av-brand:#F08AB4;
-  --av-success:#6FD39A; --av-success-soft:#12301F;
-  --av-warning:#F2C14E; --av-warning-soft:#352A10;
-  --av-skeleton:#1D2629; --av-shine:#263134;
-  --av-scrim:rgb(0 0 0 / 0.65);
-  --av-shadow-card:0 0 0 1px var(--av-line);
-  --av-shadow-raised:0 0 0 1px var(--av-line-strong), 0 10px 28px rgb(0 0 0 / 0.45);
-  --av-shadow-overlay:0 0 0 1px var(--av-line-strong), 0 24px 56px rgb(0 0 0 / 0.6);
-}
-:root{
-  --av-font-display:"Newsreader", Georgia, "Times New Roman", serif;
-  --av-font-ui:"Public Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
-  --av-space-1:.25rem; --av-space-2:.5rem; --av-space-3:.75rem; --av-space-4:1rem;
-  --av-space-5:1.25rem; --av-space-6:1.5rem; --av-space-8:2rem;
-  --av-radius-sm:6px; --av-radius-control:8px; --av-radius-card:12px; --av-radius-panel:16px; --av-radius-pill:999px;
-  --av-target:2.75rem;
-  --av-dur-fast:120ms; --av-dur-base:200ms; --av-dur-slow:320ms;
-  --av-ease-standard:cubic-bezier(0.2,0,0,1);
-  --av-focus-ring:0 0 0 3px var(--av-focus);
-  --av-measure:40rem;
-}
-@media (prefers-reduced-motion: reduce){
-  :root{ --av-dur-fast:0ms; --av-dur-base:0ms; --av-dur-slow:0ms; }
-  .think-pulse, .live-dot{ animation:none !important; }
-}
+  :root[data-theme="dark"]{
+    --odoo-bar:#4F3760; --odoo-bar-ink:#fff;
+    --field:#0f0f10; --rail:#0a0a0b; --surface:#161617; --surface-2:#1c1c1e;
+    --prose:#c9c9c9; --prose-dim:#8f8f92; --faint:#5c5c60;
+    --rule:rgba(255,255,255,.08); --rule-dash:rgba(255,255,255,.22);
+    --ink:#f2f2f3; --amber:#e0a63c; --green:#3fb950;
+    --accent:#f2f2f3; --accent-ink:#111; --sheet:#1a1a1c;
+    --think:#141415;
+  }
+  :root[data-theme="light"]{
+    --odoo-bar:#4F3760; --odoo-bar-ink:#fff;
+    --field:#f8f7f5; --rail:#f1efec; --surface:#ffffff; --surface-2:#efedea;
+    --prose:#37342f; --prose-dim:#6d6a64; --faint:#a09c95;
+    --rule:rgba(40,35,30,.10); --rule-dash:rgba(40,35,30,.30);
+    --ink:#1b1a17; --amber:#a06a08; --green:#2e7d3a;
+    --accent:#1b1a17; --accent-ink:#f8f7f5; --sheet:#ffffff;
+    --think:#f2f0ed;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%}
+  body{font-family:'Inter',system-ui,sans-serif;background:var(--field);color:var(--prose);font-size:15px;line-height:1.7;-webkit-font-smoothing:antialiased}
+  .app{height:100vh;display:flex;flex-direction:column}
 
-*{ box-sizing:border-box; margin:0; padding:0; }
-body{
-  font-family:var(--av-font-ui); font-size:1rem; line-height:1.55;
-  background:var(--av-bg); color:var(--av-ink); -webkit-font-smoothing:antialiased;
-}
-button{ font:inherit; color:inherit; background:none; border:0; cursor:pointer; }
-button:focus-visible, a:focus-visible, textarea:focus-visible{ outline:3px solid var(--av-focus); outline-offset:2px; border-radius:var(--av-radius-sm); }
-svg.ic{ width:1.25em; height:1.25em; flex:none; stroke:currentColor; fill:none; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; vertical-align:-0.22em; }
+  /* ======== Odoo shell ======== */
+  .o_navbar{height:46px;background:var(--odoo-bar);color:var(--odoo-bar-ink);display:flex;align-items:center;gap:14px;padding:0 12px;font-size:14px;flex:none}
+  .o_navbar .brand{font-weight:600;display:flex;align-items:center;gap:10px}
+  .o_navbar .brand .appdot{width:20px;height:20px;border-radius:5px;background:rgba(255,255,255,.18);display:grid;place-items:center;font-size:11px}
+  .o_navbar .menu{display:flex;gap:2px;margin-left:8px}
+  .o_navbar .menu span{padding:5px 10px;border-radius:6px;opacity:.75;white-space:nowrap}
+  .o_navbar .menu span.on{background:rgba(255,255,255,.16);opacity:1}
+  .o_navbar .sp{flex:1}
+  .o_navbar .systray{display:flex;align-items:center;gap:4px;opacity:.9}
+  .o_navbar .systray i{width:30px;height:30px;border-radius:6px;display:grid;place-items:center;font-style:normal}
+  .o_navbar .avatar{width:28px;height:28px;border-radius:50%;background:rgba(255,255,255,.25);display:grid;place-items:center;font-size:11px;font-weight:600}
+  .o_control{height:44px;flex:none;display:flex;align-items:center;gap:10px;padding:0 16px;background:var(--field);border-bottom:1px solid var(--rule)}
+  .o_control .crumb{font-size:15px;color:var(--prose-dim);display:flex;align-items:center;gap:8px;white-space:nowrap;overflow:hidden;min-width:0}
+  .o_control .crumb b{color:var(--ink);font-weight:600}
+  .o_control .crumb .sep{opacity:.5}
+  .o_control .crumb .tail{overflow:hidden;text-overflow:ellipsis}
+  .o_control .sp{flex:1}
+  .o_control .cp-btn{height:30px;padding:0 12px;border-radius:999px;border:1px solid var(--rule);color:var(--prose-dim);font-size:12.5px;display:flex;align-items:center;gap:6px;white-space:nowrap}
 
-/* reviewer switcher */
-.states{
-  position:sticky; top:0; z-index:60; display:flex; flex-wrap:wrap; gap:.5rem; align-items:center;
-  padding:.5rem .75rem; background:#22262e; color:#e8eaf0; font-size:.8125rem; border-bottom:1px solid #000;
-}
-.states b{ font-weight:600; margin-right:.25rem; }
-.states button{ padding:.3rem .7rem; border-radius:999px; background:#343a44; color:#dfe3ea; font-size:.8125rem; }
-.states button.on{ background:#e8eaf0; color:#16191b; font-weight:600; }
-.states .sep{ width:1px; height:1.2em; background:#4a5160; margin:0 .25rem; }
+  /* ======== content region ======== */
+  .ts{flex:1;display:flex;min-height:0}
+  .rail{width:64px;flex:none;background:var(--rail);border-right:1px solid var(--rule);display:flex;flex-direction:column;align-items:center;padding:14px 0;gap:6px}
+  .rail a{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;color:var(--prose-dim);text-decoration:none;position:relative}
+  .rail a.on{color:var(--ink);background:var(--surface)}
+  .rail svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+  .rail .sp{flex:1}
+  .rail .pulse-anchor{position:relative}
+  .pulse{position:absolute;top:7px;right:7px;width:7px;height:7px;border-radius:50%;background:var(--green);animation:breath 2.2s ease-in-out infinite}
+  .pulse.amber{background:var(--amber)}
+  @keyframes breath{0%,100%{opacity:.45;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}
+  @media (prefers-reduced-motion:reduce){.pulse,.rowdot{animation:none!important;opacity:1}}
 
-/* frame */
-.screen{ min-height:100dvh; display:flex; flex-direction:column; }
+  /* conversation column */
+  .conv{flex:1;display:flex;flex-direction:column;min-width:0;position:relative}
+  .conv-scroll{flex:1;overflow-y:auto}
+  .measure{max-width:700px;margin:0 auto;padding:34px 28px 12px}
 
-.topbar{
-  display:flex; align-items:center; gap:var(--av-space-2);
-  padding:calc(var(--av-space-2) + env(safe-area-inset-top)) var(--av-space-2) var(--av-space-2);
-  background:var(--av-bg);
-  position:sticky; top:38px; z-index:20;
-}
-@media (min-width:700px){ .topbar{ top:38px; } }
-.icon-btn{
-  display:inline-flex; align-items:center; justify-content:center;
-  min-width:var(--av-target); min-height:var(--av-target); border-radius:var(--av-radius-control);
-  color:var(--av-ink-2);
-}
-.icon-btn:hover{ background:var(--av-action-soft); color:var(--av-ink); }
-.topbar .mid{ flex:1; min-width:0; text-align:center; }
-.topbar .mid .t{ font-weight:600; font-size:.9375rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.topbar .mid .s{ font-size:.8125rem; color:var(--av-ink-3); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-@media (max-width:1099px){ .brand-mini{ display:none !important; } }
-.brand-mini{ display:none; align-items:center; gap:var(--av-space-2); padding-left:var(--av-space-2); }
-.brand-mini .word{ font-family:var(--av-font-display); font-weight:500; font-size:1.125rem; letter-spacing:-0.015em; }
-@media (min-width:1100px){ .brand-mini{ display:flex; } .topbar .mid{ text-align:left; padding-left:var(--av-space-4); } }
+  /* turn header — speaker + relative time, quiet */
+  .who{display:flex;align-items:baseline;gap:10px;margin:34px 0 8px}
+  .who:first-child{margin-top:0}
+  .who .speaker{color:var(--ink);font-weight:600;font-size:13.5px}
+  .who .when{color:var(--faint);font-size:12px}
+  .who.you .speaker{color:var(--ink)}
 
-/* the thread: one calm reading column */
-.thread{ flex:1; width:100%; max-width:var(--av-measure); margin:0 auto; padding:var(--av-space-2) var(--av-space-4) var(--av-space-8); }
-@media (min-width:700px){ .thread{ padding-left:var(--av-space-6); padding-right:var(--av-space-6); } }
+  /* user turn: plain words, no bubble — distinguished by weight only */
+  .user-said{color:var(--ink);font-weight:450;font-size:15.5px;max-width:60ch}
 
-.day{
-  display:flex; align-items:center; gap:var(--av-space-3);
-  margin:var(--av-space-6) 0 var(--av-space-4);
-  font-size:.8125rem; color:var(--av-ink-3); letter-spacing:0.06em; text-transform:uppercase; font-weight:600;
-}
-.day::before,.day::after{ content:""; flex:1; border-top:1px solid var(--av-line); }
+  /* assistant reply: continuous prose document */
+  .reply p{max-width:66ch;margin:0 0 1.15em;color:var(--prose)}
+  .reply p:last-child{margin-bottom:0}
+  .reply strong{color:var(--ink);font-weight:550}
 
-/* a user turn: quiet card, right-leaning */
-.turn-user{ display:flex; justify-content:flex-end; margin:var(--av-space-6) 0 var(--av-space-2); }
-.turn-user .bubble{
-  max-width:88%;
-  background:var(--av-surface); border:1px solid var(--av-line);
-  border-radius:var(--av-radius-panel); border-bottom-right-radius:var(--av-radius-sm);
-  padding:var(--av-space-3) var(--av-space-4);
-  box-shadow:var(--av-shadow-card);
-  font-size:1rem;
-}
-@media (min-width:700px){ .turn-user .bubble{ max-width:75%; } }
+  /* thinking element — one per run, collapsed by default */
+  .think{
+    margin:6px 0 22px;border:1px solid var(--rule);border-radius:12px;background:var(--think);
+    overflow:hidden;
+  }
+  .think > summary{
+    list-style:none;display:flex;align-items:center;gap:9px;padding:9px 14px;cursor:pointer;
+    color:var(--faint);font-size:12.5px;user-select:none;
+  }
+  .think > summary::-webkit-details-marker{display:none}
+  .think > summary .rowdot{width:6px;height:6px;border-radius:50%;background:var(--faint);flex:none}
+  .think > summary .chev{margin-left:auto;transition:transform .15s;color:var(--faint)}
+  .think[open] > summary .chev{transform:rotate(90deg)}
+  .think .inside{border-top:1px solid var(--rule);padding:12px 16px 14px;font-size:12.5px;color:var(--prose-dim);line-height:1.6}
+  .think .inside .step{margin-bottom:10px}
+  .think .inside .step:last-child{margin-bottom:0}
+  .think .inside .cmd{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;background:var(--surface-2);border:1px solid var(--rule);border-radius:8px;padding:8px 10px;margin-top:6px;overflow-x:auto;white-space:pre;color:var(--prose-dim)}
+  .think .inside .lbl{color:var(--faint);font-size:10.5px;text-transform:uppercase;letter-spacing:.07em;margin-bottom:4px}
 
-/* an assistant turn: full width, answer first */
-.turn-ai{ margin:var(--av-space-2) 0 var(--av-space-4); }
-.turn-ai .headline{
-  font-family:var(--av-font-display); font-weight:450; letter-spacing:-0.01em;
-  font-size:1.25rem; line-height:1.3; margin-bottom:var(--av-space-2);
-}
-.turn-ai p{ margin:0 0 var(--av-space-3); max-width:62ch; }
-.turn-ai .lede{ color:var(--av-ink-2); }
-.turn-ai ul{ margin:0 0 var(--av-space-3) var(--av-space-5); }
-.turn-ai li{ margin-bottom:var(--av-space-1); }
-.turn-ai strong{ font-weight:600; }
-.when-line{ font-size:.8125rem; color:var(--av-ink-3); margin-top:var(--av-space-2); }
+  /* live thinking ("working now" state) */
+  .think.live > summary{color:var(--prose-dim)}
+  .think.live .rowdot{background:var(--green);animation:breath 2.2s ease-in-out infinite}
 
-/* THE QUIET PULSE (signature element, shared with the list):
-   a thin breathing ink line + one dot. The only motion anywhere. */
-.think{ margin:var(--av-space-3) 0; }
-.think-toggle{
-  display:flex; align-items:center; gap:var(--av-space-2);
-  min-height:var(--av-target); padding:0 var(--av-space-2); margin-left:calc(-1 * var(--av-space-2));
-  border-radius:var(--av-radius-control);
-  color:var(--av-ink-3); font-size:.875rem;
-}
-.think-toggle:hover{ background:var(--av-action-soft); color:var(--av-ink-2); }
-.think-toggle .chev{ transition:transform var(--av-dur-base) var(--av-ease-standard); }
-.think.is-open .think-toggle .chev{ transform:rotate(90deg); }
-.think-pulse{
-  width:8px; height:8px; border-radius:50%; background:var(--av-ink-3); flex:none;
-}
-.think.is-live .think-pulse{ background:var(--av-action); animation:breathe 2.2s var(--av-ease-standard) infinite; }
-@keyframes breathe{ 0%,100%{ transform:scale(1); opacity:.9; } 50%{ transform:scale(1.45); opacity:.45; } }
-.think-body{
-  margin:0 0 0 var(--av-space-2); padding:var(--av-space-3) 0 var(--av-space-3) var(--av-space-4);
-  border-left:2px solid var(--av-line-strong);
-  font-size:.875rem; color:var(--av-ink-2);
-  display:none;
-}
-.think.is-open .think-body{ display:block; }
-.think-body .machine{
-  font-family:ui-monospace, "SF Mono", Menlo, monospace; font-size:.8125rem;
-  background:var(--av-surface-2); border-radius:var(--av-radius-control);
-  padding:var(--av-space-3); margin:var(--av-space-2) 0; overflow-x:auto; color:var(--av-ink-2);
-  white-space:pre; max-height:12rem; overflow-y:auto;
-}
-.think-body .step{ margin-bottom:var(--av-space-3); }
-.think-body .step .lab{ font-weight:600; color:var(--av-ink); font-size:.8125rem; letter-spacing:0.02em; }
+  /* suggestion chips — dashed outline, plain language (screenshot 1) */
+  .chips{margin:18px 0 6px;display:flex;flex-direction:column;gap:8px;max-width:520px}
+  .chip{
+    border:1px dashed var(--rule-dash);border-radius:12px;padding:10px 16px;color:var(--prose);
+    font-size:13.5px;cursor:pointer;background:transparent;text-align:left;
+  }
+  .chip:hover{background:var(--surface);color:var(--ink)}
 
-/* approval sheet */
-.approval{
-  position:sticky; bottom:calc(76px + env(safe-area-inset-bottom));
-  z-index:15; margin:var(--av-space-4) auto 0; width:100%; max-width:var(--av-measure);
-  padding:0 var(--av-space-4);
-}
-@media (min-width:700px){ .approval{ padding:0 var(--av-space-6); } }
-.approval .card{
-  background:var(--av-surface); border:1px solid var(--av-line);
-  border-radius:var(--av-radius-panel); box-shadow:var(--av-shadow-overlay);
-  padding:var(--av-space-5);
-}
-.approval .eyebrow{
-  display:flex; align-items:center; gap:var(--av-space-2);
-  font-size:.8125rem; font-weight:600; letter-spacing:0.06em; text-transform:uppercase;
-  color:var(--av-warning); margin-bottom:var(--av-space-2);
-}
-.approval h3{ font-family:var(--av-font-display); font-weight:450; letter-spacing:-0.01em; font-size:1.25rem; line-height:1.3; margin-bottom:var(--av-space-2); }
-.approval p{ color:var(--av-ink-2); font-size:.9375rem; margin-bottom:var(--av-space-3); }
-.approval .command{
-  font-family:ui-monospace, "SF Mono", Menlo, monospace; font-size:.8125rem;
-  background:var(--av-surface-2); border-radius:var(--av-radius-control);
-  padding:var(--av-space-3); margin-bottom:var(--av-space-4); overflow-x:auto;
-}
-.approval .actions{ display:flex; flex-direction:column; gap:var(--av-space-2); }
-@media (min-width:600px){ .approval .actions{ flex-direction:row; } }
-.btn{
-  min-height:var(--av-target); padding:0 var(--av-space-5); border-radius:var(--av-radius-pill);
-  font-weight:600; font-size:.9375rem; display:inline-flex; align-items:center; justify-content:center; gap:var(--av-space-2);
-}
-.btn--primary{ background:var(--av-action); color:var(--av-on-action); flex:1; }
-.btn--primary:hover{ background:var(--av-action-hover); }
-.btn--ghost{ color:var(--av-action-text); flex:1; }
-.btn--ghost:hover{ background:var(--av-action-soft); }
+  /* waiting-for-approval line in-flow (small dot, no badge) */
+  .approval-line{display:flex;align-items:center;gap:9px;margin:20px 0 4px;color:var(--amber);font-size:13px}
+  .approval-line i{width:7px;height:7px;border-radius:50%;background:var(--amber);font-style:normal;animation:breath 2.2s ease-in-out infinite}
+  .approval-line button{
+    border:1px dashed var(--rule-dash);background:transparent;color:var(--prose);border-radius:999px;
+    padding:4px 14px;font-size:12.5px;cursor:pointer;margin-left:4px;
+  }
 
-/* composer: full-bleed, thumb reach */
-.composer{
-  position:sticky; bottom:0; z-index:25;
-  /* opaque seam + fade so scrolled content never reads through the composer */
-  background:linear-gradient(to bottom, transparent, var(--av-bg) 28%);
-  padding:var(--av-space-5) var(--av-space-3) calc(var(--av-space-2) + env(safe-area-inset-bottom));
-}
-.composer .box{
-  display:flex; align-items:flex-end; gap:var(--av-space-2);
-  max-width:var(--av-measure); margin:0 auto;
-  background:var(--av-surface); border:1px solid var(--av-line);
-  border-radius:28px; padding:6px 6px 6px var(--av-space-5);
-  box-shadow:var(--av-shadow-raised);
-}
-.composer .box:focus-within{ border-color:var(--av-border-control); }
-.composer textarea{
-  flex:1; border:0; background:none; resize:none; font:inherit; color:var(--av-ink);
-  min-height:44px; max-height:9rem; padding:10px 0; line-height:1.4;
-}
-.composer textarea::placeholder{ color:var(--av-ink-3); }
-.composer textarea:focus{ outline:none; }
-.send{
-  flex:none; width:44px; height:44px; border-radius:50%;
-  background:var(--av-action); color:var(--av-on-action);
-  display:flex; align-items:center; justify-content:center;
-}
-.send:hover{ background:var(--av-action-hover); }
-.composer .hint{ text-align:center; font-size:.75rem; color:var(--av-ink-3); margin-top:6px; }
+  /* composer — one large pill, + left, mic right, nothing above it */
+  .composer{flex:none;padding:12px 20px calc(16px + env(safe-area-inset-bottom));}
+  .composer .pill{
+    max-width:700px;margin:0 auto;height:56px;border-radius:999px;background:var(--surface);
+    display:flex;align-items:center;gap:6px;padding:0 10px 0 18px;
+  }
+  .composer .plus{color:var(--prose-dim);display:grid;place-items:center;width:30px;height:30px;flex:none}
+  .composer .plus svg{width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round}
+  .composer input{flex:1;background:none;border:none;outline:none;color:var(--ink);font:inherit;font-size:15px;min-width:0}
+  .composer input::placeholder{color:var(--faint)}
+  .composer .mic{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;color:var(--prose-dim);flex:none}
+  .composer .mic svg{width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+  .composer .send{width:40px;height:40px;border-radius:50%;background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;flex:none;border:none}
+  .composer .send svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 
-/* live "working" line inside thread */
-.live-line{ display:flex; align-items:center; gap:var(--av-space-2); color:var(--av-ink-3); font-size:.875rem; min-height:var(--av-target); }
-.live-dot{ width:8px; height:8px; border-radius:50%; background:var(--av-action); animation:breathe 2.2s var(--av-ease-standard) infinite; }
+  /* ======== right context panel (desktop) ======== */
+  .ctx{
+    width:320px;flex:none;border-left:1px solid var(--rule);background:var(--field);
+    overflow-y:auto;padding:20px 18px;display:flex;flex-direction:column;gap:4px;
+  }
+  .ctx .head{display:flex;flex-direction:column;align-items:center;text-align:center;padding:6px 0 14px}
+  .ctx .ava{width:64px;height:64px;border-radius:50%;background:var(--surface-2);display:grid;place-items:center;font-size:22px;color:var(--prose-dim);margin-bottom:10px}
+  .ctx .name{color:var(--ink);font-weight:600;font-size:16px}
+  .ctx .conn{display:flex;align-items:center;gap:7px;color:var(--prose-dim);font-size:12.5px;margin-top:3px}
+  .ctx .conn i{width:7px;height:7px;border-radius:50%;background:var(--green);font-style:normal;animation:breath 2.2s ease-in-out infinite}
+  .ctx .iconstrip{display:flex;justify-content:center;gap:6px;margin:10px 0 16px}
+  .ctx .iconstrip span{width:38px;height:38px;border-radius:10px;background:var(--surface);display:grid;place-items:center;color:var(--prose-dim)}
+  .ctx .iconstrip svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+  .ctx details{margin-bottom:4px}
+  .ctx details > summary{
+    list-style:none;display:flex;align-items:center;gap:8px;padding:10px 6px;cursor:pointer;
+    color:var(--ink);font-weight:600;font-size:14px;user-select:none;
+  }
+  .ctx details > summary::-webkit-details-marker{display:none}
+  .ctx details > summary .chev{margin-left:auto;color:var(--faint);transition:transform .15s;font-size:12px}
+  .ctx details[open] > summary .chev{transform:rotate(180deg)}
+  .ctx .item{display:flex;gap:12px;padding:9px 6px;border-radius:10px}
+  .ctx .item:hover{background:var(--surface)}
+  .ctx .item .ic{width:34px;height:34px;border-radius:10px;background:var(--surface-2);display:grid;place-items:center;color:var(--prose-dim);flex:none}
+  .ctx .item .ic svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+  .ctx .item .tt{color:var(--prose);font-size:13.5px;font-weight:500;line-height:1.4}
+  .ctx .item .ss{color:var(--faint);font-size:12px;line-height:1.45;margin-top:2px}
+  .ctx .seeall{text-align:center;color:var(--prose-dim);font-size:12.5px;padding:8px 0 2px}
 
-/* states */
-[data-state] [data-show]{ display:none; }
-[data-state="collapsed"] [data-show~="collapsed"],
-[data-state="expanded"] [data-show~="expanded"],
-[data-state="approval"] [data-show~="approval"],
-[data-state="approval"] [data-show~="collapsed"],
-[data-state="live"] [data-show~="live"],
-[data-state="live"] [data-show~="collapsed"]{ display:revert; }
+  /* approval bottom sheet */
+  .scrim{position:fixed;inset:0;background:rgba(20,15,10,.5);display:none;z-index:40}
+  .sheet{
+    position:fixed;left:50%;bottom:0;transform:translateX(-50%);width:min(560px,100%);
+    background:var(--sheet);border:1px solid var(--rule);border-bottom:none;border-radius:20px 20px 0 0;
+    padding:10px 22px calc(18px + env(safe-area-inset-bottom));display:none;z-index:41;
+  }
+  .sheet .grab{width:36px;height:4px;border-radius:2px;background:var(--rule-dash);margin:2px auto 14px}
+  .sheet h3{color:var(--ink);font-size:16px;font-weight:600;line-height:1.4}
+  .sheet .plain{color:var(--prose);font-size:13.5px;line-height:1.65;margin:8px 0 12px}
+  .sheet .cmd{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;background:var(--surface-2);border:1px solid var(--rule);border-radius:10px;padding:10px 12px;color:var(--prose-dim);overflow-x:auto;white-space:pre}
+  .sheet .acts{display:flex;gap:10px;margin-top:16px}
+  .sheet .go{flex:1;height:44px;border-radius:999px;background:var(--accent);color:var(--accent-ink);font-weight:600;font-size:14px;border:none}
+  .sheet .later{flex:1;height:44px;border-radius:999px;border:1px solid var(--rule-dash);background:transparent;color:var(--prose);font-size:14px}
+
+  /* state switches */
+  [data-state="approval"] .scrim,[data-state="approval"] .sheet{display:block}
+  .think.live{display:none}
+  [data-state="working"] .think.live{display:block}
+  [data-state="working"] .think.static-last{display:none}
+  .streamed{display:none}
+  [data-state="working"] .streamed{display:block}
+
+  /* ======== phone ======== */
+  @media (max-width:900px){ .ctx{display:none} }
+  @media (max-width:760px){
+    .o_navbar{height:44px;gap:8px;padding:0 8px}
+    .o_navbar .menu,.o_navbar .systray i{display:none}
+    .o_navbar .brand .appname{display:none}
+    .o_control{height:40px;padding:0 12px}
+    .o_control .cp-btn{display:none}
+    .rail{display:none}
+    .measure{padding:22px 18px 8px;max-width:100%}
+    .composer{padding:10px 12px calc(12px + env(safe-area-inset-bottom))}
+  }
+
+  /* dev switcher */
+  .devbar{position:fixed;right:10px;top:56px;z-index:99;background:#222;border:1px solid #444;border-radius:10px;padding:8px;display:flex;flex-direction:column;gap:6px;font:11px system-ui;color:#ddd;max-width:180px}
+  @media (max-width:760px){ .devbar{transform:scale(.72);transform-origin:top right} }
+  .devbar b{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:#999}
+  .devbar button{background:#333;color:#eee;border:1px solid #555;border-radius:6px;padding:3px 8px;font:11px system-ui;cursor:pointer;text-align:left}
+  .devbar button:hover{background:#444}
 </style>
 </head>
-<body data-state="collapsed" data-theme="light">
+<body>
+<div class="app">
 
-<div class="states" role="toolbar" aria-label="Mockup state">
-  <b>Mockup v2 ·</b>
-  <button data-setstate="collapsed" class="on">Thinking collapsed (default)</button>
-  <button data-setstate="expanded">One expanded</button>
-  <button data-setstate="approval">Approval sheet</button>
-  <button data-setstate="live">Working now</button>
-  <span class="sep"></span>
-  <button data-settheme="light" class="on">Light</button>
-  <button data-settheme="dark">Dark</button>
+  <!-- ======== Odoo 19 top bar ======== -->
+  <div class="o_navbar">
+    <span class="brand"><span class="appdot">T</span><span class="appname">Turnstone</span></span>
+    <nav class="menu">
+      <span class="on">Chats</span><span>Agents</span><span>Sessions</span><span>Live</span><span>Schedules</span><span>Audit</span><span>Configuration</span>
+    </nav>
+    <span class="sp"></span>
+    <span class="systray"><i>◔</i><i>✉</i><i>⚙</i><span class="avatar">JS</span></span>
+  </div>
+
+  <!-- ======== breadcrumb ======== -->
+  <div class="o_control">
+    <div class="crumb"><b>Turnstone</b><span class="sep">›</span><span>Chats</span><span class="sep">›</span><span class="tail">Kafka lag on fulfilment consumers</span></div>
+    <span class="sp"></span>
+    <span class="cp-btn">★&nbsp; Favourite</span>
+    <span class="cp-btn">⋯&nbsp; More</span>
+  </div>
+
+  <div class="ts">
+    <!-- icon rail -->
+    <nav class="rail">
+      <a class="on pulse-anchor" title="Chats"><svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/></svg><span class="pulse amber"></span></a>
+      <a title="Search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></a>
+      <a title="Notes"><svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg></a>
+      <a title="Ideas"><svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10c.8.8 1 1.6 1 3h6c0-1.4.2-2.2 1-3a6 6 0 0 0-4-10z"/></svg></a>
+      <a title="Tasks"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/></svg></a>
+      <a title="Boards"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg></a>
+      <a title="New chat"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M12 9v6M9 12h6"/></svg></a>
+      <span class="sp"></span>
+      <a title="Exports"><svg viewBox="0 0 24 24"><path d="M12 4v10m0 0 4-4m-4 4-4-4"/><path d="M5 19h14"/></svg></a>
+      <a title="Settings"><svg viewBox="0 0 24 24"><path d="M4 8h10M18 8h2M4 16h2M10 16h10"/><circle cx="16" cy="8" r="2.2"/><circle cx="8" cy="16" r="2.2"/></svg></a>
+    </nav>
+
+    <!-- conversation column -->
+    <section class="conv">
+      <div class="conv-scroll">
+        <div class="measure">
+
+          <div class="who you"><span class="speaker">You</span><span class="when">11:02</span></div>
+          <p class="user-said">Morning — fulfilment orders are piling up again. Can you check whether the Kafka consumers are behind, and tell me if it's the same thing as last Tuesday?</p>
+
+          <details class="think">
+            <summary><span class="rowdot"></span>Thought for 9 seconds · checked 2 things<svg class="chev" width="10" height="10" viewBox="0 0 10 10"><path d="M3 1.5 7 5 3 8.5" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round"/></svg></summary>
+            <div class="inside">
+              <div class="step">
+                <div class="lbl">Reasoning</div>
+                Lag symptoms match last Tuesday (orders topic, same consumer group). Check the group's lag first, then confirm both consumers are actually running before concluding anything.
+              </div>
+              <div class="step">
+                <div class="lbl">Ran</div>
+                <div class="cmd">kubectl -n fulfilment get pods -l app=orders-consumer
+kubectl exec deploy/orders-consumer -- kafka-consumer-groups --describe --group fulfilment-orders</div>
+              </div>
+            </div>
+          </details>
+
+          <div class="who"><span class="speaker">Kafka Ops</span><span class="when">11:02</span></div>
+          <div class="reply">
+            <p><strong>It is the same thing as last Tuesday — one of the two fulfilment consumers is down, and the other is carrying the whole topic on its own.</strong> Lag on the orders topic is at 48,200 messages and growing about 600 a minute. At that rate you have roughly an hour before the backlog becomes visible to customers as missing fulfilment confirmations.</p>
+            <p>The dead consumer didn't crash — it was OOM-killed at 10:47 during the morning burst, exactly like last week. Kubernetes restarted it, but it keeps failing its startup probe because the schema registry is slow to answer this morning, so it sits in a restart loop while the healthy one does all the work.</p>
+            <p>The fix that held last week was a plain restart of both pods once the schema registry calmed down, which rebalanced the partitions evenly. No config drift since then — the threshold tuning we did on the 21st is unrelated and still fine.</p>
+          </div>
+
+          <!-- one thinking element shown expanded in the "expanded" state -->
+          <details class="think static-last">
+            <summary><span class="rowdot"></span>Thought for 14 seconds · checked 3 things<svg class="chev" width="10" height="10" viewBox="0 0 10 10"><path d="M3 1.5 7 5 3 8.5" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round"/></svg></summary>
+            <div class="inside">
+              <div class="step">
+                <div class="lbl">Reasoning</div>
+                Restarting mid-burst is safe here: the healthy consumer re-takes the paused partitions within one rebalance (~2–3s), and uncommitted offsets are re-read from the last commit. Last Tuesday's restart lost no messages; the same commit interval is configured now.
+              </div>
+              <div class="step">
+                <div class="lbl">Ran</div>
+                <div class="cmd">kubectl -n fulfilment rollout status deploy/orders-consumer
+kubectl -n fulfilment top pod -l app=orders-consumer
+kubectl exec deploy/orders-consumer -- kafka-consumer-groups --describe --group fulfilment-orders --state</div>
+              </div>
+              <div class="step">
+                <div class="lbl">Checked last Tuesday's record</div>
+                <div class="cmd">Nov 24 10:52 — restart both pods, rebalance in 3s, lag drained in 18 min, zero redeliveries.</div>
+              </div>
+            </div>
+          </details>
+
+          <!-- live state (working now) -->
+          <details class="think live" open>
+            <summary><span class="rowdot"></span>Working — checking the pods…<svg class="chev" width="10" height="10" viewBox="0 0 10 10"><path d="M3 1.5 7 5 3 8.5" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round"/></svg></summary>
+          </details>
+
+          <div class="who"><span class="speaker">Kafka Ops</span><span class="when">11:04</span></div>
+          <div class="reply">
+            <p><strong>I'd restart the two fulfilment consumers now.</strong> It's the same move that fixed this last week, it's low-risk during the burst, and waiting another hour makes the customer-visible gap much harder to close quietly. I won't touch anything until you say go — the exact command is in the approval card.</p>
+          </div>
+          <p class="streamed reply" style="margin-top:0"><span style="color:var(--faint)">Drafting the restart plan…</span></p>
+
+          <div class="approval-line"><i></i>Waiting for your go-ahead<button type="button">Review</button></div>
+
+          <div class="chips">
+            <button class="chip">Go ahead — restart both consumers</button>
+            <button class="chip">Wait and watch — tell me if lag passes 60k</button>
+            <button class="chip">Why did it OOM in the first place?</button>
+          </div>
+
+        </div>
+      </div>
+
+      <!-- composer -->
+      <div class="composer">
+        <div class="pill">
+          <span class="plus"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span>
+          <input placeholder="Message">
+          <span class="mic"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></span>
+          <button class="send" aria-label="Send"><svg viewBox="0 0 24 24"><path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg></button>
+        </div>
+      </div>
+    </section>
+
+    <!-- right context panel -->
+    <aside class="ctx">
+      <div class="head">
+        <span class="ava">K</span>
+        <span class="name">Kafka Ops</span>
+        <span class="conn"><i></i>Connected</span>
+      </div>
+      <div class="iconstrip">
+        <span><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></svg></span>
+        <span><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/></svg></span>
+        <span><svg viewBox="0 0 24 24"><path d="M12 3a7 7 0 0 1 7 7c0 2-1 3.5-2 5H7c-1-1.5-2-3-2-5a7 7 0 0 1 7-7z"/><path d="M10 19h4"/></svg></span>
+        <span><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="14" rx="2"/><path d="M8 21h8"/></svg></span>
+      </div>
+
+      <details open>
+        <summary>2 waiting on you <span class="chev">▾</span></summary>
+        <div class="item">
+          <span class="ic"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 3"/></svg></span>
+          <div><div class="tt">Restart the two fulfilment consumers?</div><div class="ss">Your go-ahead is the only thing holding it</div></div>
+        </div>
+        <div class="item">
+          <span class="ic"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 3"/></svg></span>
+          <div><div class="tt">Raise the memory limit on orders-consumer</div><div class="ss">Suggested after two OOM kills in a week</div></div>
+        </div>
+      </details>
+
+      <details open>
+        <summary>Today <span class="chev">▾</span></summary>
+        <div class="item">
+          <span class="ic"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/></svg></span>
+          <div><div class="tt">Checked orders-topic lag</div><div class="ss">Found one consumer down, 48,200 behind · 11:02</div></div>
+        </div>
+        <div class="item">
+          <span class="ic"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/></svg></span>
+          <div><div class="tt">Matched last Tuesday's incident</div><div class="ss">Same OOM kill, same restart fix · 11:03</div></div>
+        </div>
+      </details>
+
+      <details>
+        <summary>Yesterday <span class="chev">▾</span></summary>
+        <div class="item">
+          <span class="ic"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/></svg></span>
+          <div><div class="tt">Rebalanced after broker 2 restart</div><div class="ss">Partitions even, nothing under-replicated</div></div>
+        </div>
+      </details>
+    </aside>
+  </div>
 </div>
 
-<div class="screen">
-  <header class="topbar">
-    <div class="brand-mini">
-      <svg width="24" height="24" viewBox="0 0 32 32" aria-hidden="true">
-        <defs><linearGradient id="lg2" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stop-color="#8A1E4A"/><stop offset="1" stop-color="#C2477A"/>
-        </linearGradient></defs>
-        <path d="M6 26 L16 6 L26 26 L16 20.5 Z" fill="url(#lg2)"/>
-      </svg>
-      <span class="word">AvWare</span>
-    </div>
-    <button class="icon-btn" aria-label="Back to conversations" style="display:inline-flex" id="backbtn">
-      <svg class="ic" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
-    </button>
-    <div class="mid">
-      <div class="t">Kafka lag on the orders topic</div>
-      <div class="s">DevOps helper · up to date</div>
-    </div>
-    <button class="icon-btn" aria-label="Favourite this conversation">
-      <svg class="ic" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z"/></svg>
-    </button>
-    <button class="icon-btn" aria-label="More actions">
-      <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg>
-    </button>
-  </header>
-
-  <main class="thread">
-    <!-- every scrollable combination sits ABOVE the sticky composer, so nothing renders under it -->
-    <div data-show="collapsed expanded approval">
-      <div class="turn-user">
-        <div class="bubble">Morning. The website feels slow — is it us or them?</div>
-      </div>
-      <div class="turn-ai">
-        <div class="headline">It’s us: the product-page cache quietly emptied overnight.</div>
-        <p class="lede">Pages are being rebuilt on every visit; first load is about 1.9 seconds slower than last week.</p>
-        <p>I’ve refilled the cache and pages are already recovering. Worth a look at why it emptied, but nothing is broken right now.</p>
-        <div class="when-line">Answered at 8:12 am</div>
-      </div>
-
-      <div class="day">Today</div>
-    </div>
-
-    <div class="turn-user">
-      <div class="bubble">Orders seem delayed this morning — can you see if something’s wrong with the pipeline?</div>
-    </div>
-
-    <div class="turn-ai">
-      <div class="headline">Yes — two partitions of the orders topic stopped moving about 40 minutes ago.</div>
-      <p class="lede">Everything else in the pipeline is fine; the backlog is confined to the consumer group that feeds fulfilment.</p>
-      <p>Partitions 3 and 7 of <strong>orders</strong> haven’t acknowledged a message since 8:57 am. Roughly 12,400 messages are waiting, which at the usual rate is about 25 minutes of delay and growing slowly.</p>
-      <ul>
-        <li>The other ten partitions are keeping up.</li>
-        <li>No broker errors in the same window, so this looks like a stuck consumer, not a cluster problem.</li>
-      </ul>
-
-      <!-- THE THINKING ELEMENT: three states. Collapsed by default; the machine detail
-           (tool names, IDs, timings) lives ONLY inside. -->
-      <div class="think" data-think="1">
-        <button class="think-toggle" aria-expanded="false" data-thinkbtn="1">
-          <span class="think-pulse" aria-hidden="true"></span>
-          <svg class="ic chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
-          <span>Thought for 6 seconds</span>
-        </button>
-        <div class="think-body" data-thinkbody="1">
-          <div class="step">
-            <div class="lab">Reasoning</div>
-            Delay reports usually mean consumer lag. Check group offsets first, then broker health to rule the cluster in or out.
-          </div>
-          <div class="step">
-            <div class="lab">Looked at the consumer group <code>fulfilment-orders</code></div>
-            <div class="machine">$ kubectl exec kafka-0 -- kafka-consumer-groups \
-  --describe --group fulfilment-orders
-
-GROUP              TOPIC   PARTITION  LAG
-fulfilment-orders  orders  3          6,102
-fulfilment-orders  orders  7          6,298
-fulfilment-orders  orders  0-2,4-6    0–4</div>
-          </div>
-          <div class="step">
-            <div class="lab">Checked broker health</div>
-            <div class="machine">$ kubectl logs kafka-0 --since=60m | grep -i error
-(no matches)</div>
-          </div>
-        </div>
-      </div>
-      <div class="when-line">Answered at 9:38 am</div>
-    </div>
-
-    <div class="turn-user">
-      <div class="bubble">What’s the safest way to get it moving again?</div>
-    </div>
-
-    <div class="turn-ai">
-      <div class="headline">A rolling restart of the fulfilment consumers is the safe fix.</div>
-      <p class="lede">It drops no messages: the two stuck partitions rejoin, and the backlog clears in roughly five minutes.</p>
-      <p>I’d avoid touching the brokers. The stuck consumers have been up for 19 days and are holding offsets from before last night’s deploy, which is the likely cause.</p>
-
-      <div class="think" data-think="2">
-        <button class="think-toggle" aria-expanded="false" data-thinkbtn="2">
-          <span class="think-pulse" aria-hidden="true"></span>
-          <svg class="ic chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
-          <span>Thought for 4 seconds</span>
-        </button>
-        <div class="think-body" data-thinkbody="2">
-          <div class="step">
-            <div class="lab">Reasoning</div>
-            Compare restart options by message-loss risk. Rolling restart of the deployment is lowest; partition reassignment is faster but risks duplicates.
-          </div>
-          <div class="step">
-            <div class="lab">Checked the consumer pods</div>
-            <div class="machine">$ kubectl get pods -l app=fulfilment-consumer
-NAME                       READY   AGE
-fulfilment-c-7d9f4-qx2mt   1/1     19d
-fulfilment-c-7d9f4-r8kpn   1/1     19d</div>
-          </div>
-        </div>
-      </div>
-      <div class="when-line">Answered at 9:41 am</div>
-    </div>
-
-    <!-- live "working" state: fresh question, answer in flight -->
-    <div data-show="live">
-      <div class="turn-user">
-        <div class="bubble">Go ahead with the restart — and keep an eye on the backlog for me.</div>
-      </div>
-      <div class="turn-ai">
-        <div class="think is-live">
-          <div class="live-line"><span class="live-dot" aria-hidden="true"></span>Restarting the two fulfilment consumers…</div>
-        </div>
-      </div>
-    </div>
-  </main>
-
-  <!-- APPROVAL SHEET -->
-  <div class="approval" data-show="approval">
-    <div class="card" role="dialog" aria-labelledby="ap-t">
-      <div class="eyebrow">
-        <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r=".5" fill="currentColor"/></svg>
-        Your go-ahead needed
-      </div>
-      <h3 id="ap-t">Restart the two fulfilment consumers?</h3>
-      <p>This restarts the workers that read the orders topic. No orders are lost; anything in flight is picked up again within a minute. It will run:</p>
-      <div class="command">kubectl rollout restart deployment/fulfilment-consumer</div>
-      <div class="actions">
-        <button class="btn btn--primary">Go ahead</button>
-        <button class="btn btn--ghost">Not now</button>
-      </div>
-    </div>
+<!-- approval bottom sheet -->
+<div class="scrim"></div>
+<div class="sheet">
+  <div class="grab"></div>
+  <h3>Restart the two fulfilment consumers?</h3>
+  <p class="plain">Both pods restart together; the healthy one briefly carries all partitions, then they rebalance — about 3 seconds of pause, no messages lost. This is the same fix that worked last Tuesday. Nothing else is touched.</p>
+  <div class="cmd">kubectl -n fulfilment rollout restart deploy/orders-consumer</div>
+  <div class="acts">
+    <button class="go">Go ahead</button>
+    <button class="later">Not now</button>
   </div>
+</div>
 
-  <div class="composer">
-    <div class="box">
-      <textarea rows="1" placeholder="Ask a follow-up…" aria-label="Ask a follow-up"></textarea>
-      <button class="send" aria-label="Send">
-        <svg class="ic" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
-      </button>
-    </div>
-    <div class="hint" data-show="live">Working — you can keep typing, or hold the send button to stop.</div>
-  </div>
+<!-- dev switcher -->
+<div class="devbar">
+  <b>State</b>
+  <button data-setstate="collapsed">Thinking collapsed (default)</button>
+  <button data-setstate="expanded">One thinking span expanded</button>
+  <button data-setstate="approval">Approval sheet</button>
+  <button data-setstate="working">Working now (live)</button>
+  <b>Theme</b>
+  <button data-settheme="dark">Dark</button>
+  <button data-settheme="light">Light</button>
 </div>
 
 <script>
-(function(){
-  var body=document.body;
-  function mark(sel,btn){ document.querySelectorAll(sel).forEach(function(b){b.classList.remove('on')}); if(btn)btn.classList.add('on'); }
-  document.querySelectorAll('[data-setstate]').forEach(function(b){
-    b.addEventListener('click',function(){ body.dataset.state=b.dataset.setstate; mark('[data-setstate]',b); });
-  });
-  document.querySelectorAll('[data-settheme]').forEach(function(b){
-    b.addEventListener('click',function(){ body.dataset.theme=b.dataset.settheme; mark('[data-settheme]',b); });
-  });
-  document.querySelectorAll('[data-thinkbtn]').forEach(function(btn){
-    btn.addEventListener('click',function(){
-      var t=btn.closest('.think'); var open=t.classList.toggle('is-open');
-      btn.setAttribute('aria-expanded', open?'true':'false');
-    });
-  });
-  // expanded state: open the first think element; every other state closes both
-  function syncThinks(){
-    var open = body.dataset.state==='expanded';
-    document.querySelectorAll('.think[data-think]').forEach(function(t){
-      t.classList.toggle('is-open', open && t.dataset.think==='1');
-      var b=t.querySelector('[data-thinkbtn]'); if(b) b.setAttribute('aria-expanded', (open&&t.dataset.think==='1')?'true':'false');
-    });
+  function applyState(s){
+    document.documentElement.dataset.state=s;
+    var demo=document.querySelector('.think.static-last');
+    if(demo) demo.open = (s==='expanded');
   }
-  var mo=new MutationObserver(syncThinks);
-  mo.observe(body,{attributes:true,attributeFilter:['data-state']});
-})();
+  document.querySelectorAll('[data-setstate]').forEach(b=>b.addEventListener('click',()=>applyState(b.dataset.setstate)));
+  applyState(document.documentElement.dataset.state||'collapsed');
+  document.querySelectorAll('[data-settheme]').forEach(b=>b.addEventListener('click',()=>{
+    document.documentElement.dataset.theme=b.dataset.settheme;
+  }));
 </script>
 </body>
 </html>

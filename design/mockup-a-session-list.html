@@ -1,551 +1,468 @@
-<!doctype html>
-<html lang="en">
+<!DOCTYPE html>
+<!--
+  OTI-5824 — Mockup A v3: Turnstone "Chats" (session list) inside the Odoo 19 backend shell.
+  DRAWN FROM refs/muse images/ (owner's own Muse screenshots, 2026-11-30):
+    - bubble-free reading surfaces, near-black field, grey text, ~1.7 line height (screenshot 1)
+    - 64px left icon rail carries navigation (all three screenshots)
+    - search overlay with "Recents" rows: name + first-line preview + relative time (screenshot 2)
+    - empty state = centered icon, one line, one filled pill button (screenshot 3)
+    - header carries only a "Chats" pill + Call/Invite (screenshot 1); Odoo's bar/breadcrumb replace Call/Invite here
+  Odoo shell (top bar + breadcrumb) is drawn around the OWL content region so reviewers see
+  it is a client action, not a standalone page. Shell follows Odoo 19: #714B67 navbar, Inter.
+  States: data-setstate on the switcher; themes: data-settheme. capture.mjs reads these.
+  Builder notes: rows map to turnstone.session._as_list_item(); pin/favourite/group are new
+  per-user prefs; "waiting for your go-ahead" maps to has_pending_approval (amber dot).
+-->
+<html lang="en" data-theme="dark" data-state="filled">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>AvWare conversations — session list mockup v2</title>
-<!--
-  BUILDER NOTES (OTI-5824, v2)
-  Built on the AvWare design system (AVDS v1, org KB design-system/*): Newsreader display,
-  Public Sans UI, --av-* tokens, 44px targets, bottom sheets under 600px, ink = actions,
-  claret = brand ONLY (the wordmark and the current-item bar), teal = data (never used here —
-  no data on this screen), green = "up to date" only with words.
-  Mobile is the primary frame: the layout is the phone; desktop (>=1100px) is the same column
-  with more room around it. Organisation model: Pinned / Favourites / user-made named groups /
-  Everything else. "File in a group" is a bottom sheet (av-sheet), never a dialog, on phone.
-  Maps to: session list from /turnstone/bootstrap (name, agent name, message_count, last
-  activity, has_pending_approval, closed). NEW fields needed: is_favourite, is_pinned,
-  group_id (+ groups CRUD), first-user-message preview. Swipe actions are optional progressive
-  enhancement; the row's overflow menu (⋯) must carry the same actions for a11y.
-  One AvWare signature element (named on the ticket): THE QUIET PULSE.
--->
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Turnstone Chats — session list mockup v3</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,450;6..72,500&family=Public+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;450;500;600&display=swap" rel="stylesheet">
 <style>
-/* ---------- AVDS tokens (subset used here) ---------- */
-:root, [data-theme="light"]{
-  color-scheme: light;
-  --av-bg:#F4F3EF; --av-surface:#FFFFFF; --av-surface-2:#EBE9E3;
-  --av-line:#DCD9D1; --av-line-strong:#BDB9AF; --av-border-control:#7D8285;
-  --av-ink:#16191B; --av-ink-2:#3C4245; --av-ink-3:#52595D;
-  --av-action:#16191B; --av-action-hover:#2F3538; --av-on-action:#FFFFFF;
-  --av-action-text:#16191B; --av-action-soft:#E4E2DB; --av-focus:#16191B;
-  --av-brand:#8A1E4A; --av-logo-mark-from:#8A1E4A; --av-logo-mark-to:#C2477A; --av-logo-word:#16191B;
-  --av-success:#1D6B41; --av-success-soft:#DDEFE3;
-  --av-warning:#8A5800; --av-warning-soft:#F6EAD0;
-  --av-info:#24607A; --av-info-soft:#DDEBF1;
-  --av-skeleton:#E6E4DD; --av-shine:#F1F0EB;
-  --av-scrim:rgb(22 25 27 / 0.5);
-  --av-shadow-card:0 1px 2px rgb(20 25 27 / 0.05), 0 4px 14px rgb(20 25 27 / 0.04);
-  --av-shadow-raised:0 2px 4px rgb(20 25 27 / 0.06), 0 10px 28px rgb(20 25 27 / 0.09);
-  --av-shadow-overlay:0 4px 8px rgb(20 25 27 / 0.08), 0 24px 56px rgb(20 25 27 / 0.16);
-}
-[data-theme="dark"]{
-  color-scheme: dark;
-  --av-bg:#0C1113; --av-surface:#151C1F; --av-surface-2:#1D2629;
-  --av-line:#263236; --av-line-strong:#38464A; --av-border-control:#66777B;
-  --av-ink:#ECEFEC; --av-ink-2:#BFC7C6; --av-ink-3:#9AA6A5;
-  --av-action:#ECEFEC; --av-action-hover:#FFFFFF; --av-on-action:#0C1113;
-  --av-action-text:#ECEFEC; --av-action-soft:#263236; --av-focus:#ECEFEC;
-  --av-brand:#F08AB4; --av-logo-mark-from:#F08AB4; --av-logo-mark-to:#F7B8D1; --av-logo-word:#ECEFEC;
-  --av-success:#6FD39A; --av-success-soft:#12301F;
-  --av-warning:#F2C14E; --av-warning-soft:#352A10;
-  --av-info:#7CC7DD; --av-info-soft:#132E36;
-  --av-skeleton:#1D2629; --av-shine:#263134;
-  --av-scrim:rgb(0 0 0 / 0.65);
-  --av-shadow-card:0 0 0 1px var(--av-line);
-  --av-shadow-raised:0 0 0 1px var(--av-line-strong), 0 10px 28px rgb(0 0 0 / 0.45);
-  --av-shadow-overlay:0 0 0 1px var(--av-line-strong), 0 24px 56px rgb(0 0 0 / 0.6);
-}
-:root{
-  --av-font-display:"Newsreader", Georgia, "Times New Roman", serif;
-  --av-font-ui:"Public Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
-  --av-space-1:.25rem; --av-space-2:.5rem; --av-space-3:.75rem; --av-space-4:1rem;
-  --av-space-5:1.25rem; --av-space-6:1.5rem; --av-space-8:2rem; --av-space-12:3rem;
-  --av-radius-sm:6px; --av-radius-control:8px; --av-radius-card:12px; --av-radius-panel:16px; --av-radius-pill:999px;
-  --av-target:2.75rem; --av-input-h:3rem;
-  --av-dur-fast:120ms; --av-dur-base:200ms; --av-dur-slow:320ms;
-  --av-ease-standard:cubic-bezier(0.2,0,0,1); --av-ease-enter:cubic-bezier(0,0,0,1);
-  --av-focus-ring:0 0 0 3px var(--av-focus);
-}
-@media (prefers-reduced-motion: reduce){
-  :root{ --av-dur-fast:0ms; --av-dur-base:0ms; --av-dur-slow:0ms; }
-  .pulse-dot{ animation:none !important; }
-}
+  /* ---------- tokens: dark is lifted from the Muse screenshots; light is DESIGNED, not inverted ---------- */
+  :root[data-theme="dark"]{
+    --odoo-bar:#4F3760; --odoo-bar-ink:#fff;
+    --field:#0f0f10;            /* muse near-black */
+    --rail:#0a0a0b;             /* slightly darker icon rail */
+    --surface:#161617;          /* composer / hover surfaces */
+    --surface-2:#1c1c1e;
+    --prose:#c9c9c9;            /* assistant/list body grey */
+    --prose-dim:#8f8f92;
+    --faint:#5c5c60;
+    --rule:rgba(255,255,255,.08);
+    --rule-dash:rgba(255,255,255,.22);
+    --ink:#f2f2f3;
+    --amber:#e0a63c;            /* waiting-for-you dot */
+    --green:#3fb950;            /* live dot, muse "Connected" */
+    --accent:#f2f2f3;
+    --accent-ink:#111;
+    --sheet:#1a1a1c;
+  }
+  :root[data-theme="light"]{
+    --odoo-bar:#4F3760; --odoo-bar-ink:#fff;
+    --field:#f8f7f5;            /* warm paper, calm from separation not low contrast */
+    --rail:#f1efec;
+    --surface:#ffffff;
+    --surface-2:#efedea;
+    --prose:#37342f;            /* strong, warm body text */
+    --prose-dim:#6d6a64;
+    --faint:#a09c95;
+    --rule:rgba(40,35,30,.10);
+    --rule-dash:rgba(40,35,30,.30);
+    --ink:#1b1a17;
+    --amber:#a06a08;
+    --green:#2e7d3a;
+    --accent:#1b1a17;           /* ink pill buttons — weight, not colour */
+    --accent-ink:#f8f7f5;
+    --sheet:#ffffff;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%}
+  body{
+    font-family:'Inter',system-ui,sans-serif;
+    background:var(--field);color:var(--prose);
+    font-size:15px;line-height:1.7;
+    -webkit-font-smoothing:antialiased;
+  }
 
-*{ box-sizing:border-box; margin:0; padding:0; }
-html{ font-size:100%; }
-body{
-  font-family:var(--av-font-ui); font-size:1rem; line-height:1.55;
-  background:var(--av-bg); color:var(--av-ink);
-  -webkit-font-smoothing:antialiased;
-}
-button{ font:inherit; color:inherit; background:none; border:0; cursor:pointer; }
-button:focus-visible, a:focus-visible, input:focus-visible{ outline:3px solid var(--av-focus); outline-offset:2px; border-radius:var(--av-radius-sm); }
-a{ color:var(--av-action-text); text-decoration:underline; text-underline-offset:2px; }
-svg.ic{ width:1.25em; height:1.25em; flex:none; stroke:currentColor; fill:none; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; vertical-align:-0.22em; }
+  /* ===================== ODOO SHELL ===================== */
+  .o_navbar{
+    height:46px;background:var(--odoo-bar);color:var(--odoo-bar-ink);
+    display:flex;align-items:center;gap:14px;padding:0 12px;
+    font-size:14px;flex:none;
+  }
+  .o_navbar .burger{width:34px;height:34px;border-radius:6px;display:grid;place-items:center;opacity:.9}
+  .o_navbar .brand{font-weight:600;letter-spacing:.01em;display:flex;align-items:center;gap:10px}
+  .o_navbar .brand .appdot{width:20px;height:20px;border-radius:5px;background:rgba(255,255,255,.18);display:grid;place-items:center;font-size:11px}
+  .o_navbar .menu{display:flex;gap:2px;margin-left:8px}
+  .o_navbar .menu span{padding:5px 10px;border-radius:6px;opacity:.75;white-space:nowrap}
+  .o_navbar .menu span.on{background:rgba(255,255,255,.16);opacity:1}
+  .o_navbar .sp{flex:1}
+  .o_navbar .systray{display:flex;align-items:center;gap:4px;opacity:.9}
+  .o_navbar .systray i{width:30px;height:30px;border-radius:6px;display:grid;place-items:center;font-style:normal}
+  .o_navbar .avatar{width:28px;height:28px;border-radius:50%;background:rgba(255,255,255,.25);display:grid;place-items:center;font-size:11px;font-weight:600}
 
-/* ---------- reviewer switcher (not product UI) ---------- */
-.states{
-  position:sticky; top:0; z-index:60; display:flex; flex-wrap:wrap; gap:.5rem; align-items:center;
-  padding:.5rem .75rem; background:#22262e; color:#e8eaf0; font-size:.8125rem;
-  border-bottom:1px solid #000;
-}
-.states b{ font-weight:600; margin-right:.25rem; }
-.states button{
-  padding:.3rem .7rem; border-radius:999px; background:#343a44; color:#dfe3ea; font-size:.8125rem;
-}
-.states button.on{ background:#e8eaf0; color:#16191b; font-weight:600; }
-.states .sep{ width:1px; height:1.2em; background:#4a5160; margin:0 .25rem; }
+  .o_control{
+    height:44px;flex:none;display:flex;align-items:center;gap:10px;padding:0 16px;
+    background:var(--field);border-bottom:1px solid var(--rule);
+  }
+  .o_control .crumb{font-size:15px;color:var(--prose-dim);display:flex;align-items:center;gap:8px;white-space:nowrap;overflow:hidden}
+  .o_control .crumb b{color:var(--ink);font-weight:600}
+  .o_control .crumb .sep{opacity:.5}
+  .o_control .sp{flex:1}
+  .o_control .cp-btn{
+    height:30px;padding:0 12px;border-radius:999px;border:1px solid var(--rule);
+    color:var(--prose-dim);font-size:12.5px;display:flex;align-items:center;gap:6px;white-space:nowrap;
+  }
 
-/* ---------- app frame ---------- */
-.screen{ max-width:1100px; margin:0 auto; min-height:100dvh; display:flex; flex-direction:column; }
+  /* ===================== CONTENT REGION (the OWL client action) ===================== */
+  .ts{flex:1;display:flex;min-height:0}
+  .app{height:100vh;display:flex;flex-direction:column}
 
-.topbar{
-  display:flex; align-items:center; gap:var(--av-space-3);
-  padding:calc(var(--av-space-4) + env(safe-area-inset-top)) var(--av-space-4) var(--av-space-3);
-}
-.brand{ display:flex; align-items:center; gap:var(--av-space-2); min-height:var(--av-target); }
-.brand .mark{ width:30px; height:30px; }
-.brand .word{ font-family:var(--av-font-display); font-weight:500; font-size:1.375rem; letter-spacing:-0.015em; color:var(--av-logo-word); }
-.topbar .grow{ flex:1; }
-.icon-btn{
-  display:inline-flex; align-items:center; justify-content:center;
-  min-width:var(--av-target); min-height:var(--av-target); border-radius:var(--av-radius-control);
-  color:var(--av-ink-2);
-}
-.icon-btn:hover{ background:var(--av-action-soft); color:var(--av-ink); }
-.avatar-btn{
-  min-width:var(--av-target); min-height:var(--av-target); border-radius:50%;
-  display:inline-flex; align-items:center; justify-content:center;
-  background:var(--av-action); color:var(--av-on-action); font-weight:600; font-size:.9375rem;
-}
+  /* 64px icon rail — navigation lives here (Muse screenshots 1–3) */
+  .rail{
+    width:64px;flex:none;background:var(--rail);border-right:1px solid var(--rule);
+    display:flex;flex-direction:column;align-items:center;padding:14px 0;gap:6px;
+  }
+  .rail a{
+    width:42px;height:42px;border-radius:12px;display:grid;place-items:center;color:var(--prose-dim);
+    text-decoration:none;position:relative;
+  }
+  .rail a.on{color:var(--ink);background:var(--surface)}
+  .rail a.on::before{content:"";position:absolute;left:-11px;top:10px;bottom:10px;width:2px;border-radius:2px;background:var(--ink)}
+  .rail svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+  .rail .sp{flex:1}
+  .rail .pulse-anchor{position:relative}
+  .pulse{position:absolute;top:7px;right:7px;width:7px;height:7px;border-radius:50%;background:var(--green);animation:breath 2.2s ease-in-out infinite}
+  .pulse.amber{background:var(--amber)}
+  @keyframes breath{0%,100%{opacity:.45;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}
+  @media (prefers-reduced-motion:reduce){.pulse{animation:none;opacity:1}}
 
-.page-head{ padding:0 var(--av-space-4) var(--av-space-4); }
-.page-head h1{
-  font-family:var(--av-font-display); font-weight:450; letter-spacing:-0.015em;
-  font-size:clamp(1.75rem, 1.4rem + 1.2vw, 2.25rem); line-height:1.18;
-}
-.page-head .sub{ color:var(--av-ink-2); font-size:.9375rem; margin-top:2px; }
+  /* list column */
+  .list{
+    width:400px;flex:none;border-right:1px solid var(--rule);display:flex;flex-direction:column;min-height:0;background:var(--field);
+  }
+  .list-head{padding:14px 16px 10px;flex:none}
+  .chats-pill{
+    display:inline-flex;align-items:center;gap:8px;height:36px;padding:0 16px;border-radius:999px;
+    border:1px solid var(--rule);color:var(--ink);font-weight:500;font-size:14.5px;background:transparent;
+  }
+  .chats-pill svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round}
+  .searchrow{display:flex;gap:8px;align-items:center;margin-top:12px}
+  .search{
+    flex:1;height:38px;border-radius:999px;border:1px solid var(--rule);background:transparent;
+    display:flex;align-items:center;gap:9px;padding:0 14px;color:var(--prose-dim);font-size:13.5px;
+  }
+  .search svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round}
+  .search input{background:none;border:none;outline:none;color:var(--ink);font:inherit;width:100%}
+  .search input::placeholder{color:var(--faint)}
+  .overflow-dot{width:36px;height:36px;border-radius:50%;display:grid;place-items:center;color:var(--prose-dim);letter-spacing:2px;font-weight:600}
 
-/* search */
-.search{
-  display:flex; align-items:center; gap:var(--av-space-2);
-  margin:0 var(--av-space-4) var(--av-space-2);
-  background:var(--av-surface); border:1px solid var(--av-line);
-  border-radius:var(--av-radius-pill); padding:0 var(--av-space-4);
-  min-height:var(--av-input-h); box-shadow:var(--av-shadow-card);
-}
-.search input{ flex:1; border:0; background:none; font:inherit; color:var(--av-ink); min-height:calc(var(--av-input-h) - 2px); }
-.search input::placeholder{ color:var(--av-ink-3); }
-.search input:focus{ outline:none; }
-.search:focus-within{ border-color:var(--av-border-control); box-shadow:var(--av-focus-ring); }
-.search .ic{ color:var(--av-ink-3); }
+  .list-body{flex:1;overflow-y:auto;padding:2px 8px 20px}
+  .group-label{
+    font-size:11.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--faint);
+    padding:16px 10px 6px;display:flex;align-items:center;gap:8px;font-weight:500;
+  }
+  .group-label .n{font-weight:400;opacity:.8}
 
-/* ---------- list sections ---------- */
-.list{ flex:1; padding-bottom:calc(var(--av-space-8) + env(safe-area-inset-bottom)); }
-.group-head{
-  display:flex; align-items:baseline; gap:var(--av-space-2);
-  padding:var(--av-space-6) var(--av-space-4) var(--av-space-2);
-}
-.group-head h2{
-  font-size:.8125rem; font-weight:600; letter-spacing:0.06em; text-transform:uppercase;
-  color:var(--av-ink-2);
-}
-.group-head .count{ font-size:.8125rem; color:var(--av-ink-3); }
-.group-head .ic{ color:var(--av-ink-3); align-self:center; }
+  .row{
+    position:relative;display:flex;gap:12px;padding:11px 10px;border-radius:14px;cursor:pointer;align-items:flex-start;
+  }
+  .row:hover{background:var(--surface)}
+  .row.on{background:var(--surface)}
+  .row .glyph{
+    width:36px;height:36px;border-radius:50%;flex:none;display:grid;place-items:center;
+    background:var(--surface-2);color:var(--prose-dim);font-size:13px;font-weight:500;position:relative;
+  }
+  .row .glyph .dot{position:absolute;bottom:-1px;right:-1px;width:9px;height:9px;border-radius:50%;border:2px solid var(--field)}
+  .row .glyph .dot.amber{background:var(--amber)}
+  .row .glyph .dot.green{background:var(--green);animation:breath 2.2s ease-in-out infinite}
+  .row .mid{flex:1;min-width:0}
+  .row .t1{display:flex;align-items:baseline;gap:8px}
+  .row .name{color:var(--ink);font-weight:500;font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
+  .row .star{color:var(--amber);flex:none;font-size:13px}
+  .row .time{color:var(--faint);font-size:12px;flex:none}
+  .row .preview{color:var(--prose-dim);font-size:13px;line-height:1.45;margin-top:1px;
+    display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden}
+  .row .preview .you{color:var(--faint)}
+  .row .meta{display:flex;align-items:center;gap:8px;margin-top:3px;font-size:11.5px;color:var(--faint)}
+  .row .meta .agent{color:var(--faint)}
+  .row .meta .msgs{opacity:.8}
+  .row .waiting{color:var(--amber);font-size:12px;display:flex;align-items:center;gap:6px;margin-top:3px}
+  .row .waiting i{width:6px;height:6px;border-radius:50%;background:var(--amber);font-style:normal;animation:breath 2.2s ease-in-out infinite}
+  .row .kebab{position:absolute;right:6px;top:8px;width:28px;height:28px;border-radius:8px;display:none;place-items:center;color:var(--faint);font-weight:600;letter-spacing:1px}
+  .row:hover .kebab{display:grid}
 
-.row{
-  position:relative; display:flex; gap:var(--av-space-3); align-items:flex-start;
-  width:100%; text-align:left;
-  padding:var(--av-space-4);
-  background:var(--av-surface);
-  border-top:1px solid var(--av-line);
-}
-.row:last-child{ border-bottom:1px solid var(--av-line); }
-.row:active{ background:var(--av-action-soft); }
-@media (hover:hover){ .row:hover{ background:var(--av-action-soft); } }
+  /* empty state (screenshot 3) */
+  .empty{flex:1;display:none;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:40px 28px;color:var(--prose-dim)}
+  .empty svg{width:44px;height:44px;stroke:var(--faint);fill:none;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round;margin-bottom:18px}
+  .empty h2{color:var(--ink);font-weight:500;font-size:16px;margin-bottom:6px}
+  .empty p{font-size:13.5px;max-width:30ch;line-height:1.6}
+  .empty .cta{
+    margin-top:20px;height:38px;padding:0 20px;border-radius:999px;background:var(--accent);color:var(--accent-ink);
+    font-weight:500;font-size:13.5px;display:inline-flex;align-items:center;border:none;
+  }
 
-/* the claret current-bar: brand colour, one meaning only (AVDS rule) */
-.row.is-current::before{
-  content:""; position:absolute; left:0; top:0; bottom:0; width:3px; background:var(--av-brand);
-  border-radius:0 3px 3px 0;
-}
+  /* detail pane placeholder (desktop only, keeps composition honest) */
+  .detail{flex:1;display:flex;align-items:center;justify-content:center;color:var(--faint);font-size:13.5px;min-width:0}
+  .detail .hint{max-width:34ch;text-align:center;line-height:1.7}
 
-/* THE QUIET PULSE — the one AvWare signature element.
-   An agent that needs you (approval) or is working gets a breathing pulse in brand-adjacent
-   ink, drawn as a soft ring around the avatar. Nothing else on the screen moves. */
-.ava{ position:relative; flex:none; width:44px; height:44px; }
-.ava .face{
-  width:44px; height:44px; border-radius:14px;
-  display:flex; align-items:center; justify-content:center;
-  background:var(--av-surface-2); color:var(--av-ink-2);
-  font-weight:600; font-size:.9375rem; letter-spacing:.01em;
-}
-.ava .pulse-dot{
-  position:absolute; right:-3px; bottom:-3px; width:14px; height:14px; border-radius:50%;
-  background:var(--av-action); border:3px solid var(--av-surface);
-}
-.ava .pulse-dot::after{
-  content:""; position:absolute; inset:-7px; border-radius:50%;
-  border:2px solid var(--av-action); opacity:.5;
-  animation:pulse 2.2s var(--av-ease-standard) infinite;
-}
-@keyframes pulse{ 0%{ transform:scale(.55); opacity:.55; } 70%{ transform:scale(1.05); opacity:0; } 100%{ opacity:0; } }
-.ava.is-needs .pulse-dot{ background:var(--av-warning); }
-.ava.is-needs .pulse-dot::after{ border-color:var(--av-warning); }
+  /* bottom sheet (file into a group) */
+  .scrim{position:fixed;inset:0;background:rgba(20,15,10,.5);display:none;z-index:40}
+  .sheet{
+    position:fixed;left:50%;bottom:0;transform:translateX(-50%);width:min(480px,100%);
+    background:var(--sheet);border:1px solid var(--rule);border-bottom:none;border-radius:20px 20px 0 0;
+    padding:10px 8px calc(14px + env(safe-area-inset-bottom));display:none;z-index:41;
+  }
+  .sheet .grab{width:36px;height:4px;border-radius:2px;background:var(--rule-dash);margin:2px auto 12px}
+  .sheet h3{color:var(--ink);font-size:14px;font-weight:500;padding:0 16px 8px}
+  .sheet .opt{
+    display:flex;align-items:center;gap:12px;padding:12px 16px;border-radius:12px;color:var(--prose);font-size:14.5px;
+  }
+  .sheet .opt:hover{background:var(--surface)}
+  .sheet .opt svg{width:18px;height:18px;stroke:var(--prose-dim);fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex:none}
+  .sheet .opt .star-ic{stroke:var(--amber)}
+  .sheet .sep{height:1px;background:var(--rule);margin:6px 14px}
+  .sheet .sub{color:var(--faint);font-size:11.5px;letter-spacing:.06em;text-transform:uppercase;padding:10px 16px 2px}
 
-.row .body{ flex:1; min-width:0; overflow:hidden; }
-.row .l1{ display:flex; align-items:baseline; gap:var(--av-space-2); min-width:0; }
-.row .title{
-  flex:1; min-width:0;
-  font-weight:600; font-size:1rem; line-height:1.35; color:var(--av-ink);
-  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
-}
-.row .when{ flex:none; font-size:.8125rem; color:var(--av-ink-3); font-variant-numeric:tabular-nums; }
-.row .preview{
-  margin-top:1px; font-size:.9375rem; color:var(--av-ink-2);
-  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
-  /* keep clear of the kebab hit area in the corner */
-  padding-right:2.5rem;
-}
-.row .l1{ padding-right:0; }
-.row .meta{ margin-top:var(--av-space-1); font-size:.8125rem; color:var(--av-ink-3); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.row .meta .dot-sep::before{ content:"·"; margin:0 var(--av-space-2); }
-.row .meta .flag{ margin-left:var(--av-space-2); vertical-align:1px; }
+  [data-state="empty"] .list-body,[data-state="empty"] .list-head .searchrow{display:none}
+  [data-state="empty"] .empty{display:flex}
+  [data-state="sheet"] .scrim,[data-state="sheet"] .sheet{display:block}
+  [data-state="search"] .list-body .nosearch{display:none}
+  [data-state="search"] .list-body .onlysearch{display:block}
+  .onlysearch{display:none}
 
-.flag{
-  display:inline-flex; align-items:center; gap:6px;
-  font-size:.8125rem; font-weight:600; border-radius:var(--av-radius-pill);
-  padding:3px 10px; white-space:nowrap;
-}
-.flag .ic{ width:1em; height:1em; }
-.flag--needs{ background:var(--av-warning-soft); color:var(--av-warning); }
-.flag--ok{ background:var(--av-success-soft); color:var(--av-success); font-weight:500; }
+  /* ===================== phone ===================== */
+  @media (max-width:760px){
+    .o_navbar{height:44px;gap:8px;padding:0 8px}
+    .o_navbar .menu,.o_navbar .systray i.hideable{display:none}
+    .o_navbar .brand span.appname{display:none}
+    .o_control{height:40px;padding:0 12px}
+    .o_control .cp-btn{display:none}
+    .rail{display:none}              /* rail folds away on phone; list goes full-bleed */
+    .list{width:100%;border-right:none}
+    .detail{display:none}
+    .list-head{padding-top:10px}
+  }
 
-.row .kebab{
-  position:absolute; right:var(--av-space-1); bottom:var(--av-space-1);
-  min-width:36px; min-height:36px; width:36px; height:36px;
-  color:var(--av-ink-3); border-radius:var(--av-radius-control);
-  opacity:.55;
-}
-.row .kebab:hover, .row .kebab:focus-visible{ background:var(--av-surface-2); color:var(--av-ink); opacity:1; }
-@media (hover:hover) and (min-width:700px){
-  .row .kebab{ opacity:0; }
-  .row:hover .kebab, .row .kebab:focus-visible{ opacity:1; }
-}
-.row .pin-mark{ color:var(--av-ink-3); align-self:center; }
-.row.is-closed .title, .row.is-closed .preview{ color:var(--av-ink-3); }
-
-/* starred (favourite) indicator: sits inline before the time, never outside the row */
-.star-mark{ flex:none; align-self:baseline; color:var(--av-warning); }
-.star-mark .ic{ width:1em; height:1em; fill:currentColor; stroke:currentColor; }
-
-/* ---------- new conversation CTA ---------- */
-.cta-wrap{ padding:var(--av-space-4); }
-.cta{
-  display:flex; align-items:center; justify-content:center; gap:var(--av-space-2);
-  width:100%; min-height:var(--av-input-h);
-  background:var(--av-action); color:var(--av-on-action);
-  border-radius:var(--av-radius-pill); font-weight:600; font-size:.9375rem;
-  box-shadow:var(--av-shadow-raised);
-}
-.cta:hover{ background:var(--av-action-hover); }
-@media (min-width:600px){
-  .cta-wrap{ display:flex; justify-content:center; }
-  .cta{ width:auto; padding:0 var(--av-space-8); }
-}
-
-/* ---------- empty state ---------- */
-.empty{ text-align:center; padding:var(--av-space-12) var(--av-space-6); max-width:26rem; margin:0 auto; }
-.empty .motif{ width:120px; height:120px; margin:0 auto var(--av-space-6); }
-.empty h2{ font-family:var(--av-font-display); font-weight:450; letter-spacing:-0.015em; font-size:1.5rem; line-height:1.25; }
-.empty p{ color:var(--av-ink-2); margin:var(--av-space-3) 0 var(--av-space-6); }
-.empty .cta{ width:100%; }
-
-/* ---------- bottom sheet (phone) / dialog (desktop) ---------- */
-.scrim{
-  position:fixed; inset:0; background:var(--av-scrim); z-index:40;
-  display:flex; align-items:center; justify-content:center; padding:var(--av-space-4);
-}
-/* the reviewer state-switcher bar sits above the page; the sheet clears it */
-.scrim{ top:41px; }
-.sheet{
-  width:100%; max-width:24rem; background:var(--av-surface);
-  border-radius:var(--av-radius-panel);
-  padding:var(--av-space-4) var(--av-space-4) var(--av-space-5);
-  box-shadow:var(--av-shadow-overlay);
-}
-@media (max-width:599px){
-  .scrim{ align-items:flex-end; padding:0; }
-  .sheet{ max-width:none; border-radius:var(--av-radius-panel) var(--av-radius-panel) 0 0; padding-bottom:calc(var(--av-space-6) + env(safe-area-inset-bottom)); }
-}
-.sheet .grip{ width:36px; height:4px; border-radius:2px; background:var(--av-line-strong); margin:0 auto var(--av-space-3); }
-@media (min-width:600px){ .sheet .grip{ display:none; } }
-.sheet h3{ font-size:1.0625rem; font-weight:600; margin-bottom:2px; }
-.sheet .sheet-sub{ color:var(--av-ink-2); font-size:.875rem; margin-bottom:var(--av-space-3); }
-.sheet .opt{
-  display:flex; align-items:center; gap:var(--av-space-3); width:100%; text-align:left;
-  min-height:var(--av-target); padding:var(--av-space-1) var(--av-space-2);
-  border-radius:var(--av-radius-control);
-}
-.sheet .opt:hover{ background:var(--av-action-soft); }
-.sheet .opt .ic{ color:var(--av-ink-2); }
-.sheet .opt .lbl{ flex:1; font-size:1rem; }
-.sheet .opt .cnt{ color:var(--av-ink-3); font-size:.8125rem; }
-.sheet .opt.is-on .lbl{ font-weight:600; }
-.sheet .opt .check{ color:var(--av-action-text); opacity:0; }
-.sheet .opt.is-on .check{ opacity:1; }
-.sheet hr{ border:0; border-top:1px solid var(--av-line); margin:var(--av-space-2) 0; }
-.sheet .opt.new .ic{ color:var(--av-action-text); }
-.sheet .opt.new .lbl{ color:var(--av-action-text); font-weight:500; }
-
-/* ---------- state switching ---------- */
-[data-state] [data-show]{ display:none; }
-[data-state="filled"] [data-show~="filled"],
-[data-state="filtered"] [data-show~="filtered"],
-[data-state="empty"] [data-show~="empty"],
-[data-state="sheet"] [data-show~="sheet"]{ display:revert; }
-[data-state="sheet"] [data-show~="filled"]{ display:revert; }
-
-@media (min-width:1100px){
-  .topbar, .page-head, .search{ padding-left:var(--av-space-8); padding-right:var(--av-space-8); }
-  .group-head{ padding-left:var(--av-space-8); padding-right:var(--av-space-8); }
-  .row{ padding-left:var(--av-space-8); padding-right:var(--av-space-8); }
-  .cta-wrap{ padding-left:var(--av-space-8); padding-right:var(--av-space-8); justify-content:flex-start; }
-}
-@media (min-width:600px){
-  .list .section-block{ margin:0 var(--av-space-8); border:1px solid var(--av-line); border-radius:var(--av-radius-card); overflow:hidden; box-shadow:var(--av-shadow-card); }
-  .list .section-block .row{ border-top:1px solid var(--av-line); }
-  .list .section-block .row:first-child{ border-top:0; }
-  .group-head{ padding-top:var(--av-space-8); }
-  .row{ border-top:0; }
-}
+  /* ===================== dev switcher ===================== */
+  .devbar{
+    position:fixed;right:10px;top:56px;z-index:99;background:#222;border:1px solid #444;border-radius:10px;
+    padding:8px;display:flex;flex-direction:column;gap:6px;font:11px system-ui;color:#ddd;max-width:170px;
+  }
+  @media (max-width:760px){ .devbar{transform:scale(.72);transform-origin:top right} }
+  .devbar b{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:#999}
+  .devbar button{background:#333;color:#eee;border:1px solid #555;border-radius:6px;padding:3px 8px;font:11px system-ui;cursor:pointer;text-align:left}
+  .devbar button:hover{background:#444}
 </style>
 </head>
-<body data-state="filled" data-theme="light">
+<body>
+<div class="app">
 
-<div class="states" role="toolbar" aria-label="Mockup state">
-  <b>Mockup v2 ·</b>
-  <button data-setstate="filled" class="on">All conversations</button>
-  <button data-setstate="filtered">Search “lag”</button>
-  <button data-setstate="sheet">“File in a group” sheet</button>
+  <!-- ======== Odoo 19 top bar ======== -->
+  <div class="o_navbar">
+    <span class="burger"><svg width="18" height="18" viewBox="0 0 24 24" stroke="#fff" fill="none" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></span>
+    <span class="brand"><span class="appdot">T</span><span class="appname">Turnstone</span></span>
+    <nav class="menu">
+      <span class="on">Chats</span><span>Agents</span><span>Sessions</span><span>Live</span><span>Schedules</span><span>Audit</span><span>Configuration</span>
+    </nav>
+    <span class="sp"></span>
+    <span class="systray">
+      <i class="hideable">◔</i><i class="hideable">✉</i><i class="hideable">⚙</i>
+      <span class="avatar">JS</span>
+    </span>
+  </div>
+
+  <!-- ======== Odoo breadcrumb / control panel ======== -->
+  <div class="o_control">
+    <div class="crumb"><b>Turnstone</b><span class="sep">›</span><span>Chats</span></div>
+    <span class="sp"></span>
+    <span class="cp-btn">⚙&nbsp; Preferences</span>
+    <span class="cp-btn">?&nbsp; Help</span>
+  </div>
+
+  <!-- ======== OWL client action region ======== -->
+  <div class="ts">
+    <!-- icon rail -->
+    <nav class="rail">
+      <a class="on pulse-anchor" title="Chats"><svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/></svg><span class="pulse amber"></span></a>
+      <a title="Search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></a>
+      <a title="Notes"><svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg></a>
+      <a title="Ideas"><svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10c.8.8 1 1.6 1 3h6c0-1.4.2-2.2 1-3a6 6 0 0 0-4-10z"/></svg></a>
+      <a title="Tasks"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/></svg></a>
+      <a title="Boards"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg></a>
+      <a title="New chat"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M12 9v6M9 12h6"/></svg></a>
+      <span class="sp"></span>
+      <a title="Exports"><svg viewBox="0 0 24 24"><path d="M12 4v10m0 0 4-4m-4 4-4-4"/><path d="M5 19h14"/></svg></a>
+      <a title="Settings"><svg viewBox="0 0 24 24"><path d="M4 8h10M18 8h2M4 16h2M10 16h10"/><circle cx="16" cy="8" r="2.2"/><circle cx="8" cy="16" r="2.2"/></svg></a>
+    </nav>
+
+    <!-- list column -->
+    <section class="list">
+      <div class="list-head">
+        <span class="chats-pill"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>Chats</span>
+        <div class="searchrow">
+          <div class="search">
+            <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input placeholder="Search" value="">
+          </div>
+          <span class="overflow-dot">···</span>
+        </div>
+      </div>
+
+      <div class="list-body">
+        <!-- ============ FILLED state ============ -->
+        <div class="nosearch">
+          <div class="group-label">Pinned <span class="n">2</span></div>
+
+          <div class="row on">
+            <span class="glyph">K<span class="dot amber"></span></span>
+            <div class="mid">
+              <div class="t1"><span class="name">Kafka lag on fulfilment consumers</span><span class="star">★</span><span class="time">11:41</span></div>
+              <div class="preview">Both consumers are healthy after the restart — lag is draining and should clear in ~20 minutes.</div>
+              <div class="waiting"><i></i>Waiting for your go-ahead</div>
+            </div>
+            <span class="kebab">···</span>
+          </div>
+
+          <div class="row">
+            <span class="glyph">C<span class="dot green"></span></span>
+            <div class="mid">
+              <div class="t1"><span class="name">Chevelle vs Florence — Monday run</span><span class="time">09:12</span></div>
+              <div class="preview">Did the Chevelle seller reply, and can you leave by 8:00 AM? If yes, go Chevelle today.</div>
+              <div class="meta"><span class="agent">Scout</span><span>·</span><span class="msgs">86 messages</span></div>
+            </div>
+            <span class="kebab">···</span>
+          </div>
+
+          <div class="group-label">Favourites <span class="n">2</span></div>
+
+          <div class="row">
+            <span class="glyph">3</span>
+            <div class="mid">
+              <div class="t1"><span class="name">300ZX timing belt quote</span><span class="star">★</span><span class="time">Yesterday</span></div>
+              <div class="preview"><span class="you">You:</span> What should a timing belt job run on a '86 300ZX in this area?</div>
+              <div class="meta"><span class="agent">Scout</span><span>·</span><span class="msgs">12 messages</span></div>
+            </div>
+            <span class="kebab">···</span>
+          </div>
+
+          <div class="row">
+            <span class="glyph">W</span>
+            <div class="mid">
+              <div class="t1"><span class="name">Weekly invoices digest</span><span class="star">★</span><span class="time">Fri</span></div>
+              <div class="preview">14 invoices went out, 11 paid, 2 overdue past 30 days — the two that matter are listed first.</div>
+              <div class="meta"><span class="agent">Ledger</span><span>·</span><span class="msgs">31 messages</span></div>
+            </div>
+            <span class="kebab">···</span>
+          </div>
+
+          <div class="group-label">Kafka war room <span class="n">3</span></div>
+
+          <div class="row">
+            <span class="glyph">R</span>
+            <div class="mid">
+              <div class="t1"><span class="name">Rebalance after broker 2 restart</span><span class="time">Yesterday</span></div>
+              <div class="preview">Partition leadership is back to even; no under-replicated partitions left.</div>
+              <div class="meta"><span class="agent">Kafka Ops</span><span>·</span><span class="msgs">18 messages</span></div>
+            </div>
+            <span class="kebab">···</span>
+          </div>
+
+          <div class="row">
+            <span class="glyph">S</span>
+            <div class="mid">
+              <div class="t1"><span class="name">Schema registry 409s on orders-v3</span><span class="time">Tue</span></div>
+              <div class="preview">The 409s were one producer still on the old subject naming; it's been redeployed.</div>
+              <div class="meta"><span class="agent">Kafka Ops</span><span>·</span><span class="msgs">9 messages</span></div>
+            </div>
+            <span class="kebab">···</span>
+          </div>
+
+          <div class="row">
+            <span class="glyph">L</span>
+            <div class="mid">
+              <div class="t1"><span class="name">Lag alerts tuning</span><span class="time">Nov 21</span></div>
+              <div class="preview">Alert threshold moved to 10k messages for 5 minutes so nightly batch stops paging you.</div>
+              <div class="meta"><span class="agent">Kafka Ops</span><span>·</span><span class="msgs">22 messages</span></div>
+            </div>
+            <span class="kebab">···</span>
+          </div>
+
+          <div class="group-label">Everything else</div>
+
+          <div class="row">
+            <span class="glyph">H</span>
+            <div class="mid">
+              <div class="t1"><span class="name">House hunting — Boiling Springs</span><span class="time">Nov 20</span></div>
+              <div class="preview">Two listings under budget with a garage; the larger one is 12 minutes from work.</div>
+              <div class="meta"><span class="agent">Scout</span><span>·</span><span class="msgs">47 messages</span></div>
+            </div>
+            <span class="kebab">···</span>
+          </div>
+
+          <div class="row">
+            <span class="glyph">O</span>
+            <div class="mid">
+              <div class="t1"><span class="name">Odoo upgrade runbook</span><span class="time">Nov 18</span></div>
+              <div class="preview">Stage the 18 → 19 upgrade on the mirror first; the risky part is the payroll localisation.</div>
+              <div class="meta"><span class="agent">Ledger</span><span>·</span><span class="msgs">15 messages</span></div>
+            </div>
+            <span class="kebab">···</span>
+          </div>
+        </div>
+
+        <!-- ============ SEARCH state ("lag") ============ -->
+        <div class="onlysearch">
+          <div class="group-label">Recents</div>
+          <div class="row on">
+            <span class="glyph">K<span class="dot amber"></span></span>
+            <div class="mid">
+              <div class="t1"><span class="name">Kafka lag on fulfilment consumers</span><span class="time">11:41</span></div>
+              <div class="preview">Both consumers are healthy after the restart — lag is draining and should clear in ~20 minutes.</div>
+            </div>
+          </div>
+          <div class="row">
+            <span class="glyph">L</span>
+            <div class="mid">
+              <div class="t1"><span class="name">Lag alerts tuning</span><span class="time">Nov 21</span></div>
+              <div class="preview">Alert threshold moved to 10k messages for 5 minutes so nightly batch stops paging you.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- empty state -->
+      <div class="empty">
+        <svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/><path d="M9 11h.01M12.5 11h.01M16 11h.01"/></svg>
+        <h2>Start a conversation</h2>
+        <p>Chats are where you talk with your agents. Organise them into groups later if you like.</p>
+        <button class="cta">New chat</button>
+      </div>
+    </section>
+
+    <!-- desktop detail hint -->
+    <section class="detail">
+      <div class="hint">Pick a conversation on the left — or start a new one.<br>The conversation opens here, in this same window.</div>
+    </section>
+  </div>
+</div>
+
+<!-- ======== file-into-group sheet ======== -->
+<div class="scrim"></div>
+<div class="sheet">
+  <div class="grab"></div>
+  <h3>Kafka lag on fulfilment consumers</h3>
+  <div class="opt"><svg viewBox="0 0 24 24"><path d="M12 21s-7-4.5-7-10a7 7 0 0 1 14 0c0 5.5-7 10-7 10z"/><path d="M12 4v8m0 0 3-3m-3 3-3-3" transform="rotate(180 12 12)"/></svg>Pin to top</div>
+  <div class="opt"><svg class="star-ic" viewBox="0 0 24 24"><path d="m12 3 2.7 5.6 6.1.8-4.5 4.2 1.1 6L12 16.7 6.6 19.6l1.1-6L3.2 9.4l6.1-.8z"/></svg>Favourite</div>
+  <div class="sep"></div>
+  <div class="sub">File in a group</div>
+  <div class="opt"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Kafka war room</div>
+  <div class="opt"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Cars</div>
+  <div class="opt"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8.5v7M8.5 12h7"/></svg>New group…</div>
+</div>
+
+<!-- dev switcher (not part of the design) -->
+<div class="devbar">
+  <b>State</b>
+  <button data-setstate="filled">Filled (default)</button>
+  <button data-setstate="search">Search “lag”</button>
+  <button data-setstate="sheet">File-in-group sheet</button>
   <button data-setstate="empty">Empty</button>
-  <span class="sep"></span>
-  <button data-settheme="light" class="on">Light</button>
+  <b>Theme</b>
   <button data-settheme="dark">Dark</button>
-</div>
-
-<div class="screen">
-  <header class="topbar">
-    <div class="brand">
-      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
-        <defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stop-color="#8A1E4A"/><stop offset="1" stop-color="#C2477A"/>
-        </linearGradient></defs>
-        <path d="M6 26 L16 6 L26 26 L16 20.5 Z" fill="url(#lg)"/>
-      </svg>
-      <span class="word">AvWare</span>
-    </div>
-    <div class="grow"></div>
-    <button class="avatar-btn" aria-label="Your account">JS</button>
-  </header>
-
-  <div class="page-head">
-    <h1>Conversations</h1>
-    <p class="sub">Pick up where you left off, or start something new.</p>
-  </div>
-
-  <div class="search" data-show="filled sheet empty">
-    <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
-    <input type="search" placeholder="Search conversations" aria-label="Search conversations">
-  </div>
-  <div class="search" data-show="filtered">
-    <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
-    <input type="search" value="lag" aria-label="Search conversations">
-  </div>
-
-  <div class="list" data-show="filled sheet">
-    <!-- PINNED -->
-    <div class="group-head">
-      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h6l1 7 3 3v2H5v-2l3-3z"/><path d="M12 16v5"/></svg>
-      <h2>Pinned</h2>
-    </div>
-    <div class="section-block">
-      <button class="row is-current">
-        <span class="ava is-needs"><span class="face">DO</span><span class="pulse-dot" aria-hidden="true"></span></span>
-        <span class="body">
-          <span class="l1"><span class="title">Kafka lag on the orders topic</span><span class="when">9:41 am</span></span>
-          <span class="preview">Two partitions are stuck; restart of the consumer group is ready when you are.</span>
-          <span class="meta"><span class="flag flag--needs"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r=".5" fill="currentColor"/></svg>Waiting for your go-ahead</span></span>
-        </span>
-        <span class="kebab icon-btn" role="button" aria-label="More actions for Kafka lag on the orders topic" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
-      </button>
-    </div>
-
-    <!-- FAVOURITES -->
-    <div class="group-head">
-      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z"/></svg>
-      <h2>Favourites</h2>
-    </div>
-    <div class="section-block">
-      <button class="row">
-        <span class="ava"><span class="face">WV</span></span>
-        <span class="body">
-          <span class="l1"><span class="title">Weekend traffic dip — worth worrying about?</span><span class="star-mark" aria-label="Favourite"><svg class="ic" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z"/></svg></span><span class="when">Yesterday</span></span>
-          <span class="preview">Looked at the last six weekends; the dip is seasonal, not a broken funnel.</span>
-          <span class="meta">Website vitals<span class="dot-sep">32 messages</span></span>
-        </span>
-        <span class="kebab icon-btn" role="button" aria-label="More actions for Weekend traffic dip" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
-      </button>
-    </div>
-
-    <!-- USER GROUP -->
-    <div class="group-head">
-      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>
-      <h2>Kafka war room</h2><span class="count">3</span>
-    </div>
-    <div class="section-block">
-      <!-- Two chats from the SAME configured agent, told apart by title + preview + count -->
-      <button class="row">
-        <span class="ava"><span class="face">DO</span></span>
-        <span class="body">
-          <span class="l1"><span class="title">Mirror-maker replication drift</span><span class="when">Yesterday</span></span>
-          <span class="preview">Drift is under 200 ms again after the throttle change; keeping an eye on it.</span>
-          <span class="meta">DevOps helper<span class="dot-sep">18 messages</span></span>
-        </span>
-        <span class="kebab icon-btn" role="button" aria-label="More actions for Mirror-maker replication drift" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
-      </button>
-      <button class="row">
-        <span class="ava"><span class="face">DO</span></span>
-        <span class="body">
-          <span class="l1"><span class="title">Broker 3 disk pressure</span><span class="when">Fri</span></span>
-          <span class="preview">Log segments cleaned up; headroom is back to 31 percent.</span>
-          <span class="meta">DevOps helper<span class="dot-sep">9 messages</span></span>
-        </span>
-        <span class="kebab icon-btn" role="button" aria-label="More actions for Broker 3 disk pressure" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
-      </button>
-      <button class="row">
-        <span class="ava"><span class="face">DO</span><span class="pulse-dot" aria-hidden="true"></span></span>
-        <span class="body">
-          <span class="l1"><span class="title">Consumer group rebalance storm</span><span class="when">Thu</span></span>
-          <span class="preview">Still watching: rebalances are down from 14 an hour to 2 since the timeout change.</span>
-          <span class="meta">DevOps helper<span class="dot-sep">27 messages</span><span class="dot-sep">Still working</span></span>
-        </span>
-        <span class="kebab icon-btn" role="button" aria-label="More actions for Consumer group rebalance storm" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
-      </button>
-    </div>
-
-    <!-- EVERYTHING ELSE -->
-    <div class="group-head"><h2>Everything else</h2></div>
-    <div class="section-block">
-      <button class="row">
-        <span class="ava"><span class="face">WV</span></span>
-        <span class="body">
-          <span class="l1"><span class="title">Slow product pages this week</span><span class="when">Wed</span></span>
-          <span class="preview">The image cache is the culprit; purging it bought back about 400 ms.</span>
-          <span class="meta">Website vitals<span class="dot-sep">11 messages</span></span>
-        </span>
-        <span class="kebab icon-btn" role="button" aria-label="More actions for Slow product pages" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
-      </button>
-      <button class="row">
-        <span class="ava"><span class="face">DO</span></span>
-        <span class="body">
-          <span class="l1"><span class="title">Staging deploy checklist</span><span class="when">Tue</span></span>
-          <span class="preview">All eight checks passed; the deploy window is booked for Thursday morning.</span>
-          <span class="meta">DevOps helper<span class="dot-sep">6 messages</span><span class="flag flag--ok"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12.5l5 5L20 6.5"/></svg>Up to date</span></span>
-        </span>
-        <span class="kebab icon-btn" role="button" aria-label="More actions for Staging deploy checklist" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
-      </button>
-      <button class="row is-closed">
-        <span class="ava"><span class="face">WV</span></span>
-        <span class="body">
-          <span class="l1"><span class="title">Fonts jumping on first load</span><span class="when">18 Nov</span></span>
-          <span class="preview">Wrapped up: preloading the two display faces removed the flash. This conversation is closed.</span>
-          <span class="meta">Website vitals<span class="dot-sep">14 messages</span><span class="dot-sep">Closed</span></span>
-        </span>
-        <span class="kebab icon-btn" role="button" aria-label="More actions for Fonts jumping on first load" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
-      </button>
-    </div>
-
-    <div class="cta-wrap">
-      <button class="cta"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New conversation</button>
-    </div>
-  </div>
-
-  <!-- FILTERED -->
-  <div class="list" data-show="filtered">
-    <div class="group-head"><h2>Matches for “lag”</h2><span class="count">1</span></div>
-    <div class="section-block">
-      <button class="row">
-        <span class="ava is-needs"><span class="face">DO</span><span class="pulse-dot" aria-hidden="true"></span></span>
-        <span class="body">
-          <span class="l1"><span class="title">Kafka lag on the orders topic</span><span class="when">9:41 am</span></span>
-          <span class="preview">Two partitions are stuck; restart of the consumer group is ready when you are.</span>
-          <span class="meta"><span class="flag flag--needs"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r=".5" fill="currentColor"/></svg>Waiting for your go-ahead</span></span>
-        </span>
-        <span class="kebab icon-btn" role="button" aria-label="More actions" tabindex="0"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg></span>
-      </button>
-    </div>
-  </div>
-
-  <!-- EMPTY -->
-  <div class="list" data-show="empty">
-    <div class="empty">
-      <svg class="motif" viewBox="0 0 120 120" aria-hidden="true">
-        <circle cx="60" cy="60" r="44" fill="none" stroke="var(--av-line-strong)" stroke-width="1.5" stroke-dasharray="3 6"/>
-        <circle cx="60" cy="60" r="30" fill="none" stroke="var(--av-line-strong)" stroke-width="1.5" stroke-dasharray="3 6" opacity=".6"/>
-        <path d="M48 74 L60 46 L72 74 L60 66.5 Z" fill="var(--av-brand)" opacity=".9"/>
-      </svg>
-      <h2>No conversations yet</h2>
-      <p>Ask about a website, a deployment or a nagging error, and the answer — and the work behind it — lands here.</p>
-      <button class="cta"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Start your first conversation</button>
-    </div>
-  </div>
-</div>
-
-<!-- FILE-IN-GROUP SHEET -->
-<div class="scrim" data-show="sheet">
-  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-t">
-    <div class="grip" aria-hidden="true"></div>
-    <h3 id="sheet-t">File “Kafka lag on the orders topic”</h3>
-    <p class="sheet-sub">Put this conversation where you’ll find it again.</p>
-    <button class="opt">
-      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4h6l1 7 3 3v2H5v-2l3-3z"/><path d="M12 16v5"/></svg>
-      <span class="lbl">Pin to the top</span><span class="check"><svg class="ic" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5"/></svg></span>
-    </button>
-    <button class="opt is-on">
-      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z"/></svg>
-      <span class="lbl">Favourite</span><span class="check"><svg class="ic" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5"/></svg></span>
-    </button>
-    <hr>
-    <button class="opt">
-      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>
-      <span class="lbl">Kafka war room</span><span class="cnt">3</span><span class="check"><svg class="ic" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5"/></svg></span>
-    </button>
-    <button class="opt">
-      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>
-      <span class="lbl">Website tune-ups</span><span class="cnt">2</span><span class="check"><svg class="ic" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5"/></svg></span>
-    </button>
-    <button class="opt new">
-      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
-      <span class="lbl">New group…</span>
-    </button>
-  </div>
+  <button data-settheme="light">Light</button>
 </div>
 
 <script>
-(function(){
-  var body=document.body;
-  function mark(sel,btn){ document.querySelectorAll(sel).forEach(function(b){b.classList.remove('on')}); if(btn)btn.classList.add('on'); }
-  document.querySelectorAll('[data-setstate]').forEach(function(b){
-    b.addEventListener('click',function(){ body.dataset.state=b.dataset.setstate; mark('[data-setstate]',b); });
-  });
-  document.querySelectorAll('[data-settheme]').forEach(function(b){
-    b.addEventListener('click',function(){ body.dataset.theme=b.dataset.settheme; mark('[data-settheme]',b); });
-  });
-})();
+  document.querySelectorAll('[data-setstate]').forEach(b=>b.addEventListener('click',()=>{
+    document.documentElement.dataset.state=b.dataset.setstate;
+  }));
+  document.querySelectorAll('[data-settheme]').forEach(b=>b.addEventListener('click',()=>{
+    document.documentElement.dataset.theme=b.dataset.settheme;
+  }));
 </script>
 </body>
 </html>
