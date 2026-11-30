@@ -1,0 +1,200 @@
+"""What one person thinks of one session: starred, pinned, last opened.
+
+WHY THIS IS A TABLE OF ITS OWN, AND NOT A BOOLEAN ON ``turnstone.session``
+
+``turnstone.session.user_id`` is the person a chat belongs to, and a Turnstone
+Administrator may read **every** session (``rule_session_manager``) — that is the
+whole point of the manager role, because the person who answers "what did the
+agent do yesterday" needs to see the agent's work. A ``favourite`` boolean on the
+session would therefore be one value shared by the owner and every manager who
+can read the row: a manager starring a chat would star it in its owner's sidebar,
+and un-starring it would silently take it out of somebody else's favourites.
+
+The preference is per **(session, user)**: every person who can see a session
+holds their own opinion of it, and one person's star never edits another's view.
+``unique(session_id, user_id)`` is what makes "their own opinion" one row rather
+than a growing pile of duplicates; the model refuses a second row for the same
+pair in the database, not only in the code that happens to write it.
+
+``last_opened_at`` is here for the same reason. The chat already remembers the
+last session it had open, in one browser's ``localStorage``; that is a per-device
+fact, and "resume where I was, on the other laptop" cannot be read off the
+session without saying *whose* open it was.
+
+``favourite``, ``pinned`` and ``last_opened_at`` are the state; the routes and the
+sidebar payload that expose them are OTI-5872, and the folder a session can be
+filed into (``group_id``) arrives with ``turnstone.session.group`` in OTI-5871 —
+deliberately not in this ticket, because a many2one to a model that does not exist
+yet cannot be installed.
+"""
+
+from psycopg2 import IntegrityError
+
+from odoo import api, fields, models
+
+
+class TurnstoneSessionPreference(models.Model):
+    _name = "turnstone.session.preference"
+    _description = "Turnstone Session Preference"
+    # Most recently opened first, which is what "recents" will read. Sessions a
+    # person never opened have no timestamp yet and must not sort above the ones
+    # they did, hence NULLS LAST.
+    _order = "last_opened_at desc nulls last, id desc"
+    _rec_name = "session_id"
+
+    session_id = fields.Many2one(
+        "turnstone.session", string="Session", required=True,
+        ondelete="cascade", index=True,
+        help="A preference is about a chat, so it goes when the chat goes.",
+    )
+    user_id = fields.Many2one(
+        "res.users", string="User", required=True, index=True,
+        ondelete="cascade", default=lambda self: self.env.user,
+        help="Whose opinion this is. Defaults to the person asking, and a "
+             "preference is never written on somebody else's behalf.",
+    )
+    favourite = fields.Boolean(
+        help="Starred by this user. Says nothing about anybody else's view of "
+             "the same session.",
+    )
+    pinned = fields.Boolean(
+        help="Held at the top of this user's session list.",
+    )
+    last_opened_at = fields.Datetime(
+        index=True,
+        help="When this user last opened the session, on any device. Written by "
+             "upsert_for() so opening a chat is one call, not a create followed "
+             "by an update.",
+    )
+
+    _session_user_uniq = models.Constraint(
+        "unique(session_id, user_id)",
+        "This user already has a preference for that session.",
+    )
+
+    # -- reading and writing ------------------------------------------------
+
+    @api.model
+    def _find_for(self, session_id, user_id):
+        """The row for this pair as the **caller** may see it, or empty.
+
+        Read through the caller's own environment on purpose: the record rules
+        are what scope the answer, so a caller who happens to name somebody
+        else's row simply finds nothing rather than being handed it.
+        """
+        return self.search([
+            ("session_id", "=", session_id),
+            ("user_id", "=", user_id),
+        ], limit=1)
+
+    @api.model
+    def _check_session_visible(self, session_ids):
+        """Refuse a row that points at a session the caller cannot open.
+
+        A preference whose rows were only guarded by ``user_id`` would be a
+        handle on somebody else's chat: a user who guessed a session id could
+        create *their own* row against it and then read back the session's title
+        through ``session_id``. That is precisely the shape of the leak fixed in
+        OTI-5825 for the parent link, so it is closed here at the create rather
+        than left for whichever route writes the first row.
+
+        ``check_access("read")`` in the caller's own environment is the honest
+        test: a manager may point their own preference at any session (they may
+        read them all), an ordinary user only at their own.
+        """
+        if self.env.su:
+            return
+        sessions = self.env["turnstone.session"].browse(list(session_ids))
+        sessions.check_access("read")
+
+    @api.model
+    def upsert_for(self, session, user=None, opened=True, **vals):
+        """The preference for ``session`` and ``user``, created if there is none.
+
+        This is the one call a route makes when a chat is opened: the row appears
+        on first open and ``last_opened_at`` accumulates on every open after
+        that, without the caller doing a search, a create and an update.
+
+        ``user`` defaults to the person asking and is **not** a way to write on
+        somebody else's behalf: a row belonging to another user is refused by
+        ``rule_preference_own`` (managers can read every preference and write
+        none of another's), and a row that does not exist yet for another user is
+        refused by the same rule's create branch. Both raise ``AccessError``
+        rather than silently doing nothing.
+
+        ``opened=False`` writes the other fields without touching
+        ``last_opened_at`` — what a favourite toggle needs, since starring a chat
+        is not opening it.
+
+        Two tabs opening the same chat at once both find no row and both insert.
+        The unique constraint settles it, but as an ``IntegrityError``, which
+        would fail whichever request lost instead of telling it that the row is
+        there. So the insert is attempted inside a savepoint and, when the
+        constraint refuses it, the row the other writer made is read back and
+        stamped. That is the same shape as
+        ``turnstone.automation.run._open_for_event``.
+        """
+        session.ensure_one()
+        user = user or self.env.user
+        for reserved in ("session_id", "user_id"):
+            if reserved in vals:
+                raise ValueError(
+                    "%s is decided by the arguments, not by vals: a preference is "
+                    "always (this session, this user)." % reserved
+                )
+
+        session_id, user_id = session.id, user.id
+        # read access on the session first: a refusal here is about the session,
+        # and it costs nothing when the caller owns it.
+        self._check_session_visible([session_id])
+
+        now = fields.Datetime.now()
+        updates = dict(vals)
+        if opened:
+            updates["last_opened_at"] = now
+
+        existing = self._find_for(session_id, user_id)
+        if existing:
+            if updates:
+                existing.write(updates)
+            return existing
+
+        create_vals = {"session_id": session_id, "user_id": user_id}
+        create_vals.update(updates)
+        try:
+            # `savepoint()` is a *flushing* one: pending writes are flushed on
+            # entry, and the INSERT is flushed again on a successful exit while
+            # the savepoint is still open. So the unique constraint is checked
+            # inside this block, and losing the race rolls back only this row.
+            with self.env.cr.savepoint():
+                return self.create(create_vals)
+        except IntegrityError:
+            # The ids are captured above because a rolled-back savepoint clears
+            # the environment's cache and the recordsets it was holding.
+            raced = self._find_for(session_id, user_id)
+            if not raced:
+                # Not the unique constraint, then -- a missing column, a bad
+                # value -- and re-raising is the honest answer.
+                raise
+            if updates:
+                raced.write(updates)
+            return raced
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        """Refuse a preference for a session the caller cannot read.
+
+        The record rules scope a row to ``user_id``; they say nothing about the
+        session it points at, which is why the check is here and not only there.
+        """
+        self._check_session_visible(
+            [vals["session_id"] for vals in vals_list if vals.get("session_id")]
+        )
+        return super().create(vals_list)
+
+    def write(self, vals):
+        # `session_id` is not in the next ticket's route set, but a write that
+        # re-points a row is the same handle as a create that points it.
+        if "session_id" in vals and vals["session_id"]:
+            self._check_session_visible([vals["session_id"]])
+        return super().write(vals)
