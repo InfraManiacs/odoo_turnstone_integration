@@ -244,17 +244,23 @@ class TestSessionPreview(TurnstoneTransactionCase):
 
         The guard keeps the stored turns; the preview must survive with them.
         Asserting both is the point — a preview cleared here would be invisible
-        in a transcript test and would blank the row on a transient answer.
+        in a transcript test and would blank the row on a transient answer. The
+        `sync_note` assertion keeps the case honest: it proves the response was
+        actually refused, so a preview that survived because the sync never ran
+        cannot be mistaken for this one.
         """
         self._seed()
         self._sync()
         before_rows = self.session.message_ids.ids
 
         with self._detail_body(lambda payload: dict(payload, messages=[])):
-            self._sync()
+            result = self._sync()
 
-        self.assertTrue(self._preview(), "a refused page must not blank the preview")
-        self.assertEqual(self._preview(), FIRST_ASK)
+        self.assertTrue(result["sync_note"],
+                        "the fixture must actually be refused, or this case "
+                        "would pass against a sync that did nothing at all")
+        self.assertEqual(self._preview(), FIRST_ASK,
+                         "a refused page must not blank the preview")
         self.assertEqual(self.session.message_ids.ids, before_rows,
                          "and the transcript it describes is still there")
 
@@ -271,8 +277,9 @@ class TestSessionPreview(TurnstoneTransactionCase):
         with self._detail_body(lambda payload: dict(
             payload, messages=[{"role": "user", "content": "unrelated tail"}],
         )):
-            self._sync()
+            result = self._sync()
 
+        self.assertTrue(result["sync_note"], "the page must really have been refused")
         self.assertEqual(self._preview(), FIRST_ASK,
                          "the preview must describe the mirrored transcript, "
                          "not the page that was refused")
@@ -315,8 +322,8 @@ class TestSessionPreview(TurnstoneTransactionCase):
         Decided deliberately: 404 is a definitive answer, not a partial one, so
         this is the one shape where "the transcript is gone" is true — and the
         row is kept precisely so the user can still find the conversation and
-        read why (OTI-5744). Its preview is the last thing that names it. The
-        mockup's archived rows keep their preview line for the same reason.
+        read why (OTI-5744). Its preview is the last thing that names it, and
+        the mockup's archived rows keep their preview line for the same reason.
         """
         self._seed()
         self._sync()
@@ -327,7 +334,7 @@ class TestSessionPreview(TurnstoneTransactionCase):
 
         self.env.invalidate_all()
         record = self.env["turnstone.session"].browse(self.session.id)
-        self.assertTrue(record.remote_gone)
+        self.assertTrue(record.remote_gone, "the fixture must have hit the 404 path")
         self.assertFalse(record.message_ids, "a 404 does clear the transcript")
         self.assertEqual(record.preview, FIRST_ASK,
                          "the label that finds the row must outlive the transcript")

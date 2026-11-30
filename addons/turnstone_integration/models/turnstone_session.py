@@ -760,8 +760,11 @@ class TurnstoneSession(models.Model):
         a derived statement about the same response, and it must not survive a
         response that was refused. It is read back from the mirror *after*
         `_replace_transcript` has run, so it can only ever describe turns that
-        are actually stored — a refused page yields no preview at all and the
-        stored one is left alone (see `_preview_from_mirror`).
+        are actually stored — a page the guards refused left the mirror exactly
+        as it was, so the preview that comes out is the one the stored turns
+        already support. The safety rule is this ordering, not a second guard
+        that would have to be kept in step with the first (see
+        `_preview_vals`).
         """
         self.ensure_one()
         if not self._session_write_lock():
@@ -795,17 +798,17 @@ class TurnstoneSession(models.Model):
         * ``{"preview": "…"}`` — the last thing the **user** said, bounded.
         * ``{"preview": False}`` — the transcript is now genuinely EMPTY, so
           there is nothing to preview and the old label would be a claim about
-          turns that no longer exist. Only reachable from a complete answer that
-          says so (an authoritative rewind to nothing, or an empty conversation
-          where the mirror was already empty); a guard that REFUSES a page
-          leaves the stored rows in place, so it cannot reach this branch.
+          turns that no longer exist. A refused page cannot reach this branch:
+          the guard leaves the rows in place, so `search_count` is not zero.
+          The shape that does reach it is a complete answer that really emptied
+          the mirror — an authoritative rewind to nothing.
         * ``{}`` — **say nothing.** The mirror holds turns but none of them are
-          the user's, which is the shape a partial or failed sync produces. The
-          stored preview is left exactly as it was: a stale line still names the
-          conversation and points the user at it, while a blanked one makes the
-          row unrecognisable at the precise moment something else has already
-          gone wrong. Same rule as OTI-5744's transcript guards — an uncertain
-          reading never destroys what is already known.
+          the user's. The stored preview is left exactly as it was: a stale line
+          still names the conversation and points the user at it, while a
+          blanked one makes the row unrecognisable at the precise moment
+          something else has already gone wrong. Same rule as OTI-5744's
+          transcript guards — an uncertain reading never destroys what is
+          already known.
         """
         self.ensure_one()
         Message = self.env["turnstone.message"].sudo()
