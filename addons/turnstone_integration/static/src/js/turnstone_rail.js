@@ -319,23 +319,19 @@ export function RailMixin(Base) {
             // to another machine. Carrying it across devices needs a server
             // field on the preference row (`last_opened_at`), which is a
             // separate ticket.
-            take(
-                "recents",
-                _t("Recents"),
-                _t("local, this device"),
-                _t(
-                    "Kept in this browser only — these conversations are not synced to your other devices."
-                ),
-                // What the badge actually covers, in the mockup's words: the
-                // chat already reopened your one last conversation from this
-                // store; this is that same note kept for the last eight. What
-                // it would take to carry it across devices is named rather
-                // than promised.
-                _t(
-                    "This list is kept in this browser, not on the server: the last %(n)s conversations you opened here, in order. It does not follow you to another device or another browser — that needs a server-side last-opened time.",
-                    { n: RECENTS_SIZE }
-                )
+            const recentsBadge = _t("local, this device");
+            const recentsBadgeTitle = _t(
+                "Kept in this browser only — these conversations are not synced to your other devices."
             );
+            // What the badge covers, in the mockup's words: the chat already
+            // reopened your one last conversation from this store; this is that
+            // same note kept for the last eight. What it would take to carry it
+            // across devices is named rather than promised.
+            const recentsFooter = _t(
+                "This list is kept in this browser, not on the server: the last %(n)s conversations you opened here, in order. It does not follow you to another device or another browser — that needs a server-side last-opened time.",
+                { n: RECENTS_SIZE }
+            );
+            take("recents", _t("Recents"), recentsBadge, recentsBadgeTitle, recentsFooter);
             take("pinned", _t("Pinned"));
             take("favourites", _t("Favourites"));
             for (const group of this.rail.groups || []) {
@@ -373,28 +369,23 @@ export function RailMixin(Base) {
             return ids.slice(0, RECENTS_SIZE);
         }
 
-        /**
-         * The row's timestamp.
-         *
-         * In Recents that is **when this browser switched to it** — the ring's
-         * own stamp, carried onto the row by `railGroups`. Everywhere else it
-         * is `last_activity`, the server's view of the conversation. The two
-         * are different questions: ten minutes of careful reading is definitely
-         * recent and produces no activity at all.
-         */
-        rowTimeFor(row) {
-            const stamp = row && row.openedAt;
-            return stamp ? relativeTime(stamp) : this.timeFor(row);
-        }
-
         // -- row helpers used by the template ----------------------------------
 
         glyphFor(row) {
             return glyphInitial(row?.name);
         }
 
+        /**
+         * The row's timestamp.
+         *
+         * In Recents that is **when this browser switched to it** — the stamp
+         * the ring carries onto the row as `openedAt` — because ten minutes of
+         * careful reading is definitely recent and produces no activity at
+         * all. Everywhere else it is `last_activity`, the server's view of the
+         * conversation.
+         */
         timeFor(row) {
-            return relativeTime(row?.last_activity);
+            return relativeTime(row?.openedAt || row?.last_activity);
         }
 
         /**

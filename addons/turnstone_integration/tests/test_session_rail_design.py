@@ -254,9 +254,30 @@ class TestSessionRailDesign(TransactionCase):
     def test_the_filter_promises_only_what_it_does(self):
         """It matches fields already on the row. Words inside a conversation
         need transcript search, which is backend work — so the note says
-        "titles only" rather than implying a full-text search."""
+        "titles only" rather than implying a full-text search.
+
+        OTI-5876 made the note match the code: the field binds
+        `railMatches` → `matchesTitleFilter`, whose reach is exercised in
+        `test_chat_local_state`. What is asserted here is that the visible
+        promise has not quietly narrowed back to a bare "titles only".
+        """
         self.assertIn("Titles only", self.xml)
         self.assertIn("transcript search", self.xml)
+        self.assertIn("never words inside a conversation", self.xml)
+        # And the code has one definition, not a second copy growing here.
+        self.assertIn("matchesTitleFilter(row, this.rail.filter)", _read(RAIL_JS))
+
+    def test_the_recents_section_says_it_is_local_to_this_device(self):
+        """The badge is the point of the section, not decoration: the ring is
+        this browser's note and does not follow the user to another machine.
+        A list drawn without saying so reads as "the server knows where I was",
+        which is false until a preference row carries `last_opened_at`."""
+        self.assertIn("local, this device", _read(RAIL_JS))
+        # Drawn through the section's own note/footer, not hard-coded in the
+        # template, so it disappears with the section it describes.
+        self.assertIn('t-if="group.note"', self.xml)
+        self.assertIn('t-if="group.footer"', self.xml)
+        self.assertIn("not synced to your other devices", _read(RAIL_JS))
 
     def test_the_listing_window_is_stated_rather_than_papered_over(self):
         """`_session_list` sends 60 open + 20 closed and has no offset. A list
@@ -284,7 +305,7 @@ class TestSessionRailDesign(TransactionCase):
         the unbacked ones conditional rather than substituted."""
         for binding in (
             "row.name",
-            "this.timeFor(row)",       # last_activity
+            "this.timeFor(row)",       # last_activity (openedAt in Recents, OTI-5876)
             "row.agent_name",
             "this.countLabel(row)",    # message_count
             "this.previewFor(row)",    # preview, absent until it exists

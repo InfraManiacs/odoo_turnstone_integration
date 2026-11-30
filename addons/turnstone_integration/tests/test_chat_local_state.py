@@ -41,7 +41,7 @@ See ``design/chat-inventory.md`` items 6 and 7 for the requirement, and
 ``architecture/chat-client-session-restore.md`` for the pointer this extends.
 """
 
-import json
+import re
 import shutil
 import subprocess
 
@@ -50,6 +50,8 @@ from odoo.tests import tagged
 from odoo.tests.common import TransactionCase
 
 MODULE_JS = "static/src/js/turnstone_local_state.js"
+CHAT_JS = "static/src/js/turnstone_chat.js"
+RAIL_JS = "static/src/js/turnstone_rail.js"
 
 # Everything the assertions below need happens inside this one node process: the
 # module is imported once and each case calls into it. Node's own `assert` keeps
@@ -333,11 +335,18 @@ if (failed) {
 """
 
 
-def _read_module_source():
+def _read(relative_path):
+    """Read a file from this addon by its path inside it (see test_phone_layout)."""
     module_path = get_module_path("turnstone_integration")
     assert module_path, "turnstone_integration is not on the addons path"
-    with open(module_path + "/" + MODULE_JS, encoding="utf-8") as handle:
+    with open(module_path + "/" + relative_path, encoding="utf-8") as handle:
         return handle.read()
+
+
+def _strip_comments(source):
+    """Drop `//` and `/* */` so prose about a rule is not read as the rule."""
+    source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+    return re.sub(r"//[^\n]*", "", source)
 
 
 @tagged("post_install", "-at_install")
@@ -348,7 +357,7 @@ class ChatLocalStateCase(TransactionCase):
     def setUpClass(cls):
         super().setUpClass()
         cls.node = shutil.which("node")
-        cls.source = _read_module_source()
+        cls.source = _read(MODULE_JS)
 
     def _run(self):
         """Import the shipped file and run every case. Returns stdout+stderr."""
@@ -386,3 +395,86 @@ class ChatLocalStateCase(TransactionCase):
         # failure mode of a harness that stopped registering them.
         self.assertIn(" cases, 0 failed", result.stdout)
         self.assertNotIn("FAIL:", result.stderr)
+
+
+@tagged("post_install", "-at_install")
+class ChatLocalStatePollCase(TransactionCase):
+    """The ring must not be written by the poll, and the ring must not own poll
+    state.
+
+    `tick()` runs every ~2 seconds and calls `refreshSidebar()` →
+    `state.sessions = …`, then (when a session is open) `rememberSession()`.
+    The two ways that goes wrong are silent and both have already happened
+    once in this codebase — the thinking panel opened on one poll and closed on
+    the next, and the phone pane was reset by every poll:
+
+    1. **a storage write on every tick.** A ring that restamps or rewrites
+       itself each time re-renders the Recents section every two seconds, and
+       a section that re-renders is a section that loses scroll position and
+       any transient state.
+    2. **ring state living in the polled object.** If the filter or the ring
+       were a field of `state` (the object `tick()` replaces wholesale), a poll
+       would clear what the reader typed.
+
+    The runtime halves of both are proven in `ChatLocalStateCase` above (the
+    no-op write, the unchanged stamp). What is asserted here is the *shape* of
+    the two components — the part a later refactor breaks without any test
+    going red, because the code would still work on a quiet conversation.
+    """
+
+    def test_the_filter_is_not_polled_state(self):
+        """`rail.filter` lives in the rail's own `useState`, never in `state`.
+
+        The test is deliberately about the binding rather than the prose: a
+        `t-model="state.filter"` would be reset by the next `tick()`.
+        """
+        xml = _read("static/src/xml/turnstone_chat.xml")
+        self.assertIn('t-model="rail.filter"', xml)
+        self.assertNotIn('t-model="state.filter"', xml)
+        self.assertNotIn('t-model="state.rail', xml)
+        rail = _read(RAIL_JS)
+        self.assertIn('filter: "",', rail, "the filter is not initialised in rail state")
+
+    def test_the_recents_ring_is_not_polled_state(self):
+        """The ring is `rail.recents`, assigned whole, never a field of `state`.
+
+        `this.state.sessions` is replaced on every poll; a ring stored on it
+        would be rebuilt from storage every two seconds (or lost), and the
+        `rememberSession()` call in `tick()` exists precisely so the ring does
+        *not* have to be part of the poll's payload.
+        """
+        chat = _strip_comments(_read(CHAT_JS))
+        rail = _strip_comments(_read(RAIL_JS))
+        self.assertIn("this.rail.recents = recents", chat)
+        self.assertNotIn("state.recentIds", chat)
+        self.assertNotIn("state.recentIds", rail)
+        self.assertNotIn("this.rail.recents.push", chat, "assign, do not mutate in place")
+        # The rail reads the ring once, at setup (`railReadRecents()`); a getter
+        # that read storage would do one `localStorage.getItem()` per row per
+        # poll, and `railGroups` runs on every poll.
+        self.assertEqual(
+            rail.count("readRecents("),
+            1,
+            "the ring is read somewhere other than setup — see railReadRecents()",
+        )
+        self.assertIn("readRecents(user.userId, browser.localStorage)", rail)
+
+    def test_the_pointer_and_the_ring_have_one_writer(self):
+        """`chat.v1` is written by `rememberOpenSession()` and nowhere else.
+
+        The rail shipped its own key (`turnstone_integration.rail.v1`) before
+        this ticket. Two writers of one fact is how "reopen where I was" and
+        "my recent conversations" drift apart, so the second key is gone and
+        nothing else may `setItem` under the chat's namespace.
+        """
+        for path in (CHAT_JS, RAIL_JS):
+            source = _strip_comments(_read(path))
+            self.assertNotIn("rail.v1", source, f"{path} still has the second recents key")
+            self.assertNotIn("setItem", source, f"{path} writes storage directly")
+            self.assertNotIn("localStorage.setItem", source)
+        module = _strip_comments(_read(MODULE_JS))
+        self.assertEqual(
+            module.count("storage.setItem("),
+            1,
+            "more than one write path: the pointer and the ring must be one write",
+        )

@@ -291,9 +291,10 @@
                                         <!-- In Recents the useful time is when this
                                              browser switched to the conversation, not
                                              when a message last arrived (see
-                                             `rowTimeFor`); `rail.recents` carries that
-                                             stamp, read once, never per render. -->
-                                        <span class="o_ts_rail_time" t-out="this.rowTimeFor(row)"/>
+                                             `timeFor`). The stamp rides on the row as
+                                             `openedAt`, resolved once per render — never
+                                             a storage read per row per poll. -->
+                                        <span class="o_ts_rail_time" t-out="this.timeFor(row)"/>
                                         <button type="button" class="o_ts_rail_kebab"
                                                 t-att-aria-label="'Actions for ' + row.name"
                                                 t-att-aria-expanded="rail.sheetId === row.id ? 'true' : 'false'"
