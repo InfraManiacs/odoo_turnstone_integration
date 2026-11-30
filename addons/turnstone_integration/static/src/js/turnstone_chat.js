@@ -9,85 +9,11 @@ import { user } from "@web/core/user";
 import { browser } from "@web/core/browser/browser";
 import { renderMarkdown } from "@turnstone_integration/js/markdown";
 import { RailMixin, glyphInitial } from "@turnstone_integration/js/turnstone_rail";
-
-/**
- * Where the chat remembers what this user was looking at.
- *
- * Keyed by user id, and the user id is stored inside the value too: Odoo does
- * not clear localStorage on logout, so on a shared browser the next person to
- * sign in must not inherit the previous one's conversation. Per-user keys are
- * what makes that impossible, and the uid in the payload catches a store that
- * was copied or hand-edited into another user's key.
- */
-const STORAGE_VERSION = 1;
-
-const storageKey = (uid) =>
-    uid ? `turnstone_integration.chat.v${STORAGE_VERSION}.uid:${uid}` : null;
-
-function positiveInt(value) {
-    const n = Number(value);
-    return Number.isInteger(n) && n > 0 ? n : null;
-}
-
-/** Read the remembered session for `uid`, or null. Never throws. */
-function readStoredSession(uid, storage) {
-    const key = storageKey(uid);
-    if (!key || !storage) {
-        return null;
-    }
-    try {
-        const raw = storage.getItem(key);
-        if (!raw) {
-            return null;
-        }
-        const data = JSON.parse(raw);
-        if (!data || Number(data.uid) !== Number(uid)) {
-            return null;
-        }
-        const sessionId = positiveInt(data.session_id);
-        if (!sessionId) {
-            return null;
-        }
-        return {
-            sessionId,
-            agentId: positiveInt(data.agent_id),
-            agentName: typeof data.agent_name === "string" ? data.agent_name : null,
-            connectionId: positiveInt(data.connection_id),
-        };
-    } catch {
-        // Corrupt JSON, or storage disabled: remembering a session is a
-        // convenience and must never be the reason the chat fails to open.
-        return null;
-    }
-}
-
-/** Write (or, with a null value, clear) the remembered session. Never throws. */
-function writeStoredSession(uid, storage, value) {
-    const key = storageKey(uid);
-    if (!key || !storage) {
-        return;
-    }
-    try {
-        if (!value) {
-            storage.removeItem(key);
-            return;
-        }
-        storage.setItem(
-            key,
-            JSON.stringify({
-                uid,
-                version: STORAGE_VERSION,
-                session_id: value.sessionId,
-                agent_id: value.agentId ?? null,
-                agent_name: value.agentName ?? null,
-                connection_id: value.connectionId ?? null,
-            })
-        );
-    } catch {
-        // Private mode or a full quota. Losing the pointer costs one empty
-        // picker; throwing here would cost the whole chat.
-    }
-}
+import {
+    positiveInt,
+    readStoredSession,
+    rememberOpenSession,
+} from "@turnstone_integration/js/turnstone_local_state";
 
 /**
  * What to tell the user when a send does not complete.
@@ -194,12 +120,10 @@ export class TurnstoneChat extends RailMixin(Component) {
         this._blocksSig = null;
 
         // localStorage is the only place this survives a reload, and it is
-        // namespaced by the signed-in user (see storageKey).
+        // namespaced by the signed-in user (see `storageKey` in
+        // turnstone_local_state.js, which owns the format).
         this.storage = browser.localStorage;
         this.uid = user.userId;
-        // Mirror of what was last written, so polling the same session does
-        // not rewrite storage on every tick.
-        this._stored = null;
 
         this.threadRef = useRef("thread");
         this.pollHandle = null;
@@ -329,8 +253,9 @@ export class TurnstoneChat extends RailMixin(Component) {
         this.loadChildren();
         await this.loadAttachments();
         this.maybePoll();
+        // One call: the pointer and the top of the Recents ring are the same
+        // fact, so `openSession` does not remember the session twice.
         this.rememberSession();
-        this.rememberRecent(this.state.session.id);
         this.pickUpPendingDraft(this.state.session.id);
         return true;
     }
@@ -341,40 +266,52 @@ export class TurnstoneChat extends RailMixin(Component) {
      * Remember the open session, so reopening Agent Chat (a reload, or the
      * menu) lands on the same conversation instead of a blank screen.
      *
-     * The configured agent is stored next to the session because it is the
-     * fallback key: every session of one agent is filed under that agent's
+     * The pointer and the Recents ring are one write (see
+     * `rememberOpenSession`): the session being restored and the top of the
+     * Recents list are the same fact, and storing them separately is how they
+     * drift. The configured agent is stored next to the session because it is
+     * the fallback key: every session of one agent is filed under that agent's
      * name (see `session_new_from_agent`), so once the stored row is gone the
      * conversation the user meant is the newest session of that same agent.
+     *
+     * This runs on every `tick()` — that is, every 2 seconds — so the write has
+     * to be a no-op when nothing changed. `rememberOpenSession` answers
+     * `changed: false` for exactly that case and touches no storage; a ring
+     * that restamped itself every poll would also re-render the Recents section
+     * every two seconds, which is the thinking-panel bug again.
      */
     rememberSession() {
         const s = this.state.session;
         if (!s) {
             return;
         }
-        const stored = {
+        const { recents, changed } = rememberOpenSession(this.uid, this.storage, {
             sessionId: s.id,
             agentId: positiveInt(s.agent_id),
             agentName: s.agent_name || null,
             connectionId: positiveInt(s.connection_id),
-        };
-        const previous = this._stored;
-        if (
-            previous &&
-            previous.sessionId === stored.sessionId &&
-            previous.agentId === stored.agentId &&
-            previous.agentName === stored.agentName &&
-            previous.connectionId === stored.connectionId
-        ) {
+        });
+        if (!changed) {
             return; // polling this same session again: nothing to write
         }
-        this._stored = stored;
-        writeStoredSession(this.uid, this.storage, stored);
+        // The rail draws its Recents section from this, so it has to hear about
+        // the new entry. Assigned whole (not in place) so OWL sees the change;
+        // `rail.recents` is its own `useState`, apart from the polled state, so
+        // this write can never reset a field the 2s poll owns.
+        this.rail.recents = recents;
     }
 
-    /** Forget the remembered session — there is no longer one to reopen. */
+    /**
+     * Forget the remembered session — there is no longer one to reopen.
+     *
+     * The ring is kept: closing a conversation means "do not reopen this on the
+     * next load", not "pretend I never had it". A closed session keeps its
+     * transcript and is only hidden from the list, so Recents is still the
+     * right place to find it.
+     */
     forgetSession() {
-        this._stored = null;
-        writeStoredSession(this.uid, this.storage, null);
+        const { recents } = rememberOpenSession(this.uid, this.storage, null);
+        this.rail.recents = recents;
     }
 
     /**
@@ -403,7 +340,6 @@ export class TurnstoneChat extends RailMixin(Component) {
         if (!stored) {
             return;
         }
-        this._stored = stored;
         if (await this.openSession(stored.sessionId, { silent: true, show: false })) {
             return;
         }

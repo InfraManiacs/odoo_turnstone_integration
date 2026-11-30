@@ -46,7 +46,9 @@
                            aria-label="Filter conversations by name, agent or skill"/>
                 </div>
                 <div class="o_ts_rail_filter_note">
-                    Titles only — searching inside conversations needs transcript search (backend).
+                    Titles only — it matches the title, agent and skill on each row,
+                    never words inside a conversation. Searching transcripts is
+                    separate backend work.
                 </div>
             </div>
 
@@ -216,7 +218,13 @@
                             <div class="o_ts_rail_group_label">
                                 <span class="o_ts_rail_group_name" t-out="group.label"/>
                                 <span class="o_ts_rail_count" t-out="group.rows.length"/>
-                                <span t-if="group.note" class="o_ts_rail_tag" t-out="group.note"/>
+                                <!-- The mockup's badge, and the whole point of it:
+                                     this list is a note this browser keeps, not a
+                                     server-side "where you were" that would follow
+                                     you to another machine. -->
+                                <span t-if="group.note" class="o_ts_rail_tag"
+                                      t-att-title="group.noteTitle || null"
+                                      t-out="group.note"/>
                             </div>
 
                             <t t-foreach="group.rows" t-as="row" t-key="row.id">
@@ -280,6 +288,12 @@
                                          column, so the menu button never sits
                                          on top of the timestamp. -->
                                     <div class="o_ts_rail_end">
+                                        <!-- In Recents the useful time is when this
+                                             browser switched to the conversation, not
+                                             when a message last arrived (see
+                                             `timeFor`). The stamp rides on the row as
+                                             `openedAt`, resolved once per render — never
+                                             a storage read per row per poll. -->
                                         <span class="o_ts_rail_time" t-out="this.timeFor(row)"/>
                                         <button type="button" class="o_ts_rail_kebab"
                                                 t-att-aria-label="'Actions for ' + row.name"
@@ -299,6 +313,15 @@
                                     </button>
                                 </div>
                             </t>
+
+                            <!-- A section's own honest footnote, drawn inside
+                                 the section it qualifies. Only Recents has one
+                                 today: it is the section whose backing is this
+                                 browser rather than the server, and saying so
+                                 where the rows are beats a tooltip nobody
+                                 hovers. -->
+                            <div t-if="group.footer" class="o_ts_rail_footer"
+                                 t-out="group.footer"/>
                         </div>
                     </t>
 
