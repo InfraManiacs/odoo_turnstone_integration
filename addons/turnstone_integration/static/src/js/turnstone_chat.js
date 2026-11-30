@@ -8,6 +8,7 @@ import { _t } from "@web/core/l10n/translation";
 import { user } from "@web/core/user";
 import { browser } from "@web/core/browser/browser";
 import { renderMarkdown } from "@turnstone_integration/js/markdown";
+import { RailMixin } from "@turnstone_integration/js/turnstone_rail";
 
 /**
  * Where the chat remembers what this user was looking at.
@@ -126,11 +127,12 @@ function sendFailureMessage(error) {
  * rewound or a tool that was denied shows up correctly rather than being merged
  * into a stale local copy.
  */
-export class TurnstoneChat extends Component {
+export class TurnstoneChat extends RailMixin(Component) {
     static template = "turnstone_integration.TurnstoneChat";
     static props = { action: { type: Object, optional: true }, "*": true };
 
     setup() {
+        super.setup();
         this.notification = useService("notification");
         this.action = useService("action");
 
@@ -262,6 +264,7 @@ export class TurnstoneChat extends Component {
         // full form rather than showing an empty chooser.
         this.state.mode = this.state.agents.length ? "agent" : "custom";
         this.state.sessions = res.sessions || [];
+        this.syncRailGroups(res);
         this.state.showTools = res.show_tool_calls !== false;
         this.state.isManager = !!res.is_manager;
         this.idleInterval = Math.max(this.pollInterval * 3, 5000);
@@ -292,6 +295,7 @@ export class TurnstoneChat extends Component {
         await this.loadAttachments();
         this.maybePoll();
         this.rememberSession();
+        this.rememberRecent(this.state.session.id);
         this.pickUpPendingDraft(this.state.session.id);
         return true;
     }
@@ -514,6 +518,7 @@ export class TurnstoneChat extends Component {
         });
         if (!res.error) {
             this.state.sessions = res.sessions || [];
+            this.syncRailGroups(res);
         }
     }
 
