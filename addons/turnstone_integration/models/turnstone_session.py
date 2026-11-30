@@ -573,6 +573,48 @@ class TurnstoneSession(models.Model):
         self.env["turnstone.audit.log"].log("session_close", session=self)
         return True
 
+    def action_rename(self, name):
+        """Give this conversation a name of the user's own (OTI-5866).
+
+        Rename ONLY. It is deliberately not a general write route: the fields a
+        sync owns (state, counters, activity, the remote-gone note) are the
+        server's to say, and a route that let a client set them would be a
+        second writer of a mirror whose whole value is that it reflects what
+        Turnstone answered.
+
+        Local, not remote, and that is the right half to make so: Turnstone's
+        workstream title is derived from the first turn, and Odoo's `name` is
+        the one a person reads in the sidebar and the header. `_detail_vals`
+        adopts a remote title only while the name still reads as the
+        placeholder, so every later `sync_from_server()` poll leaves this name
+        alone instead of restoring "New session".
+
+        Returns the payload the client needs to update in place: the whole
+        session dict, so the row and the header cannot disagree about the title.
+        """
+        self.ensure_one()
+        # No sudo, here or around it. `self` is the caller's own recordset, so
+        # the ACL and `rule_session_own`/`rule_session_manager` decide whether
+        # this write happens at all — which is what "no widening" means. A
+        # sudo() would make the rule decorative and turn a scoping bug into a
+        # silent cross-owner rename.
+        self._check_owner()
+        cleaned = (name or "").strip()
+        if not cleaned:
+            # Refused rather than replaced with a default: a blank title is a
+            # row nobody can find, and a name is the only handle the sidebar
+            # offers. Saying so is better than silently keeping the old one.
+            raise UserError(_("A conversation needs a name."))
+        previous = self.name
+        self.write({"name": cleaned})
+        # Both names, because "renamed to X" does not answer "what was it" —
+        # the question somebody reading the trail a month later is asking.
+        self.env["turnstone.audit.log"].log(
+            "session_rename", session=self,
+            detail=_("%(old)s → %(new)s") % {"old": previous, "new": cleaned},
+        )
+        return self._as_dict()
+
     # -- sync --------------------------------------------------------------
 
     def sync_from_server(self, authoritative=False):
@@ -866,6 +908,13 @@ class TurnstoneSession(models.Model):
             vals["persona"] = persisted["persona"]
         # Turnstone titles a session from its first turn; adopt that once, so
         # the sidebar shows something better than "New session".
+        #
+        # This gate — the name still READING as the placeholder — is what makes a
+        # user's own title survive every poll: once they rename the conversation
+        # the comparison is false forever, so no sync can undo it (OTI-5866's
+        # rename route relies on exactly this). Do not widen it to "the server's
+        # title is authoritative": that silently renames every conversation a
+        # user organised, on the next poll. `test_session_rename` pins it.
         title = persisted.get("title") or live.get("title")
         if title and self.name in (_("New session"), "New session", False):
             vals["name"] = title
