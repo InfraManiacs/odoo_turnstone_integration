@@ -138,6 +138,19 @@ class TurnstoneSession(models.Model):
     )
     last_activity = fields.Datetime(default=fields.Datetime.now, readonly=True)
 
+    # The one field on this model that is NOT a mirror of Turnstone: nothing in
+    # `_detail_vals()` or any other sync path may ever write it, because a poll
+    # that restored an archived row would undo the user's tidying on a timer.
+    active = fields.Boolean(
+        default=True,
+        help="Put this conversation away. It leaves the chat sidebar; the "
+             "transcript, the workstream and the audit trail are untouched, "
+             "and Turnstone is not told — the agent keeps running. Use Close "
+             "to end the remote workstream instead.\n\n"
+             "Archived conversations are found again in Sessions › Archived. "
+             "Nothing is deleted, so bringing one back costs nothing.",
+    )
+
     message_ids = fields.One2many("turnstone.message", "session_id")
     subagent_ids = fields.One2many("turnstone.subagent", "session_id")
     subagent_count = fields.Integer(compute="_compute_subagent_count")
@@ -614,6 +627,64 @@ class TurnstoneSession(models.Model):
             detail=_("%(old)s → %(new)s") % {"old": previous, "new": cleaned},
         )
         return self._as_dict()
+
+    def action_archive(self):
+        """Put these conversations away locally, telling Turnstone nothing.
+
+        **Archive is not Close, and the difference is the whole reason both
+        exist.** `action_close` is semantic: it tells Turnstone to close the
+        REMOTE workstream, which stops the agent and sets `state` to `closed`.
+        This sets one local Boolean and makes no request at all — the
+        workstream keeps running, a pending tool approval is still pending,
+        and the transcript is untouched. It is tidiness for the sidebar, not a
+        statement about the work.
+
+        What the Boolean buys, for free, is the row leaving the sidebar:
+        `_session_list()` reaches sessions with `search()`, and Odoo adds
+        `active = True` to every domain that does not mention the field itself
+        (`_search()`, `active_test` in the context — on by default). So the
+        listing needs no change here, and this deliberately does not make one:
+        a controller that filtered on `active` would be a second place that
+        decides what the sidebar shows.
+
+        `include_id` does not defeat it either, and must not: it exists so the
+        session you are standing on keeps its row, and an archived session is
+        one the user has just asked to stop being offered.
+
+        Nothing is sudo()'d, so `rule_session_own` and `rule_session_manager`
+        remain the access decision — the same rule that decides who may write
+        a name decides who may put a row away.
+        """
+        # No ensure_one(): the web client's list action passes a selection.
+        self._check_owner()
+        # Logged for the rows that actually change, not for the whole
+        # recordset: archiving an already-archived row is a no-op, and a trail
+        # that says otherwise is a trail nobody can trust.
+        changed = self.filtered("active")
+        super().action_archive()
+        for rec in changed:
+            self.env["turnstone.audit.log"].log("session_archive", session=rec)
+        return True
+
+    def action_unarchive(self):
+        """Bring these conversations back into the sidebar.
+
+        The only way back from `action_archive()`: an archived row is offered
+        nowhere in the chat client, so this is reachable from the Sessions
+        list's "Archived" filter (and from `adopt()`, which is how a user
+        re-attaching to a workstream they had put away gets their row back
+        rather than a second mirror of the same conversation).
+
+        Reading `active` is safe on an archived record — `active_test` filters
+        searches, not `browse()` — and the write is allowed by the same record
+        rules, which are evaluated with `active_test=False`.
+        """
+        self._check_owner()
+        changed = self.filtered(lambda rec: not rec.active)
+        super().action_unarchive()
+        for rec in changed:
+            self.env["turnstone.audit.log"].log("session_unarchive", session=rec)
+        return True
 
     # -- sync --------------------------------------------------------------
 
@@ -1232,9 +1303,20 @@ class TurnstoneSession(models.Model):
         conn._check_user_allowed()
         self._check_may_adopt(conn, ws_id)
 
-        existing = self.search([("ws_id", "=", ws_id), ("connection_id", "=", conn.id)], limit=1)
+        # `active_test=False`, because archiving must not turn one workstream
+        # into two Odoo records: a user who put a conversation away and later
+        # attaches to the same workstream (a scheduled run, a job started
+        # elsewhere) is re-joining their own conversation, so the row they
+        # already have is the answer — brought back rather than duplicated.
+        # Record rules still apply, so another user's archived row stays
+        # invisible, exactly as it was before.
+        existing = self.with_context(active_test=False).search(
+            [("ws_id", "=", ws_id), ("connection_id", "=", conn.id)], limit=1,
+        )
         if existing:
             existing._check_owner()
+            if not existing.active:
+                existing.action_unarchive()
             existing.sync_from_server()
             return existing
 

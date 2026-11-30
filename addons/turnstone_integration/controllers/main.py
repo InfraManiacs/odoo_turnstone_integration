@@ -390,6 +390,54 @@ class TurnstoneController(http.Controller):
         except (UserError, AccessError) as exc:
             return self._error(exc)
 
+    @http.route("/turnstone/session/archive", type="jsonrpc", auth="user")
+    def session_archive(self, session_id):
+        """Put a conversation away in the sidebar, without telling Turnstone.
+
+        Archive is local tidiness, not a statement about the work: the remote
+        workstream keeps running, the transcript stays, and the agent is not
+        stopped. `/turnstone/session/close` is the route that ends the remote
+        workstream — see `action_archive` for why the two must not be
+        conflated.
+
+        Access is `_session()`'s decision plus `check_access("write")`, exactly
+        as rename is: `rule_session_own` and `rule_session_manager` are the
+        decision on who may put a row away, and nothing here widens or narrows
+        them. `action_archive` writes without sudo for the same reason.
+
+        Answers with the sidebar rows and no session payload. The session is
+        gone from the listing by construction — that is the point of the call —
+        so returning its dict would invite a caller to redraw a header for a
+        conversation the sidebar no longer offers. The client drops it.
+        """
+        try:
+            session = self._session(session_id)
+            session.check_access("write")
+            session.action_archive()
+            return {"sessions": self._session_list()}
+        except (UserError, AccessError) as exc:
+            return self._error(exc)
+
+    @http.route("/turnstone/session/unarchive", type="jsonrpc", auth="user")
+    def session_unarchive(self, session_id):
+        """Bring a conversation back into the sidebar.
+
+        Answers with the session dict *and* the listing, because both surfaces
+        have changed: the row is back in the rail, and if the caller was
+        standing on the conversation the header is now drawn from a record
+        that is once again listed.
+        """
+        try:
+            session = self._session(session_id)
+            session.check_access("write")
+            session.action_unarchive()
+            return {
+                "session": session._as_dict(),
+                "sessions": self._session_list(include_id=session.id),
+            }
+        except (UserError, AccessError) as exc:
+            return self._error(exc)
+
     @http.route("/turnstone/session/send", type="jsonrpc", auth="user")
     def session_send(self, session_id, body):
         try:
