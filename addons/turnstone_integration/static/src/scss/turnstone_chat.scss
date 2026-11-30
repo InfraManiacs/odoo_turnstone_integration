@@ -961,6 +961,49 @@
 //  literal below this line.
 // ============================================================================
 
+// ============================================================================
+//  The phone's two panes (OTI-5875).
+//
+//  The shell-level gap the conversation view's own notes recorded: under ~760px
+//  the list and the thread cannot both be on screen, and nothing anywhere said
+//  which one a person was looking at. So a phone gets ONE pane at a time,
+//  chosen by `state.phonePane` on the component and rendered as one class on
+//  the root: `o_ts_conv_list` while the list is up, `o_ts_conv_open` once a
+//  conversation has been opened.
+//
+//  Component state, not a checkbox, `:target` or `<details>`: the session is
+//  polled every ~2s and the pane re-renders from the server's copy of the
+//  session, so anything the browser owns would be reset under the reader.
+//  `state.phonePane` is the same mechanism `state.openRuns` uses for the folded
+//  runs, for the same reason.
+//
+//  Both classes are INERT above the breakpoint. On a wide screen the rail and
+//  the thread stay side by side, exactly as OTI-5873 and OTI-5874 left them —
+//  there is no `display: none` here that a desktop can reach.
+// ============================================================================
+
+@media (max-width: 760px) {
+    // The conversation is the screen. The list is not behind it or beside it;
+    // the header's back control is the way out, which is what a phone user
+    // expects from list → detail.
+    .o_turnstone_chat.o_ts_conv_open .o_ts_rail {
+        display: none;
+    }
+
+    // ...and the other way round: while the list is up, the conversation pane
+    // is not drawn at all — not squeezed to a sliver beside a 100%-wide rail,
+    // which is what the old rule left behind.
+    .o_turnstone_chat.o_ts_conv_list .o_ts_main {
+        display: none;
+    }
+
+    .o_turnstone_chat .o_ts_main {
+        flex: 1 1 auto;
+        width: 100%;
+        min-width: 0;
+    }
+}
+
 .o_turnstone_chat {
     .o_ts_main {
         // The pane beside the rail is on the same surface as it, so the content
@@ -1080,6 +1123,13 @@
         border-color: var(--ts-rule);
         border-radius: 999px;
         color: var(--ts-prose);
+    }
+
+    // The phone's back control to the list (OTI-5875). Not drawn above the
+    // breakpoint — both panes are visible there and there is nothing to go
+    // back to — and styled in the phone block at the foot of this section.
+    .o_ts_phone_back {
+        display: none;
     }
 
     // "Back to the parent", above the name, as a quiet line rather than a
@@ -1976,6 +2026,10 @@
 // The mockup draws 390px as a real layout rather than a squeeze: the measure
 // loses its side padding, the header keeps the name and drops the meta line,
 // and the composer sits closer to the safe area.
+//
+// The pane switch itself is further up, at the top of this section — it is a
+// shell-level rule that owns both the rail and the thread, so it belongs beside
+// the split marker rather than inside the conversation's block.
 
 @media (max-width: 760px) {
     .o_turnstone_chat {
@@ -1988,13 +2042,70 @@
             display: none;
         }
 
+        // The phone's back control to the list. Above the breakpoint both
+        // panes are visible and there is nothing to go back to, so it is not
+        // drawn at all — `display: none` rather than a second template.
+        .o_ts_phone_back {
+            display: inline-flex;
+            flex: none;
+            align-items: center;
+            gap: 1px;
+            height: 34px;
+            margin-left: -8px;
+            padding: 0 8px 0 4px;
+            border: none;
+            border-radius: 9px;
+            background: none;
+            color: var(--ts-ink);
+            font: inherit;
+            font-size: 13.5px;
+            font-weight: 500;
+            cursor: pointer;
+
+            // The one control a thumb is guaranteed to reach, so give it a
+            // touch target rather than the visual size of the text.
+            svg {
+                width: 17px;
+                height: 17px;
+                flex: none;
+                stroke: currentColor;
+            }
+
+            &:active {
+                background-color: var(--ts-surface-2);
+            }
+        }
+
         .o_ts_measure {
             max-width: 100%;
             padding: 20px 18px 8px;
         }
 
+        // No side gutter on a phone: the pill and its note go edge to edge,
+        // and the bottom inset is the device's, not a guess. `env()` resolves
+        // to 0 where there is no inset (every desktop browser), so this is the
+        // same rule on both and never hides the composer behind a home bar.
         .o_ts_composer {
-            padding: 10px 12px calc(12px + env(safe-area-inset-bottom));
+            padding: 8px 0 calc(8px + env(safe-area-inset-bottom));
+        }
+
+        .o_ts_pill {
+            max-width: 100%;
+            min-height: 52px;
+            margin: 0;
+            // Square off the pill against the screen edges: a 28px radius on a
+            // full-bleed bar reads as a card that got cut off, not as a bar.
+            border-radius: 0;
+            border-right: none;
+            border-left: none;
+            padding: 6px 10px 6px 14px;
+        }
+
+        .o_ts_composer_note {
+            max-width: 100%;
+            margin: 6px 0 0;
+            padding: 0 14px;
+            text-align: left;
         }
 
         .o_ts_children,
@@ -2012,6 +2123,21 @@
         .o_ts_apv_no {
             flex: 1;
             min-width: 0;
+        }
+
+        // The row sheet is a bottom sheet at both widths; on a phone it takes
+        // the full width and clears the home bar, and it is still a sheet —
+        // NOT a Bootstrap modal. Nothing in this client action calls
+        // `useService("dialog")`; a dialog would trap focus, take the whole
+        // viewport and lose the row it is about.
+        .o_ts_sheet {
+            width: 100%;
+            max-width: 100%;
+            max-height: 78vh;
+            padding-bottom: calc(14px + env(safe-area-inset-bottom));
+            border-right: none;
+            border-left: none;
+            border-radius: 18px 18px 0 0;
         }
     }
 }
