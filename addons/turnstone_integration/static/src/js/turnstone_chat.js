@@ -158,6 +158,18 @@ export class TurnstoneChat extends RailMixin(Component) {
             // in the thread is what says a decision is waiting, and the mockup
             // draws that line, not the sheet, as the resting state.
             approvalOpen: false,
+            // Which pane a phone is showing: "list" or "conversation". At
+            // <=760px the rail and the thread are one screen each, so this IS
+            // the navigation between them (the CSS below the phone breakpoint
+            // is the only thing that reads it; on a wide screen both panes are
+            // side by side and this changes nothing).
+            //
+            // Component state, for the same reason `openRuns` is: the session
+            // is polled every ~2s and the transcript re-renders from the
+            // server's copy, so anything the browser owns — a checkbox, a
+            // <details>, a CSS :target — would be reset under the reader. A
+            // pane the user opened must survive every poll, not one.
+            phonePane: "list",
             agents: [],
             mode: "agent",          // "agent" picker, or "custom" full form
             attachments: [],
@@ -289,9 +301,18 @@ export class TurnstoneChat extends RailMixin(Component) {
         this.state.loading = false;
     }
 
-    async openSession(sessionId, { push = false, silent = false } = {}) {
+    async openSession(sessionId, { push = false, silent = false, show = true } = {}) {
         if (push && this.state.session && this.state.session.id !== sessionId) {
             this.navStack.push({ id: this.state.session.id, name: this.state.session.name });
+        }
+        // Opening a conversation is what "open" means on a phone: the panes
+        // swap here, before the round-trip, so the sheet is already gone and
+        // the tap feels answered. A restore the user did not ask for passes
+        // `show: false` and leaves the list on screen — landing on a phone
+        // with yesterday's thread over the list would hide the thing the
+        // person came to do.
+        if (show) {
+            this.state.phonePane = "conversation";
         }
         this.stopPolling();
         const res = await rpc("/turnstone/session/get", { session_id: sessionId, sync: true });
@@ -383,7 +404,7 @@ export class TurnstoneChat extends RailMixin(Component) {
             return;
         }
         this._stored = stored;
-        if (await this.openSession(stored.sessionId, { silent: true })) {
+        if (await this.openSession(stored.sessionId, { silent: true, show: false })) {
             return;
         }
         const fallback = this.fallbackSession(stored);
@@ -392,7 +413,7 @@ export class TurnstoneChat extends RailMixin(Component) {
             return;
         }
         // Opening the fallback remembers it, replacing the pointer that failed.
-        if (!(await this.openSession(fallback.id, { silent: true }))) {
+        if (!(await this.openSession(fallback.id, { silent: true, show: false }))) {
             this.forgetSession();
         }
     }
@@ -575,6 +596,43 @@ export class TurnstoneChat extends RailMixin(Component) {
         await this.openSession(sessionId);
     }
 
+    // -- the phone's two panes -------------------------------------------
+
+    /**
+     * The phone's back control: from the conversation to the list.
+     *
+     * Deliberately NOT `goBack()`, which walks the subagent nav stack back to a
+     * parent conversation, and NOT `Close`, which ends the session on the
+     * server. A phone needs a way out of the thread that changes nothing about
+     * it: the session stays open, keeps polling, and is exactly where it was
+     * when the list is tapped back into it.
+     *
+     * Also not `openSession()` again: returning to the list must not re-fetch,
+     * re-sync or move the open session, or "back" would be a reload.
+     */
+    showList() {
+        this.state.phonePane = "list";
+    }
+
+    /**
+     * The class on the root that says which phone pane is showing.
+     *
+     * One class, not a class per pane: the stylesheet's phone block is the only
+     * place that decides what it means, so a wide screen and a phone share one
+     * DOM tree and one template. Above the breakpoint the class is inert —
+     * both panes are side by side there, as they always were.
+     *
+     * The conversation is only ever "showing" when there is one to show. That
+     * is what keeps a phone out of a dead end: the empty pane has no back
+     * control (it has no session header), so `phonePane` alone must never be
+     * able to hide the list behind nothing. A closed session, a failed open
+     * and the very first render all fall back to the list for free.
+     */
+    get phonePaneClass() {
+        const showing = this.state.phonePane === "conversation" && !!this.state.session;
+        return showing ? "o_ts_conv_open" : "o_ts_conv_list";
+    }
+
     /** Back to the session we came from, or to this one's parent. */
     async goBack() {
         const target = this.backTarget;
@@ -712,6 +770,8 @@ export class TurnstoneChat extends RailMixin(Component) {
         this.state.session = res.session;
         this.state.sessions = res.sessions || this.state.sessions;
         this.state.showNewForm = false;
+        // An agent was just launched on purpose, so a phone goes straight to it.
+        this.state.phonePane = "conversation";
         this.loadChildren();
         await this.loadAttachments();
         this.maybePoll();
@@ -795,6 +855,7 @@ export class TurnstoneChat extends RailMixin(Component) {
         this.state.sessions = res.sessions || this.state.sessions;
         this.state.showNewForm = false;
         this.state.newSession.name = "";
+        this.state.phonePane = "conversation";
         this.rememberSession();
     }
 
@@ -976,6 +1037,9 @@ export class TurnstoneChat extends RailMixin(Component) {
         this.state.sessions = res.sessions || [];
         this.stopPolling();
         this.forgetSession();
+        // There is no conversation left to show: a phone goes back to the list
+        // rather than to an empty pane with no way out of it.
+        this.state.phonePane = "list";
         });
     }
 
@@ -1022,6 +1086,7 @@ export class TurnstoneChat extends RailMixin(Component) {
         this.state.session = res.session;
         this.state.sessions = res.sessions || this.state.sessions;
         this.state.adoptWsId = "";
+        this.state.phonePane = "conversation";
         this.loadChildren();
         this.maybePoll();
         this.rememberSession();
