@@ -9,6 +9,7 @@ from . import test_send_idempotency
 from . import test_session_create
 from . import test_session_detail_limit
 from . import test_session_group
+from . import test_session_organisation
 from . import test_session_persistence
 from . import test_session_preference
 from . import test_session_rail_design
