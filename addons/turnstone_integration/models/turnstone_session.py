@@ -29,6 +29,11 @@ from .turnstone_client import (
 
 _logger = logging.getLogger(__name__)
 
+#: "Not supplied" for `_as_list_item(preference=...)`. A sentinel rather than
+#: `None`, because `_list_payload()` passes an empty dict for a row that has no
+#: preference and must be able to say so without meaning "look it up".
+_UNRESOLVED = object()
+
 # Odoo's HTTP layer wraps every JSON-RPC handler in `service.model.retrying()`,
 # which catches these and RE-RUNS THE WHOLE HANDLER BODY up to
 # MAX_TRIES_ON_CONCURRENCY_FAILURE (5) times (`odoo/service/model.py:30`, used
@@ -1416,6 +1421,14 @@ class TurnstoneSession(models.Model):
         a 60-row sidebar into 60 queries on every poll. sudo() matches
         `_as_dict()` — the recordset is already filtered by the session record
         rules, and this only reads fields of rows the caller may open anyway.
+
+        The same rule governs the **organisation** columns (OTI-5872): the star,
+        the pin and the folder are one `_own_by_session()` call for the page,
+        never a lookup per row. And they are the *caller's* opinions, not the
+        session's: on a manager's sidebar a chat somebody else started is
+        unstarred and unfiled unless the manager arranged it themselves. Read
+        that method's docstring for why the record rules alone would get this
+        wrong.
         """
         if not self:
             return []
@@ -1423,13 +1436,48 @@ class TurnstoneSession(models.Model):
             [("session_id", "in", self.ids)], ["session_id"], ["__count"]
         )
         counts = {session.id: count for session, count in data}
-        return [rec._as_list_item(counts.get(rec.id, 0)) for rec in self]
+        prefs = self.env["turnstone.session.preference"]._own_by_session(self.ids)
+        return [
+            # An explicit `{}` for a row that has no preference, not `None`:
+            # only `_UNRESOLVED` means "look this one up yourself". That is what
+            # keeps an unarranged row from costing its own query — measured,
+            # passing `None` here made a page of eight plain rows issue 12
+            # queries against 5 for eight arranged ones, which is the N+1 this
+            # method exists to avoid, hiding on the rows with nothing to say.
+            rec._as_list_item(counts.get(rec.id, 0), prefs.get(rec.id) or {})
+            for rec in self
+        ]
 
-    def _as_list_item(self, message_count=0):
+    def _as_list_item(self, message_count=0, preference=_UNRESOLVED):
         """One sidebar row. Deliberately cheaper than `_as_dict()`: no
-        transcript, no subagents, no linked records."""
+        transcript, no subagents, no linked records.
+
+        `preference` is the **caller's** opinion of this session — the shape
+        `turnstone.session.preference._own_by_session()` returns for one id.
+        `_list_payload()` resolves it for the whole page in one query and hands
+        it down, which is why the row can carry these four keys without an N+1.
+
+        Left as `_UNRESOLVED` (a direct call, a test), it is looked up for this
+        one session so a caller outside the page path still gets the truth
+        rather than a plausible-looking "unstarred". Anything a caller supplies
+        is taken at its word — including `{}`, which means "this row has no
+        preference" and must not send this method looking. "No row yet" and "a
+        row that says false" both render as a plain row, which is why the four
+        keys are always present: the client uses their presence to decide
+        whether the sheet may offer the action at all (see `hasField` in
+        `static/src/js/turnstone_rail.js`).
+        """
         self.ensure_one()
         rec = self.sudo()
+        if preference is _UNRESOLVED:
+            preference = (
+                self.env["turnstone.session.preference"]
+                ._own_by_session([self.id])
+                .get(self.id)
+            )
+        # Anything explicitly supplied is taken at its word, including `None`
+        # and `{}` from a caller that means "this row has no preference".
+        preference = preference or {}
         return {
             "id": rec.id,
             # `name` is the title: Turnstone's own title once it has one, the
@@ -1450,6 +1498,13 @@ class TurnstoneSession(models.Model):
             "message_count": message_count,
             "connection_id": rec.connection_id.id or None,
             "connection_name": rec.connection_id.name,
+            # The caller's own arrangement of this chat. Never the owner's, and
+            # never a shared value: see `_list_payload()` and
+            # `turnstone.session.preference._own_by_session()`.
+            "favourite": bool(preference.get("favourite")),
+            "pinned": bool(preference.get("pinned")),
+            "group_id": preference.get("group_id"),
+            "group_name": preference.get("group_name"),
         }
 
     def _as_dict(self):

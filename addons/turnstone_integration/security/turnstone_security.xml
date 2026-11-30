@@ -187,5 +187,110 @@
             <field name="domain_force">[('company_id', 'in', company_ids)]</field>
         </record>
 
+        <!--
+            A session preference is one person's opinion of one chat, and it is
+            theirs alone: the star, the pin and the "last opened" timestamp on
+            a session belong to the user who set them, not to the session.
+
+            This is the rule that states it, and it carries all four bits on
+            purpose. `rule_session_own` scopes *sessions* the same way, but a
+            session's owner is not the owner of everybody's preferences about
+            it — a manager may read the session and must still not be able to
+            write the owner's star.
+        -->
+        <record id="rule_preference_own" model="ir.rule">
+            <field name="name">Turnstone: own session preferences only</field>
+            <field name="model_id" ref="model_turnstone_session_preference"/>
+            <field name="domain_force">[('user_id', '=', user.id)]</field>
+            <field name="groups" eval="[(4, ref('group_turnstone_user'))]"/>
+            <field name="perm_read" eval="True"/>
+            <field name="perm_write" eval="True"/>
+            <field name="perm_create" eval="True"/>
+            <field name="perm_unlink" eval="True"/>
+        </record>
+
+        <!--
+            Managers READ every preference — the same privilege they already
+            hold on every session, and the one that answers "which chats does
+            this team keep coming back to". They have no write on this rule,
+            and the restriction that matters is in `rule_preference_own` above.
+
+            The two rules together are the whole "own rows only" story, and it
+            is worth being exact about how, because it does NOT rest on an ACL
+            bit:
+
+            * `rule_preference_manager` carries `perm_read` only, so it is
+              never consulted for a write, a create or an unlink. Read rules
+              are OR-ed, so it widens reading to everything and nothing else.
+            * `rule_preference_own` carries all four bits and is attached to
+              `group_turnstone_user` — which a Turnstone Administrator *is*,
+              through `implied_ids`. So for a manager's write the only rule in
+              play is "user_id = me", and another user's row fails
+              `check_access('write')` with an AccessError. Likewise a create
+              whose `user_id` is somebody else fails the create branch of the
+              same rule.
+
+            That is why the manager's `ir.model.access` row is a full one, like
+            `access_turnstone_session_manager`: the bit says a manager may write
+            a preference, and the record rule says which ones. A manager writing
+            their own star must keep working (the list is theirs too), and a
+            test asserts both halves, so removing the implied group fails a
+            test rather than quietly widening the rule.
+        -->
+        <record id="rule_preference_manager" model="ir.rule">
+            <field name="name">Turnstone: managers see all session preferences</field>
+            <field name="model_id" ref="model_turnstone_session_preference"/>
+            <field name="domain_force">[(1, '=', 1)]</field>
+            <field name="groups" eval="[(4, ref('group_turnstone_manager'))]"/>
+            <field name="perm_read" eval="True"/>
+            <field name="perm_write" eval="False"/>
+            <field name="perm_create" eval="False"/>
+            <field name="perm_unlink" eval="False"/>
+        </record>
+
+        <!--
+            A session group is a folder one person made for their own chats
+            ("Kafka war room"), and it is theirs: the name, the order and the
+            folder itself belong to whoever created it. Nothing about a folder
+            is shared, because nothing about a sidebar is.
+
+            The pair of rules is the same shape as the preference pair above,
+            and for the same reason — read the comment there for the full
+            argument. In short: `rule_group_manager` carries `perm_read` only,
+            so it widens reading to every folder and nothing else; the only
+            rule in play for a write, a create or an unlink is
+            `rule_group_own`, which a manager is subject to as well (they hold
+            `group_turnstone_user` through `implied_ids`). So a manager may see
+            how the team organises its work and may not rename or delete
+            somebody else's folder — which would silently empty that person's
+            sidebar.
+
+            The manager's `ir.model.access` row is a full one for the same
+            reason as the preference's: the ACL bit says a manager may keep
+            folders at all (they have a sidebar too), and the record rule says
+            whose.
+        -->
+        <record id="rule_group_own" model="ir.rule">
+            <field name="name">Turnstone: own session groups only</field>
+            <field name="model_id" ref="model_turnstone_session_group"/>
+            <field name="domain_force">[('user_id', '=', user.id)]</field>
+            <field name="groups" eval="[(4, ref('group_turnstone_user'))]"/>
+            <field name="perm_read" eval="True"/>
+            <field name="perm_write" eval="True"/>
+            <field name="perm_create" eval="True"/>
+            <field name="perm_unlink" eval="True"/>
+        </record>
+
+        <record id="rule_group_manager" model="ir.rule">
+            <field name="name">Turnstone: managers see all session groups</field>
+            <field name="model_id" ref="model_turnstone_session_group"/>
+            <field name="domain_force">[(1, '=', 1)]</field>
+            <field name="groups" eval="[(4, ref('group_turnstone_manager'))]"/>
+            <field name="perm_read" eval="True"/>
+            <field name="perm_write" eval="False"/>
+            <field name="perm_create" eval="False"/>
+            <field name="perm_unlink" eval="False"/>
+        </record>
+
     </data>
 </odoo>
