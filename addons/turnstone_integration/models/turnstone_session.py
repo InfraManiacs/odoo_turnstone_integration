@@ -1242,11 +1242,28 @@ class TurnstoneSession(models.Model):
     # -- serialisation for the chat client ---------------------------------
 
     def _parent_session(self):
-        """The Odoo session mirroring this one's parent workstream, if we have it."""
+        """The Odoo session mirroring this one's parent workstream, if we may see it.
+
+        Resolved in **this environment**, not with `sudo()`, and that is the
+        point: the parent is a *different* record, owned by whoever started the
+        coordinator, and the session record rules are the access decision on it.
+        A caller who cannot read the parent gets an empty recordset, and so no
+        "back" link in the payload — the alternative was handing an ordinary
+        user another person's session id and title, which is a read the rules
+        forbid and a working handle for the next request (OTI-5825 finding 3).
+
+        Managers lose nothing: `rule_session_manager` lets them read every
+        parent, so the search finds it for them exactly as before.
+
+        Because this follows the environment, the caller must hand in the
+        **caller's** recordset — `_as_dict()` keeps its own `sudo()` for the
+        session's already access-checked fields and resolves the parent from
+        `self`. Passing a sudo recordset here would restore the leak.
+        """
         self.ensure_one()
         if not self.parent_ws_id:
             return self.browse()
-        return self.sudo().search([
+        return self.search([
             ("ws_id", "=", self.parent_ws_id),
             ("connection_id", "=", self.connection_id.id),
         ], limit=1)
@@ -1307,7 +1324,12 @@ class TurnstoneSession(models.Model):
     def _as_dict(self):
         self.ensure_one()
         rec = self.sudo()
-        parent = rec._parent_session()
+        # The parent is resolved from `self`, NOT from the sudo recordset: the
+        # session's own fields are already access-checked (so `sudo()` here
+        # only spares a second ACL pass), but the parent is a different record
+        # whose owner may be somebody else. Resolving it through `rec` is what
+        # handed ordinary users another person's session id and title.
+        parent = self._parent_session()
         # Which subagents Odoo already mirrors, so the panel can offer "open"
         # rather than "attach" and avoid a needless round trip.
         subagent_sessions = {}
