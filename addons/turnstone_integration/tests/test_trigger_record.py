@@ -623,6 +623,15 @@ The rule needs an agent of *its* company: `_check_company` refuses a rule
         the rule does not belong to, does not fire it.
         """
         other = self.env["res.company"].create({"name": "Other Company"})
+        # The rule below pins the fixture's run-as user, and `run_as_user_id` is
+        # `check_company=True`: #5747 refuses a rule whose run-as user is not in
+        # the rule's company. That wall is the constraint under test, not
+        # something to relax — so give the run-as user real membership of the
+        # other company instead, which is what a service identity deployed in
+        # two companies actually has. Without this the create raises UserError
+        # from `_check_company` during fixture setup and the assertion below
+        # never runs.
+        self.run_as.write({"company_ids": [(4, other.id)]})
         other_connection = self.env["turnstone.connection"].create({
             "name": "Other company connection",
             "base_url": "http://127.0.0.1:1",
@@ -1085,6 +1094,14 @@ class TestAutomationIdentity(RecordTriggerCase):
             groups="base.group_user,turnstone_integration.group_turnstone_user,"
                    "base.group_partner_manager",
         )
+        # `new_test_user()` creates a `res.users`, and user creation clears
+        # `cr.cache` — so the read above is already evicted by the time the
+        # parameter changes, and asserting on it here would blame `set_param()`
+        # for the user creation's side effect. Re-seed the cache now, so the
+        # assertion below tests the thing it names: that `set_param()` (an
+        # `ir.config_parameter` write, which clears the *registry* ormcache and
+        # not `cr.cache`) does not disturb this per-transaction cache.
+        self.assertIsNone(adapter._automation_uid())
         self.env["ir.config_parameter"].sudo().set_param(
             "turnstone_integration.automation_user_id", str(automation_user.id),
         )
