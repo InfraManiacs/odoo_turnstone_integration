@@ -366,6 +366,30 @@ class TurnstoneController(http.Controller):
         except (UserError, AccessError) as exc:
             return self._error(exc)
 
+    @http.route("/turnstone/session/rename", type="jsonrpc", auth="user")
+    def session_rename(self, session_id, name):
+        """Rename a conversation the caller may write.
+
+        Access is `_session()`'s decision plus the record rule behind it, and
+        neither is widened for this: a session belongs to its owner (a manager
+        may rename any, because `rule_session_manager` lets them write every
+        session anyway), and `action_rename` writes without sudo on a recordset
+        that has already been checked. Renaming somebody else's conversation is
+        therefore refused by the ORM, not by a second hand-written check here.
+
+        The name is the only thing this route can set. See `action_rename` for
+        why that boundary is deliberate rather than an oversight.
+        """
+        try:
+            session = self._session(session_id)
+            session.check_access("write")
+            return {
+                "session": session.action_rename(name),
+                "sessions": self._session_list(include_id=session.id),
+            }
+        except (UserError, AccessError) as exc:
+            return self._error(exc)
+
     @http.route("/turnstone/session/send", type="jsonrpc", auth="user")
     def session_send(self, session_id, body):
         try:
