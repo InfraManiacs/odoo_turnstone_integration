@@ -34,6 +34,12 @@ _logger = logging.getLogger(__name__)
 #: preference and must be able to say so without meaning "look it up".
 _UNRESOLVED = object()
 
+#: How long `turnstone.session.preview` may be. One line in a sidebar row, so the
+#: bound belongs to the field rather than to any one caller — a preview is a
+#: label, and a label that wraps stops being one. The elision ("…") is counted
+#: in the budget, so the stored value is always <= this.
+PREVIEW_LENGTH = 140
+
 # Odoo's HTTP layer wraps every JSON-RPC handler in `service.model.retrying()`,
 # which catches these and RE-RUNS THE WHOLE HANDLER BODY up to
 # MAX_TRIES_ON_CONCURRENCY_FAILURE (5) times (`odoo/service/model.py:30`, used
@@ -155,6 +161,17 @@ class TurnstoneSession(models.Model):
         compute="_compute_has_pending_approval", store=True,
     )
 
+    preview = fields.Char(
+        readonly=True,
+        help="The last thing the person said in this conversation, cut to one "
+             "line — what the sidebar row shows so a chat can be recognised "
+             "without opening it (OTI-5868).\n\n"
+             "Written by a sync from the most recent turn the USER sent, not the "
+             "agent's. It is never blanked by a sync that refused or could not "
+             "read the transcript: a stale preview still names the conversation, "
+             "while an emptied one makes the chat unrecognisable precisely when "
+             "something is already wrong with it.",
+    )
     remote_gone = fields.Boolean(
         readonly=True,
         help="Turnstone no longer has this workstream (HTTP 404 on the last sync). "
@@ -738,6 +755,13 @@ class TurnstoneSession(models.Model):
         racing write is dropped, not raised, so `service.model.retrying()` has
         nothing to re-run and a request that had already POSTed to Turnstone is
         never replayed.
+
+        The **preview** is written here for the same reason the header is: it is
+        a derived statement about the same response, and it must not survive a
+        response that was refused. It is read back from the mirror *after*
+        `_replace_transcript` has run, so it can only ever describe turns that
+        are actually stored — a refused page yields no preview at all and the
+        stored one is left alone (see `_preview_from_mirror`).
         """
         self.ensure_one()
         if not self._session_write_lock():
@@ -753,10 +777,67 @@ class TurnstoneSession(models.Model):
                     # is the one caller that knows what it asked for.
                     fetch_limit=SESSION_DETAIL_MESSAGE_LIMIT,
                 ) or False
+                preview = self._preview_vals()
+                vals.update(preview)
             self.sudo().write(vals)
             self._sync_linked_records(messages or [])
             self._sync_subagents()
         return True
+
+    def _preview_vals(self):
+        """The `preview` key a sync may write, or nothing at all.
+
+        Read from the **mirror** — after `_replace_transcript` has run — rather
+        than from the response, because the mirror is what that call actually
+        accepted. Three outcomes, and the difference between the last two is the
+        whole safety rule of OTI-5868:
+
+        * ``{"preview": "…"}`` — the last thing the **user** said, bounded.
+        * ``{"preview": False}`` — the transcript is now genuinely EMPTY, so
+          there is nothing to preview and the old label would be a claim about
+          turns that no longer exist. Only reachable from a complete answer that
+          says so (an authoritative rewind to nothing, or an empty conversation
+          where the mirror was already empty); a guard that REFUSES a page
+          leaves the stored rows in place, so it cannot reach this branch.
+        * ``{}`` — **say nothing.** The mirror holds turns but none of them are
+          the user's, which is the shape a partial or failed sync produces. The
+          stored preview is left exactly as it was: a stale line still names the
+          conversation and points the user at it, while a blanked one makes the
+          row unrecognisable at the precise moment something else has already
+          gone wrong. Same rule as OTI-5744's transcript guards — an uncertain
+          reading never destroys what is already known.
+        """
+        self.ensure_one()
+        Message = self.env["turnstone.message"].sudo()
+        row = Message.search(
+            [("session_id", "=", self.id), ("role", "=", "user")],
+            order="sequence desc, id desc", limit=1,
+        )
+        if row:
+            preview = self._bounded_preview(row.body)
+            if preview is not None:
+                return {"preview": preview}
+        if not Message.search_count([("session_id", "=", self.id)]):
+            return {"preview": False}
+        return {}
+
+    @staticmethod
+    def _bounded_preview(text):
+        """One line, at most `PREVIEW_LENGTH` characters, or `None`.
+
+        Whitespace is collapsed because Turnstone's bodies are markdown: a
+        message written over five lines would otherwise be stored with its
+        newlines and the sidebar would show the blank second line. The bound is
+        applied **after** collapsing, so a bound in characters means the same
+        thing however the text was laid out, and the ellipsis is counted inside
+        it — the column never holds more than `PREVIEW_LENGTH`.
+        """
+        cleaned = " ".join((text or "").split())
+        if not cleaned:
+            return None
+        if len(cleaned) <= PREVIEW_LENGTH:
+            return cleaned
+        return cleaned[:PREVIEW_LENGTH - 1].rstrip() + "…"
 
     # -- sync internals ----------------------------------------------------
 
@@ -1347,6 +1428,13 @@ class TurnstoneSession(models.Model):
         unstarred and unfiled unless the manager arranged it themselves. Read
         that method's docstring for why the record rules alone would get this
         wrong.
+
+        The **preview** line (OTI-5868) costs nothing at all here: it is a
+        column on the session row this method is already reading, written by
+        sync, so it rides along with `name` and `state` instead of being
+        derived per row. Deriving it — "the latest user turn of this session" —
+        would be one query per row on every two-second poll, which is the exact
+        N+1 the count above exists to avoid.
         """
         if not self:
             return []
@@ -1414,6 +1502,10 @@ class TurnstoneSession(models.Model):
             # 0 means nothing has been said yet, which is the only reliable way
             # to tell a draft from a conversation with the same name.
             "message_count": message_count,
+            # The last thing the user said, one bounded line, written by sync
+            # (OTI-5868). `None` when nothing has been said yet; the client
+            # draws no line for it rather than inventing one.
+            "preview": rec.preview or None,
             "connection_id": rec.connection_id.id or None,
             "connection_name": rec.connection_id.name,
             # The caller's own arrangement of this chat. Never the owner's, and
