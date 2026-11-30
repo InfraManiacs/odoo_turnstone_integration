@@ -273,6 +273,8 @@ const ROW = {
     name: "Kafka lag on fulfilment consumers",
     agent_name: "Kafka Ops",
     skill: "incident-triage",
+    // Real as of OTI-5868: `_as_list_item()` sends the last thing the user
+    // said. It is deliberately NOT one of the three fields this filter reads.
     preview: "Both consumers are healthy after the restart.",
 };
 
@@ -297,8 +299,11 @@ test("an empty filter matches everything, including a row with no fields", () =>
 
 test("the filter does NOT search the preview — titles only, as the note says", () => {
     // The promise the template makes ("never words inside a conversation") is
-    // only true if this is false. `preview` is the nearest thing the list
-    // payload has to message text.
+    // only true if this is false. OTI-5868 made `preview` a REAL field on the
+    // list row (the last thing the user said, bounded), so this is no longer
+    // hypothetical: searching it would let a query find a row by a word that
+    // is inside its conversation and is not in the title, the agent or the
+    // skill — exactly what the note says cannot happen.
     assert.equal(mod.matchesTitleFilter(ROW, "restart"), false);
     assert.equal(mod.matchesTitleFilter(ROW, "healthy"), false);
     assert.equal(mod.matchesTitleFilter(ROW, "Both consumers"), false);
