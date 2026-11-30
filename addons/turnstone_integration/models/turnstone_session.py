@@ -1507,10 +1507,13 @@ class TurnstoneSession(models.Model):
         )
         counts = {session.id: count for session, count in data}
         prefs = self.env["turnstone.session.preference"]._own_by_session(self.ids)
-        # `self.connection_id.ids` reads the many2one column for the whole page in
-        # one query (the ORM prefetches it), so this is the page's distinct set of
-        # servers, not a read per row.
-        healths = self._connection_health(self.connection_id.ids)
+        # One many2one read for the whole page (the ORM prefetches the column),
+        # so this is the page's distinct set of servers, not a read per row.
+        # `sudo()` matches `_as_list_item()`, which already reads
+        # `connection_name` through the sudo recordset: the sessions here are
+        # already filtered by the session record rules, and what is read is a
+        # status flag, never the token.
+        healths = self._connection_health(self.sudo().connection_id.ids)
         return [
             # An explicit `{}` for a row that has no preference, not `None`:
             # only `_UNRESOLVED` means "look this one up yourself". That is what

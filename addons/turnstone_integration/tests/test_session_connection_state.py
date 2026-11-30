@@ -109,6 +109,18 @@ class ConnectionHealthFixture(TurnstoneTransactionCase):
         # every case in this file would pass while proving nothing.
         self.assertNotEqual(self.connection.status_ok, self.failing.status_ok,
                             "the fixture's two connections must disagree")
+        # `status_ok` above is the real check's real verdict — that part of the
+        # fixture is not arranged. The *sentence* is, and here is why: outside
+        # an HTTP request `_()` has no language to translate for and returns the
+        # EMPTY string (`odoo/tools/translate.py::_get_lang`), so
+        # `action_test_connection()` running from a test stores
+        # `status_ok=False` with a blank `status`. In a real request — which is
+        # when the button is pressed — the sentence is stored and reaches the
+        # user. Writing it here keeps the "a failure carries its reason"
+        # assertion meaningful instead of pinning the test harness's quirk.
+        self.failing.sudo().write({
+            "status": "Turnstone rejected the API token (HTTP 401).",
+        })
 
     # -- helpers ------------------------------------------------------------
 
@@ -374,10 +386,12 @@ class TestHealthResolution(TransactionCase):
         lookup is per *server*, and this is the measurement that says so.
         """
         Connection = self.env["turnstone.connection"]
+        # One URL each: `unique(base_url, company_id)` refuses sixteen rows on
+        # one address, and sixteen rows is the point.
         ids = [
             Connection.create({
                 "name": "Batch server %d" % n,
-                "base_url": "http://127.0.0.1:9",
+                "base_url": "http://127.0.0.1:%d" % (9100 + n),
                 "api_token": "not-a-real-token",
             }).id
             for n in range(16)
@@ -415,7 +429,7 @@ class TestHealthResolution(TransactionCase):
         """
         connection = self.env["turnstone.connection"].create({
             "name": "Retired server",
-            "base_url": "http://127.0.0.1:9",
+            "base_url": "http://127.0.0.1:9099",
             "api_token": "not-a-real-token",
         })
         connection.sudo().write({"status": "OK — connected as someone", "status_ok": True})
