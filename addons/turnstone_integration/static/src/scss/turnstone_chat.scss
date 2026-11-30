@@ -576,6 +576,17 @@
         }
     }
 
+    // A section's own footnote, inside the section (see `group.footer`). It
+    // borrows the window note's voice — the two make the same kind of
+    // statement about a limit — but not its top rule, which separates the
+    // whole list rather than one section.
+    .o_ts_rail_footer {
+        margin: 10px 10px 4px;
+        color: var(--ts-faint);
+        font-size: 12px;
+        line-height: 1.6;
+    }
+
     // -- empty states -------------------------------------------------------
 
     .o_ts_rail_empty {

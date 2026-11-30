@@ -5,6 +5,11 @@ import { rpc } from "@web/core/network/rpc";
 import { _t } from "@web/core/l10n/translation";
 import { user } from "@web/core/user";
 import { browser } from "@web/core/browser/browser";
+import {
+    RECENTS_SIZE,
+    matchesTitleFilter,
+    readRecents,
+} from "@turnstone_integration/js/turnstone_local_state";
 
 /**
  * The session rail (OTI-5873).
@@ -16,8 +21,13 @@ import { browser } from "@web/core/browser/browser";
  * is faked to make the mockup look complete.
  *
  * Kept in its own module because the rail is a different concern from the
- * conversation, and because two of these helpers (relative time, the recents
- * ring) are the sort of thing a later ticket will want to test on its own.
+ * conversation, and because two of these helpers (relative time, the title
+ * filter) are the sort of thing a later ticket will want to test on its own.
+ *
+ * The Recents ring is *not* here: it lives in `turnstone_local_state.js`,
+ * beside the single-session pointer it grew out of (OTI-5876). The chat writes
+ * both in one payload, so a ring kept here would be a second writer of one key
+ * and the two would drift.
  */
 
 /**
@@ -37,50 +47,6 @@ const RAIL_ROUTES = {
     groups: "/turnstone/session/groups",
     archive: "/turnstone/session/archive",
 };
-
-/** How many conversations "Recents" remembers. The mockup says ~8. */
-const RECENTS_SIZE = 8;
-
-/** Storage key for the recents ring, namespaced by user like the base store. */
-const recentsKey = (uid) => (uid ? `turnstone_integration.rail.v1.uid:${uid}` : null);
-
-function readRecents(uid, storage) {
-    const key = recentsKey(uid);
-    if (!key || !storage) {
-        return [];
-    }
-    try {
-        const raw = storage.getItem(key);
-        if (!raw) {
-            return [];
-        }
-        const data = JSON.parse(raw);
-        if (!data || Number(data.uid) !== Number(uid) || !Array.isArray(data.ids)) {
-            return [];
-        }
-        // Anything that is not a positive integer is dropped rather than
-        // trusted: a hand-edited store must not be able to open session 0.
-        return data.ids
-            .map((v) => Number(v))
-            .filter((v) => Number.isInteger(v) && v > 0)
-            .slice(0, RECENTS_SIZE);
-    } catch {
-        return [];
-    }
-}
-
-function writeRecents(uid, storage, ids) {
-    const key = recentsKey(uid);
-    if (!key || !storage) {
-        return;
-    }
-    try {
-        storage.setItem(key, JSON.stringify({ uid, ids: ids.slice(0, RECENTS_SIZE) }));
-    } catch {
-        // Private mode or a full quota: a recents list is a convenience and
-        // must never be the reason the rail fails to render.
-    }
-}
 
 /**
  * `turnstone.session.last_activity` is a naive UTC ISO string (Python's
@@ -183,7 +149,7 @@ export function RailMixin(Base) {
             super.setup();
             // A mixin's setup runs before the base class's, so `this.uid` and
             // `this.storage` are not assigned yet — read them from the same
-            // two modules the base class uses, here and in rememberRecent.
+            // two modules the base class uses.
             this.rail = useState({
                 filter: "",
                 // The row whose sheet is open, or null.
@@ -198,9 +164,13 @@ export function RailMixin(Base) {
                 groups: [],
                 // An action in flight, so the sheet can lock that one option.
                 busy: null,
-                // Conversation ids this browser opened recently, newest first.
-                // In state, not a plain field: the rail re-renders from it.
-                recentIds: this.railReadRecents(),
+                // `{sessionId, at}` for the conversations this browser
+                // opened recently, newest first — read once, then kept
+                // current by `rememberSession()` in turnstone_chat.js. In
+                // state, not a plain field, because the rail re-renders from
+                // it; and never re-read from storage inside a getter, because
+                // the 2s poll calls those getters.
+                recents: this.railReadRecents(),
             });
         }
 
@@ -271,15 +241,17 @@ export function RailMixin(Base) {
             return (this.state.sessions || []).filter((s) => s.parent_ws_id === root.ws_id);
         }
 
-        /** The filter, as the mockup's "Titles only" promise describes it. */
+        /**
+         * The filter, as the mockup's "Titles only" promise describes it.
+         *
+         * `matchesTitleFilter` is the tested definition (it is also what
+         * `tests/test_chat_local_state.py` drives, against this same file
+         * pair). Keeping the rule in one function means the note in the
+         * template and the code cannot drift: both search name, agent name and
+         * skill, and nothing else.
+         */
         railMatches(row) {
-            const needle = (this.rail.filter || "").trim().toLowerCase();
-            if (!needle) {
-                return true;
-            }
-            return [row.name, row.agent_name, row.skill].some(
-                (v) => typeof v === "string" && v.toLowerCase().includes(needle)
-            );
+            return matchesTitleFilter(row, this.rail.filter);
         }
 
         /**
@@ -312,26 +284,58 @@ export function RailMixin(Base) {
             }
 
             const recents = this.railRecents;
+            // `openedAt` per session, from the ring, read here once per render
+            // rather than per row: `railGroups` already runs on every poll, and
+            // a per-row storage read would be one `localStorage.getItem()` per
+            // row per 2 seconds. The ring is a field, so this is a map lookup.
+            const openedAt = new Map(
+                (this.rail.recents || []).map((entry) => [entry.sessionId, entry.at])
+            );
             const buckets = new Map();
             for (const root of this.railRoots) {
                 const key = this.railSectionOf(root, recents);
                 if (!buckets.has(key)) {
                     buckets.set(key, []);
                 }
-                buckets.get(key).push({ ...root, depth: 0 });
+                buckets
+                    .get(key)
+                    .push({ ...root, depth: 0, openedAt: openedAt.get(root.id) || null });
                 for (const kid of this.railChildren(root)) {
-                    buckets.get(key).push({ ...kid, depth: 1 });
+                    buckets
+                        .get(key)
+                        .push({ ...kid, depth: 1, openedAt: openedAt.get(kid.id) || null });
                 }
             }
 
             const out = [];
-            const take = (key, label, note) => {
+            const take = (key, label, note, noteTitle, footer) => {
                 const rows = buckets.get(key) || [];
                 if (rows.length) {
-                    out.push({ key, label, note, rows });
+                    out.push({ key, label, note, noteTitle, footer, rows });
                 }
             };
-            take("recents", _t("Recents"), _t("local, this device"));
+            // The badge is the point, not decoration: the list this section
+            // draws is this browser's own note, and it does not follow the user
+            // to another machine. Carrying it across devices needs a server
+            // field on the preference row (`last_opened_at`), which is a
+            // separate ticket.
+            take(
+                "recents",
+                _t("Recents"),
+                _t("local, this device"),
+                _t(
+                    "Kept in this browser only — these conversations are not synced to your other devices."
+                ),
+                // What the badge actually covers, in the mockup's words: the
+                // chat already reopened your one last conversation from this
+                // store; this is that same note kept for the last eight. What
+                // it would take to carry it across devices is named rather
+                // than promised.
+                _t(
+                    "This list is kept in this browser, not on the server: the last %(n)s conversations you opened here, in order. It does not follow you to another device or another browser — that needs a server-side last-opened time.",
+                    { n: RECENTS_SIZE }
+                )
+            );
             take("pinned", _t("Pinned"));
             take("favourites", _t("Favourites"));
             for (const group of this.rail.groups || []) {
@@ -357,31 +361,30 @@ export function RailMixin(Base) {
          * Conversations this browser opened recently, newest first.
          *
          * The open session counts as the newest by definition, whether or not
-         * the ring was updated — a restore after a reload lands here too, which
-         * is the case the section exists for.
+         * the ring had been updated yet — a restore after a reload lands here
+         * too, which is the case the section exists for. Read-only: it must not
+         * write, because `railGroups` (and therefore this) is re-evaluated on
+         * every 2s poll.
          */
         get railRecents() {
             const current = this.state.session?.id;
-            const ids = [];
-            if (current) {
-                ids.push(current);
-            }
-            for (const id of this.rail.recentIds || []) {
-                if (!ids.includes(id)) {
-                    ids.push(id);
-                }
-            }
+            const ring = (this.rail.recents || []).map((entry) => entry.sessionId);
+            const ids = current ? [current, ...ring.filter((id) => id !== current)] : ring;
             return ids.slice(0, RECENTS_SIZE);
         }
 
-        rememberRecent(sessionId) {
-            if (!sessionId) {
-                return;
-            }
-            const ids = [sessionId, ...(this.rail.recentIds || []).filter((i) => i !== sessionId)];
-            this.rail.recentIds = ids.slice(0, RECENTS_SIZE);
-            // This one runs after setup, so the base class's fields are set.
-            writeRecents(this.uid, this.storage, this.rail.recentIds);
+        /**
+         * The row's timestamp.
+         *
+         * In Recents that is **when this browser switched to it** — the ring's
+         * own stamp, carried onto the row by `railGroups`. Everywhere else it
+         * is `last_activity`, the server's view of the conversation. The two
+         * are different questions: ten minutes of careful reading is definitely
+         * recent and produces no activity at all.
+         */
+        rowTimeFor(row) {
+            const stamp = row && row.openedAt;
+            return stamp ? relativeTime(stamp) : this.timeFor(row);
         }
 
         // -- row helpers used by the template ----------------------------------
@@ -469,9 +472,16 @@ export function RailMixin(Base) {
 
         // -- actions ------------------------------------------------------------
 
-        /** Open a conversation from the rail, and remember it. */
+        /**
+         * Open a conversation from the rail.
+         *
+         * No remembering here: `pickSession` → `openSession` → `rememberSession`
+         * is the one path that writes the pointer and the ring, with the
+         * agent and connection the session actually carries. Writing the ring
+         * here too would be a second writer, and one that could only guess at
+         * the fields the fallback key needs.
+         */
         openRailRow(row) {
-            this.rememberRecent(row.id);
             return this.pickSession(row.id);
         }
 
