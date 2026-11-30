@@ -42,6 +42,10 @@
     --ts-sheet: #ffffff;
     --ts-scrim: #{rgba(20, 15, 10, 0.5)};
     --ts-error: #a4262c;
+    // The folded run of tool activity, and the one thing that means "happening
+    // now". Both added by OTI-5874; the values are the approved mockup's.
+    --ts-think: #f2f0ed;
+    --ts-green: #2e7d3a;
 
     // Type and rhythm, so a size is decided once as well.
     --ts-font: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -66,6 +70,8 @@
         --ts-sheet: #1a1a1c;
         --ts-scrim: #{rgba(0, 0, 0, 0.6)};
         --ts-error: #f08a8a;
+        --ts-think: #141415;
+        --ts-green: #3fb950;
     }
 }
 
@@ -87,6 +93,8 @@
     --ts-sheet: #1a1a1c;
     --ts-scrim: #{rgba(0, 0, 0, 0.6)};
     --ts-error: #f08a8a;
+    --ts-think: #141415;
+    --ts-green: #3fb950;
 }
 
 [data-bs-theme="light"] .o_turnstone_chat,
@@ -106,6 +114,8 @@
     --ts-sheet: #ffffff;
     --ts-scrim: #{rgba(20, 15, 10, 0.5)};
     --ts-error: #a4262c;
+    --ts-think: #f2f0ed;
+    --ts-green: #2e7d3a;
 }
 
 // ============================================================================
@@ -935,99 +945,892 @@
 }
 
 // ============================================================================
-//  Everything below is the conversation pane and its panels. It predates this
-//  ticket and is restyled by OTI-5874; only the three rules that referenced (or
-//  painted the edges of) the old sidebar were touched here.
+//  Everything below is the conversation pane (OTI-5874, artifact 227 v4).
+//
+//  ONE prose column. This is the whole redesign: a conversation is read, not
+//  scanned, so it is set as a transcript — speaker, then words, at a reading
+//  measure — and the machinery (tool calls, results, working state, approvals)
+//  is folded into elements that sit *between* turns rather than inside them.
+//
+//  There are no chat bubbles here and there must not be. A bubble per turn is
+//  what made an agent's five-paragraph answer read as a text message, and
+//  alternating alignment is what made a long thread impossible to read down.
+//
+//  Colours come from the same `--ts-*` tokens the rail defines, so both themes
+//  are one block of declarations at the top of this file. There is no colour
+//  literal below this line.
 // ============================================================================
 
 .o_turnstone_chat {
-    // The pane beside the rail is on the same surface as it, so the content
-    // region reads as one thing in both themes instead of a dark list against
-    // a white page. Everything *inside* the pane is OTI-5874's.
     .o_ts_main {
+        // The pane beside the rail is on the same surface as it, so the content
+        // region reads as one thing in both themes instead of a dark list
+        // against a white page.
+        display: flex;
+        flex-direction: column;
+        flex: 1 1 auto;
+        min-width: 0;
+        min-height: 0;
         background-color: var(--ts-field);
+        color: var(--ts-prose);
+        font-family: var(--ts-font);
+    }
+
+    // -- the session header -------------------------------------------------
+
+    .o_ts_header {
+        display: flex;
+        flex: 0 0 auto;
+        align-items: center;
+        gap: 12px;
+        padding: 12px 22px;
+        border-bottom: 1px solid var(--ts-rule);
+    }
+
+    .o_ts_head_glyph {
+        position: relative;
+        display: grid;
+        flex: none;
+        place-items: center;
+        width: 34px;
+        height: 34px;
+        border-radius: 50%;
+        background-color: var(--ts-surface-2);
+        color: var(--ts-prose-dim);
+        font-size: 13px;
+        font-weight: 500;
+    }
+
+    .o_ts_head_dot {
+        position: absolute;
+        right: -1px;
+        bottom: -1px;
+        width: 9px;
+        height: 9px;
+        border: 2px solid var(--ts-field);
+        border-radius: 50%;
+        background-color: var(--ts-amber);
+    }
+
+    .o_ts_head_id {
+        flex: 1;
+        min-width: 0;
+    }
+
+    .o_ts_head_name {
+        overflow: hidden;
+        color: var(--ts-ink);
+        font-size: 15px;
+        font-weight: 600;
+        line-height: 1.35;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+    }
+
+    .o_ts_head_meta {
+        overflow: hidden;
+        margin-top: 1px;
+        color: var(--ts-faint);
+        font-size: 12px;
+        line-height: 1.4;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+    }
+
+    .o_ts_head_acts {
+        display: flex;
+        flex: none;
+        align-items: center;
+        gap: 6px;
+    }
+
+    .o_ts_head_act {
+        display: grid;
+        place-items: center;
+        min-width: 34px;
+        height: 34px;
+        padding: 0;
+        border: 1px solid transparent;
+        border-radius: 9px;
+        background: transparent;
+        color: var(--ts-prose-dim);
+        font: inherit;
+        font-size: 12.5px;
+        cursor: pointer;
+
+        &:hover:not(:disabled) {
+            background-color: var(--ts-surface);
+        }
+
+        &:disabled {
+            opacity: 0.5;
+            cursor: default;
+        }
+
+        i {
+            font-size: 14px;
+        }
+    }
+
+    .o_ts_head_act_text {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+        padding: 0 12px;
+        border-color: var(--ts-rule);
+        border-radius: 999px;
         color: var(--ts-prose);
     }
 
+    // "Back to the parent", above the name, as a quiet line rather than a
+    // button: it is navigation, not an action on this conversation.
+    .o_ts_back {
+        display: inline-flex;
+        gap: 4px;
+        align-items: center;
+        padding: 0;
+        border: none;
+        background: none;
+        color: var(--ts-faint);
+        font: inherit;
+        font-size: 11.5px;
+        line-height: 1.2;
+        cursor: pointer;
+
+        &:hover {
+            color: var(--ts-prose-dim);
+        }
+
+        svg {
+            width: 11px;
+            height: 11px;
+            flex: none;
+            stroke: currentColor;
+            stroke-width: 1.7;
+        }
+    }
+
+    // -- the transcript -----------------------------------------------------
+
     .o_ts_thread {
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow-y: auto;
         // Long agent output is the normal case, not the exception.
         scroll-behavior: smooth;
     }
 
-    .o_ts_bubble {
-        max-width: 80ch;
-        padding: .5rem .75rem;
-        border-radius: .5rem;
-        background-color: rgba(0, 0, 0, 0.04);
+    // The reading measure. One column, centred, wide enough for a table and
+    // narrow enough that a paragraph ends where the eye expects.
+    .o_ts_measure {
+        max-width: 700px;
+        margin: 0 auto;
+        padding: 26px 28px 12px;
     }
 
-    .o_ts_user .o_ts_bubble {
-        margin-left: auto;
-        background-color: rgba(13, 110, 253, 0.10);
-    }
+    // -- one spoken turn ----------------------------------------------------
 
-    .o_ts_body {
-        // Agent replies arrive as markdown-ish plain text with meaningful line
-        // breaks; collapsing them turns a table into a sentence.
-        white-space: pre-wrap;
-        word-break: break-word;
-    }
+    .o_ts_turn {
+        margin: 32px 0 0;
 
-    .o_ts_tool_calls,
-    .o_ts_tool_result {
-        font-family: var(--bs-font-monospace, monospace);
-        opacity: .75;
-    }
-
-    .o_ts_guard {
-        color: var(--bs-warning-text-emphasis, #997404);
-    }
-
-    // "This transcript may be missing turns" — a note attached to the thread,
-    // not a failure of it.
-    //
-    // Deliberately not an `alert`: an alert in Odoo's backend reads as
-    // something wrong with the system and demands attention, and there is
-    // nothing to act on here — the transcript below is simply not the whole
-    // story. A left accent rule and muted text say "annotation" while still
-    // being impossible to miss above the first message.
-    .o_ts_sync_notice {
-        flex: 0 0 auto;
-        background-color: var(--bs-tertiary-bg, rgba(0, 0, 0, .04));
-        border-left: 3px solid var(--bs-secondary-color, #6c757d);
-        color: var(--bs-body-color, #212529);
-        // The at-the-limit note is a paragraph, not a phrase. The thread below
-        // is `flex: 1 1 auto; min-height: 0` so it absorbs the height — but a
-        // pathological note should not squeeze the conversation it describes
-        // down to nothing, so cap it against the viewport rather than in fixed
-        // rems. A fixed cap cut the explanation mid-sentence on a phone, which
-        // is the one place the explanation matters most.
-        max-height: 40vh;
-        overflow-y: auto;
-        // A workstream id or a server message can be one unbroken token. Wrap
-        // it rather than let it widen the notice past its own scroll box,
-        // where the text is simply clipped and unreadable.
-        overflow-wrap: anywhere;
-
-        // The workstream is gone: the local copy is all there is. Same
-        // layout, a warmer accent — closer to a consequence than a caveat.
-        &.o_ts_sync_notice_gone {
-            border-left-color: var(--bs-warning, #ffc107);
+        &:first-child {
+            margin-top: 0;
         }
     }
 
-    .o_ts_preview {
-        white-space: pre-wrap;
-        background-color: rgba(0, 0, 0, 0.05);
-        padding: .4rem .6rem;
-        border-radius: .25rem;
-        max-height: 12rem;
-        overflow: auto;
+    .o_ts_who {
+        margin-bottom: 6px;
+        color: var(--ts-ink);
+        font-size: 13.5px;
+        font-weight: 600;
+        line-height: 1.4;
     }
 
-    .o_ts_links {
-        max-height: 8rem;
+    // The person's own words sit a shade firmer than the agent's: in a
+    // transcript it is useful to see at a glance what *you* said without a card
+    // or a colour change around it.
+    .o_ts_turn_user .o_ts_said {
+        max-width: 60ch;
+        color: var(--ts-ink);
+        font-size: 15.5px;
+        font-weight: 450;
+    }
+
+    .o_ts_said {
+        color: var(--ts-prose);
+        font-size: 15px;
+        line-height: 1.7;
+        overflow-wrap: break-word;
+    }
+
+    .o_ts_turn_assistant .o_ts_said {
+        max-width: 66ch;
+    }
+
+    // -- a folded run of tool activity --------------------------------------
+
+    .o_ts_think {
+        // Closer to the turn above than to the turn below: a run belongs to the
+        // message that asked for it, and the reply that follows is a new
+        // thought. The mockup sets 6px above and 22px below; the turn's own
+        // 32px top margin supplies the second half.
+        margin: 12px 0 0;
+        overflow: hidden;
+        border: 1px solid var(--ts-rule);
+        border-radius: 12px;
+        background-color: var(--ts-think);
+
+        &:first-child {
+            margin-top: 0;
+        }
+    }
+
+    .o_ts_think_sum {
+        display: flex;
+        gap: 9px;
+        align-items: center;
+        width: 100%;
+        padding: 9px 14px;
+        border: none;
+        background: none;
+        color: var(--ts-faint);
+        font: inherit;
+        font-size: 12.5px;
+        text-align: left;
+        cursor: pointer;
+        user-select: none;
+
+        &:hover {
+            color: var(--ts-prose-dim);
+        }
+    }
+
+    // The working state has nothing to open, so it is not a button.
+    .o_ts_think_sum_static {
+        cursor: default;
+    }
+
+    .o_ts_think_dot {
+        flex: none;
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background-color: var(--ts-faint);
+    }
+
+    .o_ts_think_sum_text {
+        flex: 1;
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+    }
+
+    .o_ts_think_chev {
+        flex: none;
+        width: 10px;
+        height: 10px;
+        stroke: currentColor;
+        transition: transform 0.15s;
+    }
+
+    .o_ts_think_sum_open .o_ts_think_chev {
+        transform: rotate(90deg);
+    }
+
+    .o_ts_think_inside {
+        padding: 12px 16px 14px;
+        border-top: 1px solid var(--ts-rule);
+        color: var(--ts-prose-dim);
+        font-size: 12.5px;
+        line-height: 1.6;
+    }
+
+    // Live: the dot breathes, which is the only motion in the product and the
+    // only claim being made — that something is happening now.
+    .o_ts_think_live {
+        .o_ts_think_dot {
+            background-color: var(--ts-green);
+            animation: o_ts_breath 2.2s ease-in-out infinite;
+        }
+
+        .o_ts_think_sum {
+            color: var(--ts-prose-dim);
+        }
+    }
+
+    .o_ts_step {
+        margin-bottom: 10px;
+
+        &:last-child {
+            margin-bottom: 0;
+        }
+    }
+
+    .o_ts_step_lbl {
+        margin-bottom: 4px;
+        color: var(--ts-faint);
+        font-size: 10.5px;
+        font-weight: 500;
+        letter-spacing: 0.07em;
+        text-transform: uppercase;
+    }
+
+    .o_ts_step_body {
+        max-height: 18rem;
+        margin: 0;
+        padding: 8px 10px;
+        overflow: auto;
+        border: 1px solid var(--ts-rule);
+        border-radius: 8px;
+        background-color: var(--ts-surface-2);
+        color: var(--ts-prose-dim);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11.5px;
+        line-height: 1.55;
+        // `pre`, not `pre-wrap`: this is a tool's output, and its meaning is
+        // its columns — `kubectl get pods` on a 390px phone wrapped the STATUS
+        // value onto the next line and turned the table into noise. So it
+        // keeps its own line breaks and scrolls sideways instead (the rule the
+        // approved mockup draws). `overflow: auto` already gives the horizontal
+        // axis; `pre` is what stops the wrap that made it unreachable.
+        white-space: pre;
+    }
+
+    .o_ts_step_none {
+        color: var(--ts-faint);
+        font-style: italic;
+    }
+
+    // -- an output-guard notice --------------------------------------------
+
+    .o_ts_guard {
+        display: flex;
+        gap: 8px;
+        align-items: flex-start;
+        margin: 18px 0 0;
+        padding: 9px 12px;
+        border: 1px solid var(--ts-rule);
+        border-left: 3px solid var(--ts-amber);
+        border-radius: 8px;
+        color: var(--ts-prose-dim);
+        font-size: 12.5px;
+        line-height: 1.55;
+
+        &:first-child {
+            margin-top: 0;
+        }
+
+        svg {
+            flex: none;
+            width: 14px;
+            height: 14px;
+            margin-top: 2px;
+            fill: none;
+            stroke: var(--ts-amber);
+            stroke-width: 1.6;
+            stroke-linecap: round;
+            stroke-linejoin: round;
+        }
+    }
+
+    // -- approval, in flow --------------------------------------------------
+
+    // The line is the alert; the card under it is the decision. Both sit in the
+    // conversation at the point the request actually came up, which is what
+    // "in flow" means — not a modal, not a banner pinned to the bottom of the
+    // screen where the request it describes has scrolled out of sight.
+    .o_ts_apv {
+        margin: 26px 0 0;
+    }
+
+    .o_ts_apv_line {
+        display: flex;
+        gap: 9px;
+        align-items: center;
+        color: var(--ts-amber);
+        font-size: 13px;
+        line-height: 1.4;
+    }
+
+    .o_ts_apv_dot {
+        flex: none;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background-color: var(--ts-amber);
+        animation: o_ts_breath 2.2s ease-in-out infinite;
+    }
+
+    .o_ts_apv_line_text {
+        min-width: 0;
+    }
+
+    .o_ts_apv_card {
+        margin-top: 10px;
+        padding: 14px 16px;
+        border: 1px solid var(--ts-rule);
+        border-radius: 14px;
+        background-color: var(--ts-surface);
+    }
+
+    .o_ts_apv_head {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        min-width: 0;
+    }
+
+    .o_ts_apv_head_lbl {
+        flex: none;
+        color: var(--ts-faint);
+        font-size: 10.5px;
+        font-weight: 500;
+        letter-spacing: 0.07em;
+        text-transform: uppercase;
+    }
+
+    .o_ts_apv_tool {
+        overflow: hidden;
+        color: var(--ts-ink);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 13px;
+        font-weight: 500;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+    }
+
+    .o_ts_apv_judge {
+        flex: none;
+        padding: 1px 8px;
+        border-radius: 999px;
+        background-color: var(--ts-surface-2);
+        color: var(--ts-faint);
+        font-size: 10px;
+        font-weight: 600;
+    }
+
+    .o_ts_apv_preview {
+        max-height: 14rem;
+        margin: 10px 0 0;
+        padding: 10px 12px;
+        overflow: auto;
+        border: 1px solid var(--ts-rule);
+        border-radius: 10px;
+        background-color: var(--ts-surface-2);
+        color: var(--ts-prose);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11.5px;
+        line-height: 1.55;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+    }
+
+    .o_ts_apv_preview_none {
+        color: var(--ts-faint);
+        font-family: var(--ts-font);
+        font-style: italic;
+    }
+
+    // Why the preview may be short of its end. Read before the buttons, not
+    // after a failed command.
+    .o_ts_apv_truth {
+        margin-top: 9px;
+        color: var(--ts-faint);
+        font-size: 11.5px;
+        line-height: 1.55;
+    }
+
+    .o_ts_apv_acts {
+        display: flex;
+        gap: 10px;
+        align-items: center;
+        margin-top: 14px;
+    }
+
+    .o_ts_apv_go,
+    .o_ts_apv_no {
+        display: inline-flex;
+        gap: 7px;
+        align-items: center;
+        justify-content: center;
+        min-width: 104px;
+        height: 38px;
+        padding: 0 18px;
+        border-radius: 999px;
+        font: inherit;
+        font-size: 13.5px;
+        font-weight: 600;
+        cursor: pointer;
+
+        &:disabled {
+            opacity: 0.55;
+            cursor: default;
+        }
+    }
+
+    .o_ts_apv_go {
+        border: none;
+        background-color: var(--ts-accent);
+        color: var(--ts-accent-ink);
+    }
+
+    .o_ts_apv_no {
+        border: 1px solid var(--ts-rule-dash);
+        background: transparent;
+        color: var(--ts-prose);
+    }
+
+    .o_ts_apv_sending {
+        color: var(--ts-faint);
+        font-size: 12px;
+    }
+
+    // -- transcripts that are not the whole story ---------------------------
+
+    // "This transcript may be missing turns" — a note attached to the thread,
+    // not a failure of it. Deliberately not an alert: an alert in Odoo's
+    // backend reads as something wrong with the system and demands attention,
+    // and there is nothing to act on here.
+    .o_ts_sync_notice {
+        display: flex;
+        flex: 0 0 auto;
+        gap: 8px;
+        align-items: flex-start;
+        max-height: 40vh;
+        padding: 10px 22px;
         overflow-y: auto;
+        border-bottom: 1px solid var(--ts-rule);
+        border-left: 3px solid var(--ts-prose-dim);
+        background-color: var(--ts-surface);
+        color: var(--ts-prose);
+        font-size: 12.5px;
+        line-height: 1.55;
+        overflow-wrap: anywhere;
+
+        &.o_ts_sync_notice_gone {
+            border-left-color: var(--ts-amber);
+        }
+    }
+
+    // -- the composer -------------------------------------------------------
+
+    .o_ts_composer {
+        flex: 0 0 auto;
+        padding: 12px 20px calc(16px + env(safe-area-inset-bottom));
+    }
+
+    .o_ts_pill {
+        display: flex;
+        gap: 6px;
+        align-items: flex-end;
+        max-width: 700px;
+        min-height: 56px;
+        margin: 0 auto;
+        padding: 6px 8px;
+        border: 1px solid var(--ts-rule);
+        border-radius: 28px;
+        background-color: var(--ts-surface);
+    }
+
+    .o_ts_pill_off {
+        opacity: 0.6;
+    }
+
+    .o_ts_pill_plus {
+        display: grid;
+        flex: none;
+        place-items: center;
+        width: 34px;
+        height: 34px;
+        margin-bottom: 5px;
+        border-radius: 50%;
+        color: var(--ts-prose-dim);
+        cursor: pointer;
+
+        &:hover {
+            background-color: var(--ts-surface-2);
+        }
+
+        svg {
+            width: 19px;
+            height: 19px;
+            stroke: currentColor;
+        }
+
+        // The file input is the picker; the label is what you see.
+        input {
+            display: none;
+        }
+    }
+
+    // A textarea, not an input: Shift+Enter has to be able to insert a line.
+    .o_ts_pill_input {
+        flex: 1;
+        min-width: 0;
+        max-height: 10rem;
+        padding: 10px 0 9px;
+        overflow-y: auto;
+        border: none;
+        outline: none;
+        background: none;
+        color: var(--ts-ink);
+        font: inherit;
+        font-size: 15px;
+        line-height: 1.5;
+        resize: none;
+
+        &::placeholder {
+            color: var(--ts-faint);
+        }
+
+        &:disabled {
+            cursor: default;
+        }
+    }
+
+    .o_ts_pill_send {
+        display: grid;
+        flex: none;
+        place-items: center;
+        width: 40px;
+        height: 40px;
+        margin-bottom: 2px;
+        border: none;
+        border-radius: 50%;
+        background-color: var(--ts-accent);
+        color: var(--ts-accent-ink);
+        cursor: pointer;
+
+        &:disabled {
+            background-color: var(--ts-surface-2);
+            color: var(--ts-faint);
+            cursor: default;
+        }
+
+        svg {
+            width: 17px;
+            height: 17px;
+            stroke: currentColor;
+        }
+
+        i {
+            font-size: 14px;
+        }
+    }
+
+    .o_ts_composer_note {
+        max-width: 700px;
+        margin: 7px auto 0;
+        padding: 0 6px;
+        color: var(--ts-faint);
+        font-size: 11.5px;
+        line-height: 1.5;
+        text-align: center;
+    }
+
+    .o_ts_attachments {
+        flex: 0 0 auto;
+        max-width: 700px;
+        margin: 0 auto;
+        padding: 0 6px 6px;
+        color: var(--ts-faint);
+        font-size: 11.5px;
+    }
+
+    .o_ts_chip_x {
+        margin-left: 2px;
+        cursor: pointer;
+        opacity: 0.5;
+
+        &:hover {
+            opacity: 1;
+        }
+    }
+
+    // -- what the agent touched in Odoo -------------------------------------
+
+    .o_ts_links {
+        flex: 0 0 auto;
+        max-height: 9rem;
+        padding: 8px 22px;
+        overflow-y: auto;
+        border-top: 1px solid var(--ts-rule);
+        color: var(--ts-faint);
+        font-size: 11.5px;
+    }
+
+    .o_ts_links button {
+        padding: 3px 10px;
+        border: 1px solid var(--ts-rule);
+        border-radius: 999px;
+        background: transparent;
+        color: var(--ts-prose);
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+
+        &:hover {
+            background-color: var(--ts-surface);
+        }
+    }
+
+    // -- subagents ----------------------------------------------------------
+
+    .o_ts_children {
+        flex: 0 0 auto;
+        max-height: 14rem;
+        padding: 6px 22px 8px;
+        overflow-y: auto;
+        border-top: 1px solid var(--ts-rule);
+        color: var(--ts-prose-dim);
+        font-size: 12.5px;
+    }
+
+    .o_ts_children_head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 2px 0 4px;
+        color: var(--ts-faint);
+        font-size: 11.5px;
+    }
+
+    .o_ts_children_toggle {
+        border: none;
+        background: none;
+        color: var(--ts-faint);
+        font: inherit;
+        font-size: 11.5px;
+        text-decoration: underline;
+        cursor: pointer;
+    }
+
+    .o_ts_child {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        padding: 4px 0;
+        border-bottom: 1px solid var(--ts-rule);
+
+        &:last-child {
+            border-bottom: 0;
+        }
+    }
+
+    // A finished subagent stays listed — the record of what ran is the point —
+    // but reads as history rather than as something still happening.
+    .o_ts_child_done {
+        opacity: 0.6;
+    }
+
+    .o_ts_child_state {
+        flex: none;
+        padding: 1px 8px;
+        border-radius: 999px;
+        background-color: var(--ts-surface-2);
+        color: var(--ts-faint);
+        font-size: 10px;
+        font-weight: 600;
+    }
+
+    .o_ts_child_name {
+        flex: 1;
+        overflow: hidden;
+        min-width: 0;
+        color: var(--ts-prose);
+        white-space: nowrap;
+        text-overflow: ellipsis;
+    }
+
+    .o_ts_child_activity {
+        color: var(--ts-faint);
+    }
+
+    .o_ts_child_tools {
+        flex: none;
+        color: var(--ts-faint);
+        font-size: 11px;
+    }
+
+    .o_ts_child_open {
+        padding: 2px 10px;
+        border: 1px solid var(--ts-rule);
+        border-radius: 999px;
+        background: transparent;
+        color: var(--ts-prose);
+        font: inherit;
+        font-size: 11.5px;
+        cursor: pointer;
+
+        &:hover {
+            background-color: var(--ts-surface);
+        }
+    }
+
+    // -- empty, loading and error states ------------------------------------
+
+    .o_ts_empty {
+        display: flex;
+        flex: 1 1 auto;
+        flex-direction: column;
+        gap: 8px;
+        align-items: center;
+        justify-content: center;
+        color: var(--ts-faint);
+        font-size: 13.5px;
+
+        svg {
+            width: 26px;
+            height: 26px;
+            fill: none;
+            stroke: var(--ts-faint);
+            stroke-width: 1.5;
+            stroke-linecap: round;
+            stroke-linejoin: round;
+        }
+    }
+
+    .o_ts_banner {
+        margin: 16px 22px;
+        padding: 12px 14px;
+        border: 1px solid var(--ts-rule);
+        border-radius: 12px;
+        background-color: var(--ts-surface);
+        color: var(--ts-prose);
+        font-size: 13px;
+        line-height: 1.55;
+    }
+
+    .o_ts_banner_bad {
+        border-left: 3px solid var(--ts-error);
+    }
+
+    .o_ts_loading {
+        padding: 22px;
+        color: var(--ts-faint);
+        font-size: 13px;
+    }
+
+    // -- the agent cards the rail's new-session form renders ----------------
+
+    .o_ts_agent_card {
+        border: 1px solid var(--ts-rule);
+        border-radius: 12px;
+        background-color: var(--ts-surface);
+        color: var(--ts-prose);
+        font-size: 13px;
+        cursor: pointer;
+
+        &:hover {
+            border-color: var(--ts-rule-dash);
+        }
+    }
+
+    // While an action is in flight, the agent cards must not look clickable —
+    // a second start is a second session, not a no-op.
+    .o_ts_agent_card.o_ts_disabled {
+        pointer-events: none;
+        opacity: 0.6;
     }
 }
 
@@ -1039,165 +1842,176 @@
     > :first-child { margin-top: 0; }
     > :last-child { margin-bottom: 0; }
 
-    p { margin-bottom: .5rem; }
+    p { margin: 0 0 1.15em; }
+    p:last-child { margin-bottom: 0; }
+
+    strong { color: var(--ts-ink); font-weight: 550; }
 
     .o_ts_h {
+        margin: 1.1em 0 0.4em;
+        color: var(--ts-ink);
+        font-size: 1.02em;
         font-weight: 600;
-        margin: .75rem 0 .35rem;
+        line-height: 1.4;
+
         &:first-child { margin-top: 0; }
     }
-    h3.o_ts_h { font-size: 1.05rem; }
-    h4.o_ts_h { font-size: 1rem; }
-    h5.o_ts_h, h6.o_ts_h { font-size: .95rem; }
 
     code {
-        background-color: rgba(0, 0, 0, .06);
-        padding: .1rem .3rem;
-        border-radius: .2rem;
-        font-size: .875em;
+        padding: 0.1em 0.3em;
+        border-radius: 4px;
+        background-color: var(--ts-surface-2);
+        color: var(--ts-prose);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.87em;
     }
 
     pre.o_ts_code {
-        background-color: rgba(0, 0, 0, .06);
-        padding: .5rem .7rem;
-        border-radius: .3rem;
+        margin: 0 0 1.15em;
+        padding: 10px 12px;
         overflow-x: auto;
-        margin-bottom: .5rem;
+        border: 1px solid var(--ts-rule);
+        border-radius: 10px;
+        background-color: var(--ts-surface-2);
 
-        code { background: none; padding: 0; }
+        code {
+            padding: 0;
+            background: none;
+            font-size: 0.82em;
+            line-height: 1.6;
+        }
     }
 
     .o_ts_quote {
-        border-left: 3px solid rgba(0, 0, 0, .15);
-        padding-left: .6rem;
-        margin: .4rem 0;
-        color: var(--bs-secondary-color, #6c757d);
+        margin: 0 0 1.15em;
+        padding-left: 0.9em;
+        border-left: 3px solid var(--ts-rule-dash);
+        color: var(--ts-prose-dim);
     }
 
-    ul, ol { margin-bottom: .5rem; padding-left: 1.25rem; }
-    li { margin-bottom: .15rem; }
+    ul,
+    ol {
+        margin: 0 0 1.15em;
+        padding-left: 1.3em;
+    }
 
-    // Wide agent tables scroll inside the bubble rather than stretching it.
-    .o_ts_table_wrap { overflow-x: auto; margin-bottom: .5rem; }
+    li { margin-bottom: 0.3em; }
+
+    // A wide agent table scrolls inside the column rather than widening it.
+    .o_ts_table_wrap {
+        margin-bottom: 1.15em;
+        overflow-x: auto;
+    }
+
     .o_ts_table {
-        margin-bottom: 0;
-        font-size: .875rem;
-        th { white-space: nowrap; }
-        td { vertical-align: top; }
+        margin: 0;
+        color: var(--ts-prose);
+        font-size: 0.88em;
+
+        th,
+        td {
+            padding: 0.35em 0.6em;
+            border-color: var(--ts-rule);
+        }
+
+        th {
+            color: var(--ts-ink);
+            font-weight: 600;
+            white-space: nowrap;
+        }
     }
 
-    hr { margin: .6rem 0; opacity: .25; }
+    hr {
+        margin: 1.4em 0;
+        border-color: var(--ts-rule);
+        opacity: 1;
+    }
+
+    a {
+        color: var(--ts-ink);
+        text-decoration: underline;
+        text-underline-offset: 2px;
+    }
 }
 
-.o_turnstone_chat {
-    .o_ts_activity {
-        font-style: italic;
-    }
+//  -- end of the conversation ------------------------------------------------
+// ============================================================================
 
-    .o_ts_children {
-        max-height: 14rem;
-        overflow-y: auto;
-        background-color: rgba(0, 0, 0, .02);
-    }
-
-    .o_ts_child {
-        border-bottom: 1px solid rgba(0, 0, 0, .05);
-        &:last-child { border-bottom: 0; }
-    }
-}
+// -- the live screens (a different action; not this ticket's) ---------------
 
 .o_turnstone_live {
     .o_ts_stat {
-        border: 1px solid rgba(0, 0, 0, .08);
-        border-radius: .4rem;
-        padding: .5rem .75rem;
-        background-color: rgba(0, 0, 0, .02);
+        padding: 0.5rem 0.75rem;
+        border: 1px solid rgba(0, 0, 0, 0.08);
+        border-radius: 0.4rem;
+        background-color: rgba(0, 0, 0, 0.02);
 
         &.o_ts_stat_warn { border-color: var(--bs-warning, #ffc107); }
         &.o_ts_stat_bad { border-color: var(--bs-danger, #dc3545); }
     }
     .o_ts_stat_v { font-size: 1.4rem; font-weight: 600; line-height: 1.1; }
-    .o_ts_stat_l { font-size: .75rem; text-transform: uppercase; opacity: .65; }
+    .o_ts_stat_l { font-size: 0.75rem; text-transform: uppercase; opacity: 0.65; }
 
     .o_ts_doing { max-width: 28ch; }
 
-    .o_ts_row_attention { background-color: rgba(255, 193, 7, .12); }
+    .o_ts_row_attention { background-color: rgba(255, 193, 7, 0.12); }
 }
 
-// A finished subagent stays listed — the record of what ran is the point —
-// but reads as history rather than as something still happening.
-.o_turnstone_chat .o_ts_child_done {
-    opacity: .6;
-}
-
-.o_turnstone_chat {
-    .o_ts_tool_head {
-        cursor: pointer;
-        opacity: .7;
-        &:hover { opacity: 1; }
-    }
-    .o_ts_tool_body {
-        white-space: pre-wrap;
-        word-break: break-all;
-        background-color: rgba(0, 0, 0, .05);
-        border-radius: .25rem;
-        padding: .4rem .6rem;
-        margin: .25rem 0 0 1.1rem;
-        max-height: 18rem;
-        overflow: auto;
-        font-size: .78rem;
-    }
-}
-
-// The conversation is the only part that may shrink.
+// -- motion ---------------------------------------------------------------
 //
-// Without this, flex squeezes the panels below the thread — the linked-records
-// strip collapsed to 30px, showing its "Records this agent touched" heading
-// with the chips scrolled out of sight, which reads as a bug rather than as
-// something to scroll.
-.o_turnstone_chat {
-    .o_ts_thread { flex: 1 1 auto; min-height: 0; }
+// `@keyframes o_ts_breath` is defined once, with the rail above: the folded
+// run's live dot and the approval line's dot breathe at exactly the rate the
+// rail's waiting dot does, because it is the same signal.
 
-    .o_ts_children,
-    .o_ts_links,
-    .o_ts_approval,
-    .o_ts_composer,
-    .o_ts_header { flex: 0 0 auto; }
-
-    .o_ts_links { max-height: 9rem; }
+@media (prefers-reduced-motion: reduce) {
+    .o_turnstone_chat .o_ts_apv_dot,
+    .o_turnstone_chat .o_ts_think_live .o_ts_think_dot {
+        animation: none;
+        opacity: 1;
+    }
 }
 
-.o_turnstone_chat .o_ts_back {
-    font-size: .78rem;
-    line-height: 1.1;
-    text-decoration: none;
-    opacity: .75;
-    &:hover { opacity: 1; text-decoration: underline; }
-}
+// -- the phone -------------------------------------------------------------
+//
+// The mockup draws 390px as a real layout rather than a squeeze: the measure
+// loses its side padding, the header keeps the name and drops the meta line,
+// and the composer sits closer to the safe area.
 
-.o_turnstone_chat {
-    .o_ts_agent_card {
-        cursor: pointer;
-        border: 1px solid rgba(0, 0, 0, .1);
-        border-radius: .35rem;
-        &:hover {
-            border-color: var(--bs-primary, #714b67);
-            background-color: rgba(0, 0, 0, .02);
+@media (max-width: 760px) {
+    .o_turnstone_chat {
+        .o_ts_header {
+            gap: 10px;
+            padding: 10px 14px;
+        }
+
+        .o_ts_head_meta {
+            display: none;
+        }
+
+        .o_ts_measure {
+            max-width: 100%;
+            padding: 20px 18px 8px;
+        }
+
+        .o_ts_composer {
+            padding: 10px 12px calc(12px + env(safe-area-inset-bottom));
+        }
+
+        .o_ts_children,
+        .o_ts_links,
+        .o_ts_sync_notice {
+            padding-right: 14px;
+            padding-left: 14px;
+        }
+
+        .o_ts_apv_acts {
+            flex-wrap: wrap;
+        }
+
+        .o_ts_apv_go,
+        .o_ts_apv_no {
+            flex: 1;
+            min-width: 0;
         }
     }
-
-    .o_ts_attachments { flex: 0 0 auto; }
-
-    .o_ts_chip_x {
-        cursor: pointer;
-        opacity: .5;
-        &:hover { opacity: 1; }
-    }
-}
-
-// While an action is in flight, the agent cards must not look clickable —
-// a second start is a second session, not a no-op.
-.o_turnstone_chat .o_ts_agent_card.o_ts_disabled {
-    pointer-events: none;
-    opacity: .6;
 }
