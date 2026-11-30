@@ -5,6 +5,7 @@ from . import test_automation_worker
 from . import test_common
 from . import test_conversation_design
 from . import test_message_render
+from . import test_phone_layout
 from . import test_queue_drain
 from . import test_send_idempotency
 from . import test_session_create

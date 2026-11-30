@@ -2034,12 +2034,26 @@
 @media (max-width: 760px) {
     .o_turnstone_chat {
         .o_ts_header {
-            gap: 10px;
-            padding: 10px 14px;
+            gap: 9px;
+            padding: 10px 12px;
         }
 
         .o_ts_head_meta {
             display: none;
+        }
+
+        // A conversation name at 390px has ~180px next to the back control,
+        // the glyph and the session actions, and `nowrap` + ellipsis cut
+        // "Kafka lag on fulfilment consumers" to "Kafka lag on fulfil…" — the
+        // half of the title that tells two chats apart. Two lines fit and are
+        // still one glance, so on a phone the name wraps instead of truncating.
+        .o_ts_head_name {
+            display: -webkit-box;
+            overflow: hidden;
+            white-space: normal;
+            -webkit-box-orient: vertical;
+            -webkit-line-clamp: 2;
+            line-clamp: 2;
         }
 
         // The phone's back control to the list. Above the breakpoint both

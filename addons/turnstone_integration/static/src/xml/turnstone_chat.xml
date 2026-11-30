@@ -3,7 +3,7 @@
 
 <t t-name="turnstone_integration.TurnstoneChat">
     <!-- One root class says which of the two panes a phone is showing
-         (`o_ts_conv_open` / `o_ts_conv_closed`, see `phonePaneClass`). Above the
+         (`o_ts_conv_open` / `o_ts_conv_list`, see `phonePaneClass`). Above the
          phone breakpoint neither class does anything: both panes are side by
          side there, exactly as they were. Component state rather than a
          checkbox or `:target` because the session is polled every ~2s and a
@@ -437,8 +437,12 @@
             </div>
         </t>
 
-        <!-- Conversation -->
-        <section class="o_ts_main d-flex flex-column flex-grow-1">
+        <!-- Conversation. No `d-flex`/`flex-column` utilities on this element:
+             the stylesheet's `.o_ts_main` already declares both, and Bootstrap's
+             `.d-flex` is `display: flex !important` — which would out-rank the
+             phone block's `display: none` and leave this pane laid out beside
+             the rail at width 0, which is exactly the bug OTI-5875 fixes. -->
+        <section class="o_ts_main">
 
             <div t-if="state.loading" class="o_ts_loading">Loading…</div>
 
