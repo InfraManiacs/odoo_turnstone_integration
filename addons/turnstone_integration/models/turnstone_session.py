@@ -1408,6 +1408,61 @@ class TurnstoneSession(models.Model):
 
     # -- serialisation for the chat sidebar --------------------------------
 
+    @api.model
+    def _connection_health(self, connection_ids):
+        """The stored health of ``connection_ids``, in ONE query.
+
+        A truthful "Connected" (OTI-5869). `design/chat-inventory.md` item 4 is
+        explicit that `session.state` — `draft`/`idle`/`thinking`/`closed`, which
+        is Turnstone's **workstream** state — must never be read as connectivity:
+        an idle session on an unreachable server and an idle session on a healthy
+        one carry the same `state`. The only thing in this module that knows
+        whether a server answers is `turnstone.connection.status_ok`/`status`,
+        written by `action_test_connection()`.
+
+        So this reads those two columns and nothing else. It does not ping, probe
+        or call out: a per-session live check would be a network round trip per
+        row on a poll that runs every two seconds, and it would answer a question
+        nobody asked — whether *this workstream* is alive — rather than the one
+        the row draws, which is whether Odoo can reach the server it is on.
+
+        Batched the way the message count and the caller's preference are: one
+        `search_read` for the page's **distinct** connections, never one per row.
+        `active_test=False` because a session of an archived connection is still
+        listed (`_session_list()` has no active filter), and its row must report
+        what was last stored rather than "unknown" merely because the server was
+        taken out of the picker.
+
+        Returns ``{connection_id: {"status_ok": bool, "status": str}}``. An id
+        with no row is absent and the caller treats it as "nothing known".
+
+        **What the answer means, exactly.** `status_ok` is true only when the last
+        stored check succeeded, so it is false both for a server that failed and
+        for one never tested — the two are told apart by `status`, which is empty
+        in the second case. A client that must not fake "Connected" therefore has
+        three states to draw: `status_ok` → connected; not `status_ok` with a
+        message → not connected, and the message says why; not `status_ok` with
+        no message → nothing is known, so say nothing.
+        """
+        ids = [int(connection_id) for connection_id in connection_ids if connection_id]
+        if not ids:
+            return {}
+        rows = (
+            self.env["turnstone.connection"]
+            .sudo()
+            .with_context(active_test=False)
+            .search_read([("id", "in", ids)], ["status_ok", "status"])
+        )
+        return {
+            row["id"]: {
+                "status_ok": bool(row["status_ok"]),
+                # `status` is a translated message, `False` when nothing has been
+                # stored. Normalised to `""` so every caller has one absent case.
+                "status": row["status"] or "",
+            }
+            for row in rows
+        }
+
     def _list_payload(self):
         """Sidebar rows for every session in `self`, in recordset order.
 
@@ -1438,6 +1493,12 @@ class TurnstoneSession(models.Model):
         derived per row. Deriving it — "the latest user turn of this session" —
         would be one query per row on every two-second poll, which is the exact
         N+1 the count above exists to avoid.
+
+        The **connection's** health (OTI-5869) is the one thing on a row that does
+        not live on the session, so it is resolved by `_connection_health()` for
+        the page's distinct connections in a single `search_read` — a page of 60
+        rows on three servers costs three connection rows read once, not 60
+        lookups. It is a *stored* value, never a probe: see that method.
         """
         if not self:
             return []
@@ -1446,6 +1507,10 @@ class TurnstoneSession(models.Model):
         )
         counts = {session.id: count for session, count in data}
         prefs = self.env["turnstone.session.preference"]._own_by_session(self.ids)
+        # `self.connection_id.ids` reads the many2one column for the whole page in
+        # one query (the ORM prefetches it), so this is the page's distinct set of
+        # servers, not a read per row.
+        healths = self._connection_health(self.connection_id.ids)
         return [
             # An explicit `{}` for a row that has no preference, not `None`:
             # only `_UNRESOLVED` means "look this one up yourself". That is what
@@ -1453,11 +1518,15 @@ class TurnstoneSession(models.Model):
             # passing `None` here made a page of eight plain rows issue 12
             # queries against 5 for eight arranged ones, which is the N+1 this
             # method exists to avoid, hiding on the rows with nothing to say.
-            rec._as_list_item(counts.get(rec.id, 0), prefs.get(rec.id) or {})
+            rec._as_list_item(
+                counts.get(rec.id, 0),
+                prefs.get(rec.id) or {},
+                healths.get(rec.connection_id.id) or {},
+            )
             for rec in self
         ]
 
-    def _as_list_item(self, message_count=0, preference=_UNRESOLVED):
+    def _as_list_item(self, message_count=0, preference=_UNRESOLVED, health=None):
         """One sidebar row. Deliberately cheaper than `_as_dict()`: no
         transcript, no subagents, no linked records.
 
@@ -1465,6 +1534,21 @@ class TurnstoneSession(models.Model):
         `turnstone.session.preference._own_by_session()` returns for one id.
         `_list_payload()` resolves it for the whole page in one query and hands
         it down, which is why the row can carry these four keys without an N+1.
+
+        `health` is this session's **connection's** stored health — the shape
+        `_connection_health()` returns for one connection id — and it is what
+        `connection_status_ok`/`connection_status` are read from. Batched by
+        `_list_payload()` for the page's distinct connections; left as `None`
+        (a direct call, a test) it is looked up for this one session, the same
+        bargain `preference` makes and for the same reason: a caller outside the
+        page path gets the truth rather than a plausible-looking "not
+        connected". `{}` means "nothing is known about this connection", which
+        is a real answer and must not send this method looking.
+
+        The health is NOT `state`. `state` is Turnstone's workstream state and
+        the inventory forbids reading it as connectivity (`session.state` is
+        `idle` both when the server is up and when it is unreachable); the two
+        are deliberately separate keys so a client cannot conflate them.
 
         Left as `_UNRESOLVED` (a direct call, a test), it is looked up for this
         one session so a caller outside the page path still gets the truth
@@ -1487,6 +1571,10 @@ class TurnstoneSession(models.Model):
         # Anything explicitly supplied is taken at its word, including `None`
         # and `{}` from a caller that means "this row has no preference".
         preference = preference or {}
+        if health is None:
+            health = self._connection_health([rec.connection_id.id]).get(
+                rec.connection_id.id
+            ) or {}
         return {
             "id": rec.id,
             # `name` is the title: Turnstone's own title once it has one, the
@@ -1511,6 +1599,15 @@ class TurnstoneSession(models.Model):
             "preview": rec.preview or None,
             "connection_id": rec.connection_id.id or None,
             "connection_name": rec.connection_id.name,
+            # Whether Odoo can reach the server this chat lives on, from the
+            # connection row the last test wrote (OTI-5869) — never from
+            # `state`, which says what the workstream is doing, not whether
+            # anything answers. `False` covers both "the last test failed" and
+            # "no test yet"; `connection_status` is the sentence that tells them
+            # apart, and it is empty in the second case so a client can say
+            # nothing rather than invent a state.
+            "connection_status_ok": bool(health.get("status_ok")),
+            "connection_status": health.get("status") or "",
             # The caller's own arrangement of this chat. Never the owner's, and
             # never a shared value: see `_list_payload()` and
             # `turnstone.session.preference._own_by_session()`.
@@ -1545,6 +1642,11 @@ class TurnstoneSession(models.Model):
             pending = json.loads(rec.pending_approval_json or "[]")
         except ValueError:
             pending = []
+        # One session, so one connection: no page to batch here, which is why
+        # `_as_dict()` takes no `health` argument — it asks for its own.
+        health = self._connection_health([rec.connection_id.id]).get(
+            rec.connection_id.id
+        ) or {}
         return {
             "id": rec.id,
             "ws_id": rec.ws_id or None,
@@ -1555,6 +1657,11 @@ class TurnstoneSession(models.Model):
             "model": rec.model_alias or None,
             "connection_id": rec.connection_id.id,
             "connection_name": rec.connection_id.name,
+            # The connection's stored health, resolved for this one session. The
+            # conversation header draws the same three states the row does, and
+            # from the same columns: see `_connection_health()`. Never `state`.
+            "connection_status_ok": bool(health.get("status_ok")),
+            "connection_status": health.get("status") or "",
             "node_id": rec.node_id or None,
             "kind": rec.kind,
             "parent_ws_id": rec.parent_ws_id or None,
