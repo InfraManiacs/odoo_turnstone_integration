@@ -5,183 +5,430 @@
     <div class="o_turnstone_chat d-flex h-100">
 
         <!-- Sessions -->
-        <aside class="o_ts_sidebar d-flex flex-column border-end">
-            <div class="o_ts_sidebar_head d-flex align-items-center justify-content-between p-2 border-bottom">
-                <span class="fw-bold">Sessions</span>
-                <button class="btn btn-sm btn-primary" t-on-click="() => this.toggleNewForm()"
-                        title="Start a new session">
-                    <i class="fa fa-plus"/>
-                </button>
+        <!-- ============================================================
+             The session rail — OTI-5873, built to artifact 226 v4.
+             Every element here is one `design/chat-inventory.md` classes
+             as exists or derivable; anything that needs a field the server
+             does not send yet is either absent (no placeholder) or visibly
+             disabled with the reason. No colour lives in this file.
+             ============================================================ -->
+        <aside class="o_ts_rail" aria-label="Your conversations">
+
+            <div class="o_ts_rail_head">
+                <div class="o_ts_rail_top">
+                    <h1 class="o_ts_rail_title">Your conversations</h1>
+                    <button type="button" class="o_ts_rail_new"
+                            t-att-class="{ 'o_ts_rail_new_open': state.showNewForm }"
+                            t-on-click="() => this.toggleNewForm()">
+                        <t t-if="state.showNewForm">Close</t>
+                        <t t-else="">+ New chat</t>
+                    </button>
+                </div>
+
+                <!-- The filter is honest about its reach: it matches the fields
+                     already on the row (title, agent, skill). Words *inside*
+                     a conversation need transcript search, which is backend
+                     work the inventory ranks last. -->
+                <div class="o_ts_rail_filter">
+                    <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                        <circle cx="11" cy="11" r="7"/>
+                        <path d="m20 20-3.5-3.5"/>
+                    </svg>
+                    <input type="search" t-model="rail.filter"
+                           placeholder="Filter by name, agent or skill"
+                           aria-label="Filter conversations by name, agent or skill"/>
+                </div>
+                <div class="o_ts_rail_filter_note">
+                    Titles only — searching inside conversations needs transcript search (backend).
+                </div>
             </div>
 
-            <div t-if="state.showNewForm" class="o_ts_new_form p-2 border-bottom">
+            <!-- New session: the form the rail already had (saved agent, custom
+                 build, attach to work running outside Odoo). Restyled into the
+                 rail rather than removed: it is real, shipped capability. -->
+            <div t-if="state.showNewForm" class="o_ts_rail_newform">
 
-                <ul class="nav nav-pills nav-fill mb-2 small" t-if="state.agents.length">
-                    <li class="nav-item">
-                        <a class="nav-link py-1" href="#"
-                           t-att-class="{ active: state.mode === 'agent' }"
-                           t-on-click.prevent="() => state.mode = 'agent'">Agent</a>
+                <ul class="o_ts_rail_modes" t-if="state.agents.length">
+                    <li>
+                        <button type="button" class="o_ts_rail_mode"
+                                t-att-class="{ 'o_ts_rail_mode_on': state.mode === 'agent' }"
+                                t-on-click="() => state.mode = 'agent'">Agent</button>
                     </li>
-                    <li class="nav-item">
-                        <a class="nav-link py-1" href="#"
-                           t-att-class="{ active: state.mode === 'custom' }"
-                           t-on-click.prevent="() => state.mode = 'custom'">Custom</a>
+                    <li>
+                        <button type="button" class="o_ts_rail_mode"
+                                t-att-class="{ 'o_ts_rail_mode_on': state.mode === 'custom' }"
+                                t-on-click="() => state.mode = 'custom'">Custom</button>
                     </li>
                 </ul>
 
                 <!-- Saved configurations. One click, and the kind/skill pairing
                      is already known to be valid. -->
                 <div t-if="state.mode === 'agent'">
-                    <div t-if="!state.agents.length" class="text-muted small">
+                    <div t-if="!state.agents.length" class="o_ts_rail_muted">
                         No agents are configured for you yet.
                     </div>
                     <div t-foreach="state.agents" t-as="a" t-key="a.id"
-                         class="o_ts_agent_card p-2 mb-1"
-                         t-att-class="{ o_ts_disabled: state.busy }"
+                         class="o_ts_rail_agent"
+                         t-att-class="{ o_ts_rail_agent_busy: state.busy }"
                          t-on-click="() => this.startAgent(a)">
-                        <div class="d-flex align-items-center justify-content-between">
-                            <span class="fw-bold text-truncate">
+                        <div class="o_ts_rail_agent_top">
+                            <span class="o_ts_rail_agent_name">
                                 <i t-if="state.busy === 'agent:' + a.id"
-                                   class="fa fa-circle-o-notch fa-spin me-1"/>
+                                   class="fa fa-circle-o-notch fa-spin"/>
                                 <t t-out="a.name"/>
                             </span>
-                            <span t-if="a.kind === 'coordinator'"
-                                  class="badge text-bg-info ms-1">coord</span>
+                            <span t-if="a.kind === 'coordinator'" class="o_ts_rail_pill">coord</span>
                         </div>
-                        <div t-if="a.description" class="small text-muted" t-out="a.description"/>
-                        <div class="small text-muted d-flex flex-wrap gap-2 mt-1">
-                            <span t-if="a.skill"><i class="fa fa-wrench me-1"/><t t-out="a.skill"/></span>
-                            <span t-if="a.persona"><i class="fa fa-user me-1"/><t t-out="a.persona"/></span>
-                            <span t-if="a.model"><i class="fa fa-microchip me-1"/><t t-out="a.model"/></span>
-                            <span t-if="a.supports_attachments"><i class="fa fa-paperclip me-1"/>files</span>
+                        <div t-if="a.description" class="o_ts_rail_muted" t-out="a.description"/>
+                        <div class="o_ts_rail_agent_facts">
+                            <span t-if="a.skill"><i class="fa fa-wrench"/><t t-out="a.skill"/></span>
+                            <span t-if="a.persona"><i class="fa fa-user"/><t t-out="a.persona"/></span>
+                            <span t-if="a.model"><i class="fa fa-microchip"/><t t-out="a.model"/></span>
+                            <span t-if="a.supports_attachments"><i class="fa fa-paperclip"/>files</span>
                         </div>
                     </div>
                 </div>
 
                 <div t-if="state.mode === 'custom'">
-                <div class="mb-2" t-if="state.connections.length > 1">
-                    <label class="form-label small mb-1">Server</label>
-                    <select class="form-select form-select-sm"
-                            t-model.number="state.newSession.connection_id">
-                        <option t-foreach="state.connections" t-as="c" t-key="c.id"
-                                t-att-value="c.id" t-out="c.name"/>
-                    </select>
-                </div>
-                <div class="mb-2">
-                    <label class="form-label small mb-1">Name</label>
-                    <input type="text" class="form-control form-control-sm"
-                           placeholder="Optional" t-model="state.newSession.name"/>
-                </div>
-                <div class="mb-2" t-if="state.catalog.skills.length">
-                    <label class="form-label small mb-1">Skill</label>
-                    <select class="form-select form-select-sm" t-model="state.newSession.skill"
-                            t-on-change="() => this.onSkillChange()">
-                        <option value="">Server default</option>
-                        <option t-foreach="this.skillChoices" t-as="s" t-key="s.name"
-                                t-att-value="s.name" t-att-title="s.description"
-                                t-out="s.name"/>
-                    </select>
-                </div>
-
-                <!-- Choosing this wrong fails quietly: an interactive session
-                     asked to fan out has no spawn_* tools, so it explains that
-                     it cannot delegate and does the work itself instead. -->
-                <div class="mb-2">
-                    <label class="form-label small mb-1">Type</label>
-                    <select class="form-select form-select-sm" t-model="state.newSession.kind"
-                            t-on-change="() => this.onKindChange()">
-                        <option value="interactive">Interactive — one agent does the work</option>
-                        <option value="coordinator">Coordinator — delegates to subagents</option>
-                    </select>
-                    <div class="form-text small" t-if="state.newSession.kind === 'coordinator'">
-                        Spawns child sessions and synthesises their results. The
-                        coordinator itself has no cluster or Odoo tools — its children do.
+                    <div class="o_ts_rail_field" t-if="state.connections.length > 1">
+                        <label>Server</label>
+                        <select class="o_ts_rail_input" t-model.number="state.newSession.connection_id">
+                            <option t-foreach="state.connections" t-as="c" t-key="c.id"
+                                    t-att-value="c.id" t-out="c.name"/>
+                        </select>
                     </div>
-                    <div class="form-text small" t-else="">
-                        The usual choice. Pick Coordinator only for fan-out work.
+                    <div class="o_ts_rail_field">
+                        <label>Name</label>
+                        <input type="text" class="o_ts_rail_input" placeholder="Optional"
+                               t-model="state.newSession.name"/>
                     </div>
-                </div>
-                <div class="mb-2" t-if="state.catalog.personas.length">
-                    <label class="form-label small mb-1">Persona</label>
-                    <select class="form-select form-select-sm" t-model="state.newSession.persona">
-                        <option value="">Default</option>
-                        <option t-foreach="this.personaChoices" t-as="p" t-key="p.name"
-                                t-att-value="p.name" t-att-title="p.description"
-                                t-out="p.display_name"/>
-                    </select>
-                </div>
-                <div class="mb-2">
-                    <label class="form-label small mb-1">Model</label>
-                    <input type="text" class="form-control form-control-sm" list="o_ts_models"
-                           placeholder="node default" t-model="state.newSession.model"
-                           t-att-disabled="state.newSession.kind === 'coordinator'"/>
-                    <datalist id="o_ts_models">
-                        <option t-foreach="state.catalog.models" t-as="m" t-key="m" t-att-value="m"/>
-                    </datalist>
-                    <div class="form-text small" t-if="state.newSession.kind === 'coordinator'">
-                        Coordinators always run on the node default — the console create
-                        endpoint takes no model.
+                    <div class="o_ts_rail_field" t-if="state.catalog.skills.length">
+                        <label>Skill</label>
+                        <select class="o_ts_rail_input" t-model="state.newSession.skill"
+                                t-on-change="() => this.onSkillChange()">
+                            <option value="">Server default</option>
+                            <option t-foreach="this.skillChoices" t-as="s" t-key="s.name"
+                                    t-att-value="s.name" t-att-title="s.description"
+                                    t-out="s.name"/>
+                        </select>
                     </div>
-                </div>
-
-                <button class="btn btn-sm btn-primary w-100" t-on-click="() => this.createSession()">
-                    Start
-                </button>
+                    <!-- Choosing this wrong fails quietly: an interactive session
+                         asked to fan out has no spawn_* tools, so it explains
+                         that it cannot delegate and does the work itself. -->
+                    <div class="o_ts_rail_field">
+                        <label>Type</label>
+                        <select class="o_ts_rail_input" t-model="state.newSession.kind"
+                                t-on-change="() => this.onKindChange()">
+                            <option value="interactive">Interactive — one agent does the work</option>
+                            <option value="coordinator">Coordinator — delegates to subagents</option>
+                        </select>
+                        <div class="o_ts_rail_hint" t-if="state.newSession.kind === 'coordinator'">
+                            Spawns child sessions and synthesises their results. The
+                            coordinator has no cluster or Odoo tools — its children do.
+                        </div>
+                        <div class="o_ts_rail_hint" t-else="">
+                            The usual choice. Pick Coordinator only for fan-out work.
+                        </div>
+                    </div>
+                    <div class="o_ts_rail_field" t-if="state.catalog.personas.length">
+                        <label>Persona</label>
+                        <select class="o_ts_rail_input" t-model="state.newSession.persona">
+                            <option value="">Default</option>
+                            <option t-foreach="this.personaChoices" t-as="p" t-key="p.name"
+                                    t-att-value="p.name" t-att-title="p.description"
+                                    t-out="p.display_name"/>
+                        </select>
+                    </div>
+                    <div class="o_ts_rail_field">
+                        <label>Model</label>
+                        <input type="text" class="o_ts_rail_input" list="o_ts_models"
+                               placeholder="node default" t-model="state.newSession.model"
+                               t-att-disabled="state.newSession.kind === 'coordinator'"/>
+                        <datalist id="o_ts_models">
+                            <option t-foreach="state.catalog.models" t-as="m" t-key="m" t-att-value="m"/>
+                        </datalist>
+                        <div class="o_ts_rail_hint" t-if="state.newSession.kind === 'coordinator'">
+                            Coordinators always run on the node default — the console
+                            create endpoint takes no model.
+                        </div>
+                    </div>
+                    <button type="button" class="o_ts_rail_primary"
+                            t-on-click="() => this.createSession()">Start</button>
                 </div>
 
                 <!-- Joining work that already exists in Turnstone: a scheduled
                      run, or anything started outside Odoo. -->
-                <div class="mt-3 pt-2 border-top">
-                    <label class="form-label small mb-1">Attach to a running job</label>
-                    <div class="input-group input-group-sm">
-                        <input type="text" class="form-control" placeholder="workstream id"
+                <div class="o_ts_rail_adopt">
+                    <label>Attach to a running job</label>
+                    <div class="o_ts_rail_adoptrow">
+                        <input type="text" class="o_ts_rail_input" placeholder="workstream id"
                                t-model="state.adoptWsId"/>
-                        <button class="btn btn-outline-secondary"
+                        <button type="button" class="o_ts_rail_secondary"
                                 t-att-disabled="!state.adoptWsId.trim()"
                                 t-on-click="() => this.adopt()">Attach</button>
                     </div>
-                    <div t-if="state.isManager" class="form-text small">
+                    <div t-if="state.isManager" class="o_ts_rail_hint">
                         Find ids under Turnstone → Live Activity.
                     </div>
                 </div>
             </div>
 
-            <div class="o_ts_session_list flex-grow-1 overflow-auto">
-                <div t-if="!state.sessions.length" class="text-muted small p-3">
-                    No sessions yet.
+            <div class="o_ts_rail_body">
+
+                <div t-if="state.loading and !state.sessions.length" class="o_ts_rail_muted o_ts_rail_pad">
+                    Loading your conversations…
                 </div>
-                <div t-foreach="this.sessionTree" t-as="s" t-key="s.id"
-                     class="o_ts_session_item p-2 border-bottom"
-                     t-att-class="{ 'o_ts_active': state.session and state.session.id === s.id }"
-                     t-att-style="s.depth ? 'padding-left:' + (8 + s.depth * 14) + 'px' : ''"
-                     t-on-click="() => this.pickSession(s.id)">
-                    <div class="d-flex align-items-center justify-content-between">
-                        <span class="text-truncate">
-                            <i t-if="s.depth" class="fa fa-level-up fa-rotate-90 text-muted me-1"
-                               title="Subagent"/>
-                            <t t-out="s.name"/>
-                        </span>
-                        <span t-if="s.has_pending_approval" class="badge text-bg-warning ms-1"
-                              title="Waiting for your approval">!</span>
-                    </div>
-                    <div class="small text-muted d-flex gap-2">
-                        <span t-out="this.stateLabel(s.state)"/>
-                        <span t-if="s.kind === 'coordinator'" class="badge text-bg-light">coord</span>
-                        <span t-if="s.skill" class="text-truncate" t-out="s.skill"/>
-                        <!-- How much conversation the row holds. Two sessions of
-                             one agent share a name, so this is what tells a
-                             never-started draft (0) from a chat with a day of
-                             work in it. Omitted at 0 rather than shown as
-                             "0 messages": a draft's count is the absence of
-                             history, not a fact worth a badge. -->
-                        <span t-if="s.message_count" class="ms-auto text-nowrap"
-                              t-att-title="s.message_count + ' messages'">
-                            <t t-out="s.message_count"/> msg
-                        </span>
-                    </div>
+
+                <!-- Nothing matches the filter — different from having no
+                     conversations at all, and the way out is the field. -->
+                <div t-elif="this.railFilteredEmpty" class="o_ts_rail_empty">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <circle cx="11" cy="11" r="7"/>
+                        <path d="m20 20-3.5-3.5"/>
+                    </svg>
+                    <h2 t-out="this.railNoMatchLabel"/>
+                    <p>The filter looks at titles, agent names and skills of the
+                       conversations in this list — not inside them.</p>
                 </div>
+
+                <div t-elif="this.railEmpty" class="o_ts_rail_empty">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/>
+                        <path d="M9 11h.01M12.5 11h.01M16 11h.01"/>
+                    </svg>
+                    <h2>No conversations yet</h2>
+                    <p>Pick an agent and start a chat. Once you have a few, you can
+                       rename them, pin the important ones, and file them into groups.</p>
+                    <button type="button" class="o_ts_rail_primary"
+                            t-on-click="() => this.toggleNewForm()">New chat</button>
+                </div>
+
+                <t t-else="">
+                    <t t-foreach="this.railGroups" t-as="group" t-key="group.key">
+                        <div class="o_ts_rail_group">
+                            <div class="o_ts_rail_group_label">
+                                <span class="o_ts_rail_group_name" t-out="group.label"/>
+                                <span class="o_ts_rail_count" t-out="group.rows.length"/>
+                                <span t-if="group.note" class="o_ts_rail_tag" t-out="group.note"/>
+                            </div>
+
+                            <t t-foreach="group.rows" t-as="row" t-key="row.id">
+                                <!-- The row is a list item, not a button: a
+                                     button cannot contain the kebab button, and
+                                     a control nested in a control is one of the
+                                     few ARIA mistakes with no workaround. The
+                                     action itself is the named button below. -->
+                                <div class="o_ts_rail_row"
+                                     t-att-class="{
+                                         'o_ts_rail_row_on': state.session and state.session.id === row.id,
+                                         'o_ts_rail_row_closed': row.state === 'closed',
+                                         'o_ts_rail_row_child': row.depth,
+                                     }"
+                                     t-att-data-session-id="row.id"
+                                     t-on-click="() => this.openRailRow(row)">
+
+                                    <!-- The letter, not an avatar: there is no
+                                         per-agent colour in the list payload,
+                                         and a fake one is decoration pretending
+                                         to be data. -->
+                                    <span class="o_ts_rail_glyph" aria-hidden="true">
+                                        <t t-out="this.glyphFor(row)"/>
+                                        <!-- Amber only for an approval that is
+                                             actually waiting; nothing is drawn
+                                             for "connected", because no field
+                                             backs it (inventory: do not fake). -->
+                                        <span t-if="row.has_pending_approval" class="o_ts_rail_dot"/>
+                                    </span>
+
+                                    <div class="o_ts_rail_mid">
+                                        <div class="o_ts_rail_l1">
+                                            <i t-if="row.depth" class="fa fa-level-up fa-rotate-90 o_ts_rail_sub"
+                                               title="Subagent"/>
+                                            <span class="o_ts_rail_name" t-out="row.name"/>
+                                            <span t-if="row.favourite" class="o_ts_rail_star"
+                                                  title="Favourite">★</span>
+                                        </div>
+
+                                        <!-- Absent until the preview field
+                                             exists. A stand-in would be a claim
+                                             about a conversation nothing read. -->
+                                        <div t-if="this.previewFor(row)" class="o_ts_rail_preview"
+                                             t-out="this.previewFor(row)"/>
+
+                                        <div class="o_ts_rail_meta">
+                                            <span t-if="row.state === 'closed'" class="o_ts_rail_pill">Closed</span>
+                                            <span t-if="row.agent_name" t-out="row.agent_name"/>
+                                            <span t-if="row.agent_name and row.message_count"
+                                                  class="o_ts_rail_sep" aria-hidden="true">·</span>
+                                            <span t-if="row.message_count" t-out="this.countLabel(row)"/>
+                                        </div>
+
+                                        <div t-if="row.has_pending_approval" class="o_ts_rail_waiting">
+                                            <span class="o_ts_rail_waitdot" aria-hidden="true"/>
+                                            <span>Waiting for your go-ahead</span>
+                                        </div>
+                                    </div>
+
+                                    <!-- Time and kebab share the right-hand
+                                         column, so the menu button never sits
+                                         on top of the timestamp. -->
+                                    <div class="o_ts_rail_end">
+                                        <span class="o_ts_rail_time" t-out="this.timeFor(row)"/>
+                                        <button type="button" class="o_ts_rail_kebab"
+                                                t-att-aria-label="'Actions for ' + row.name"
+                                                t-att-aria-expanded="rail.sheetId === row.id ? 'true' : 'false'"
+                                                t-on-click.stop="() => this.openRowSheet(row)">···</button>
+                                    </div>
+
+                                    <!-- The whole row opens the chat, but the
+                                         keyboard control is one real button
+                                         without a nested one inside it. -->
+                                    <button type="button" class="o_ts_rail_open"
+                                            t-att-aria-current="state.session and state.session.id === row.id ? 'true' : null"
+                                            t-on-click.stop="() => this.openRailRow(row)">
+                                        <span class="o_ts_visually_hidden">
+                                            Open <t t-out="row.name"/>
+                                        </span>
+                                    </button>
+                                </div>
+                            </t>
+                        </div>
+                    </t>
+
+                    <!-- The listing is a window, not a corpus: the controller
+                         sends 60 open + 20 closed and has no offset. Saying so
+                         is cheaper than a scrollbar that quietly lies. -->
+                    <div class="o_ts_rail_window">
+                        <b>Showing your 60 most recent open conversations and 20 most recent closed ones</b>
+                        — that is all the server sends today.
+                        Older conversations live in
+                        <a href="#" role="button"
+                           t-on-click.prevent="() => this.openSessionsApp()">Turnstone → Sessions</a>,
+                        which already has filters (Waiting for approval, Open, Touched Odoo records)
+                        and group-bys (Owner, Agent, Skill, Status).
+                    </div>
+                </t>
             </div>
         </aside>
+
+        <!-- ============================================================
+             The row sheet: the kebab's menu. A bottom sheet on both phone
+             and desktop, as the mockup draws it, so the row's actions are
+             in one place rather than behind a hover-only desktop menu.
+             An action whose backing field is not in the payload yet is
+             disabled WITH its reason — never a button that does nothing.
+             ============================================================ -->
+        <t t-if="this.sheetRow">
+            <div class="o_ts_sheet_scrim" t-on-click="() => this.closeRowSheet()"/>
+            <div class="o_ts_sheet" role="dialog" aria-modal="true"
+                 aria-label="Conversation actions">
+                <div class="o_ts_sheet_grab" aria-hidden="true"/>
+                <h3 class="o_ts_sheet_title" t-out="this.sheetRow.name"/>
+
+                <!-- Rename: the one organising action that works today. The
+                     name is writable, and sync only overwrites it while it is
+                     still "New session", so a rename survives every poll. -->
+                <div t-if="!rail.renaming" class="o_ts_sheet_opt o_ts_sheet_rename"
+                     role="button" tabindex="0"
+                     t-on-click="() => this.startRename()">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M4 20h4l10-10a2.8 2.8 0 0 0-4-4L4 16z"/>
+                    </svg>
+                    <span class="o_ts_sheet_lbl">Rename — your title survives sync</span>
+                </div>
+                <div t-else="" class="o_ts_sheet_renamebox">
+                    <input type="text" class="o_ts_rail_input" t-model="rail.renameDraft"
+                           t-ref="renameInput"
+                           aria-label="New name for this conversation"
+                           t-on-keydown="(ev) => this.onRenameKeydown(ev)"/>
+                    <button type="button" class="o_ts_rail_primary"
+                            t-att-disabled="rail.busy or !rail.renameDraft.trim()"
+                            t-on-click="() => this.commitRename()">Save</button>
+                </div>
+
+                <div class="o_ts_sheet_sep"/>
+
+                <button type="button" class="o_ts_sheet_opt"
+                        t-att-disabled="!this.railActionAvailable('pin', this.sheetRow) or rail.busy"
+                        t-att-title="this.railActionAvailable('pin', this.sheetRow) ? null : this.railUnavailable('pin')"
+                        t-on-click="() => this.togglePin()">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M12 17v5M8 3h8l-1 6 3 3H6l3-3z"/>
+                    </svg>
+                    <span class="o_ts_sheet_lbl">
+                        <t t-out="this.sheetRow.pinned ? 'Unpin' : 'Pin to top'"/>
+                    </span>
+                    <span t-if="!this.railActionAvailable('pin', this.sheetRow)"
+                          class="o_ts_sheet_needs" t-out="this.railUnavailable('pin')"/>
+                </button>
+
+                <button type="button" class="o_ts_sheet_opt"
+                        t-att-disabled="!this.railActionAvailable('favourite', this.sheetRow) or rail.busy"
+                        t-on-click="() => this.toggleFavourite()">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="m12 3 2.7 5.6 6.1.8-4.5 4.2 1.1 6L12 16.7 6.6 19.6l1.1-6L3.2 9.4l6.1-.8z"/>
+                    </svg>
+                    <span class="o_ts_sheet_lbl">
+                        <t t-out="this.sheetRow.favourite ? 'Remove from favourites' : 'Favourite'"/>
+                    </span>
+                    <span t-if="!this.railActionAvailable('favourite', this.sheetRow)"
+                          class="o_ts_sheet_needs" t-out="this.railUnavailable('favourite')"/>
+                </button>
+
+                <div class="o_ts_sheet_sub">File in a group</div>
+
+                <button t-foreach="rail.groups" t-as="g" t-key="g.id"
+                        type="button" class="o_ts_sheet_opt"
+                        t-att-disabled="rail.busy"
+                        t-on-click="() => this.fileInGroup(g)">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+                    </svg>
+                    <span class="o_ts_sheet_lbl" t-out="g.name"/>
+                </button>
+
+                <t t-if="!rail.newGroupPrompt">
+                    <button type="button" class="o_ts_sheet_opt"
+                            t-att-disabled="!this.railActionAvailable('newGroup', this.sheetRow) or rail.busy"
+                            t-on-click="() => this.startNewGroup()">
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <circle cx="12" cy="12" r="8"/>
+                            <path d="M12 8.5v7M8.5 12h7"/>
+                        </svg>
+                        <span class="o_ts_sheet_lbl">New group…</span>
+                        <span t-if="!this.railActionAvailable('newGroup', this.sheetRow)"
+                              class="o_ts_sheet_needs" t-out="this.railUnavailable('newGroup')"/>
+                    </button>
+                </t>
+                <!-- Naming the group in place: the group model is per-user, so
+                     this never asks for anything the rail cannot own. -->
+                <div t-else="" class="o_ts_sheet_renamebox">
+                    <input type="text" class="o_ts_rail_input" t-model="rail.newGroupDraft"
+                           placeholder="Group name"
+                           aria-label="Name for the new group"
+                           t-on-keydown="(ev) => this.onNewGroupKeydown(ev)"/>
+                    <button type="button" class="o_ts_rail_primary"
+                            t-att-disabled="rail.busy or !rail.newGroupDraft.trim()"
+                            t-on-click="() => this.commitNewGroup(rail.newGroupDraft)">Create</button>
+                </div>
+
+                <div class="o_ts_sheet_sep"/>
+
+                <button type="button" class="o_ts_sheet_opt"
+                        t-att-disabled="!this.railActionAvailable('archive', this.sheetRow) or rail.busy"
+                        t-on-click="() => this.archiveRow()">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <rect x="4" y="4" width="16" height="14" rx="2"/>
+                        <path d="M4 9h16"/>
+                    </svg>
+                    <span class="o_ts_sheet_lbl">
+                        <t t-out="this.sheetRow.active === false ? 'Unarchive — back into the list' : 'Archive — hides this row; the chat stays intact'"/>
+                    </span>
+                    <span t-if="!this.railActionAvailable('archive', this.sheetRow)"
+                          class="o_ts_sheet_needs" t-out="this.railUnavailable('archive')"/>
+                </button>
+            </div>
+        </t>
 
         <!-- Conversation -->
         <section class="o_ts_main d-flex flex-column flex-grow-1">

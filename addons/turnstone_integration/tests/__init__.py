@@ -11,6 +11,7 @@ from . import test_session_detail_limit
 from . import test_session_group
 from . import test_session_persistence
 from . import test_session_preference
+from . import test_session_rail_design
 from . import test_session_rename
 from . import test_session_visibility
 from . import test_transcript_fetch_limit
