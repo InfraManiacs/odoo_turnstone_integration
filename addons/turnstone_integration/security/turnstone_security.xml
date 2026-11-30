@@ -248,5 +248,49 @@
             <field name="perm_unlink" eval="False"/>
         </record>
 
+        <!--
+            A session group is a folder one person made for their own chats
+            ("Kafka war room"), and it is theirs: the name, the order and the
+            folder itself belong to whoever created it. Nothing about a folder
+            is shared, because nothing about a sidebar is.
+
+            The pair of rules is the same shape as the preference pair above,
+            and for the same reason — read the comment there for the full
+            argument. In short: `rule_group_manager` carries `perm_read` only,
+            so it widens reading to every folder and nothing else; the only
+            rule in play for a write, a create or an unlink is
+            `rule_group_own`, which a manager is subject to as well (they hold
+            `group_turnstone_user` through `implied_ids`). So a manager may see
+            how the team organises its work and may not rename or delete
+            somebody else's folder — which would silently empty that person's
+            sidebar.
+
+            The manager's `ir.model.access` row is a full one for the same
+            reason as the preference's: the ACL bit says a manager may keep
+            folders at all (they have a sidebar too), and the record rule says
+            whose.
+        -->
+        <record id="rule_group_own" model="ir.rule">
+            <field name="name">Turnstone: own session groups only</field>
+            <field name="model_id" ref="model_turnstone_session_group"/>
+            <field name="domain_force">[('user_id', '=', user.id)]</field>
+            <field name="groups" eval="[(4, ref('group_turnstone_user'))]"/>
+            <field name="perm_read" eval="True"/>
+            <field name="perm_write" eval="True"/>
+            <field name="perm_create" eval="True"/>
+            <field name="perm_unlink" eval="True"/>
+        </record>
+
+        <record id="rule_group_manager" model="ir.rule">
+            <field name="name">Turnstone: managers see all session groups</field>
+            <field name="model_id" ref="model_turnstone_session_group"/>
+            <field name="domain_force">[(1, '=', 1)]</field>
+            <field name="groups" eval="[(4, ref('group_turnstone_manager'))]"/>
+            <field name="perm_read" eval="True"/>
+            <field name="perm_write" eval="False"/>
+            <field name="perm_create" eval="False"/>
+            <field name="perm_unlink" eval="False"/>
+        </record>
+
     </data>
 </odoo>
