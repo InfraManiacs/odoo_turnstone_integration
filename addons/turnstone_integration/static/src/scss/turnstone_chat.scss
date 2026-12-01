@@ -372,25 +372,23 @@
     // The disclosure triangle. Drawn for every section, open or folded, and
     // rotated for open — one shape that changes, so the rail does not grow and
     // shrink a glyph that moves the label under the cursor. Same triangle as
-    // the folded tool run (`o_ts_think_chev`), because it is the same
-    // gesture.
+    // the folded tool run (`o_ts_think_chev`), because it is the same gesture.
+    //
+    // `--ts-mid`, not `--ts-faint`, in both states: this triangle is how the
+    // section announces its state, and a state affordance has to be visible —
+    // `--ts-faint` is 2.55:1 on the field, under even the 3:1 bar for non-text.
+    // The rotation is the whole difference between open and closed.
     .o_ts_rail_group_chev {
         flex: none;
         width: 8px;
         height: 8px;
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         stroke: currentColor;
         transition: transform 0.15s;
     }
 
     .o_ts_rail_group_label[aria-expanded="true"] .o_ts_rail_group_chev {
         transform: rotate(90deg);
-    }
-
-    // A folded heading is a control worth pointing at, so its chevron comes up
-    // to the label's own weight; an open one can stay quiet.
-    .o_ts_rail_group_label[aria-expanded="false"] .o_ts_rail_group_chev {
-        color: var(--ts-mid);
     }
 
     // The rail's only motion is the breathing waiting dot; a rotated chevron
