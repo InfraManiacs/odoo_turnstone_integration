@@ -49,15 +49,55 @@ the Sessions screen. ``make_jsonrpc_request`` posts to the real dispatcher, so
 they do for the OWL client, and ``get_views``/``web_read`` ask the view the
 question the web client asks, so the search view is exercised rather than its
 XML merely having been parsed at install.
+
+THE HALF THAT WAS STILL MISSING AFTER OTI-5867 (OTI-5892)
+
+The model and the routes above were correct and the button was still dead,
+because the two ends disagreed about the payload in two places at once:
+
+1. ``_as_list_item()`` carried no ``active`` key, and the rail's enable
+   condition is ``hasField(row, "active")`` — a **presence** test, not a
+   truthiness test, because ``active: false`` is the state that must offer
+   *Unarchive*. So the button rendered disabled with "needs server support"
+   for every row, forever. ``test_the_row_carries_active`` is that case, and
+   it asserts the key's presence on a row read through the route rather than
+   on a hand-built dict.
+2. ``session_archive()``/``session_unarchive()`` took only ``session_id``,
+   while the rail posts ``{session_id, active: !row.active}``. Odoo drops an
+   unknown kwarg with a log warning, so the call "succeeded" and the client
+   could never unarchive. ``test_the_route_honours_the_requested_state`` is
+   that case, and it drives the payload the rail really sends.
+
+Both are pinned from the client's side too where it is cheap to do so
+(``test_the_sheet_label_follows_the_rows_active_value``): a suite that only
+asserted the server's shape would still pass if the rail stopped sending the
+parameter it depends on.
 """
 
+import os
 from unittest.mock import patch
 
 from lxml import etree
 
+from odoo.modules.module import get_module_path
 from odoo.tests import HttpCase, new_test_user, tagged
 
 from .common import MOCK_BASE_URL, MOCK_TOKEN, MockTurnstone, _mock_only_urlopen
+
+#: The two client files this suite pins a contract against. Read from the addon
+#: by path (see `_read`) rather than copied in, so an assertion here fails when
+#: the shipped file changes instead of when a duplicate does.
+RAIL_TEMPLATE = "static/src/xml/turnstone_chat.xml"
+RAIL_JS = "static/src/js/turnstone_rail.js"
+
+
+def _read(relative_path):
+    """Read a file from this addon, by its path inside it."""
+    module_path = get_module_path("turnstone_integration")
+    assert module_path, "turnstone_integration is not on the addons path"
+    path = os.path.join(module_path, *relative_path.split("/"))
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
 
 #: Distinct logins from every other suite in this module, so sharing a database
 #: with them cannot hit a unique-constraint surprise.
@@ -165,11 +205,25 @@ class TestSessionArchive(HttpCase):
         self.env.invalidate_all()
         return result
 
-    def archive(self, session_id):
-        return self.rpc("/turnstone/session/archive", session_id=session_id)
+    def archive(self, session_id, active=None):
+        """The rail's archive call, with the body it really sends.
 
-    def unarchive(self, session_id):
-        return self.rpc("/turnstone/session/unarchive", session_id=session_id)
+        ``active`` is omitted when it is ``None`` so the two callers stay
+        distinguishable: a case that passes ``False`` is asserting the
+        *explicit* direction the rail sends (``active: !row.active``), while a
+        case that passes nothing is asserting the route's own default, which is
+        what the pre-OTI-5892 client relied on.
+        """
+        params = {"session_id": session_id}
+        if active is not None:
+            params["active"] = active
+        return self.rpc("/turnstone/session/archive", **params)
+
+    def unarchive(self, session_id, active=None):
+        params = {"session_id": session_id}
+        if active is not None:
+            params["active"] = active
+        return self.rpc("/turnstone/session/unarchive", **params)
 
     def bootstrap(self, current_session_id=None):
         return self.rpc("/turnstone/bootstrap", current_session_id=current_session_id)
@@ -685,3 +739,238 @@ class TestSessionArchive(HttpCase):
         self.assertEqual(len(matching), 1, "one workstream, two Odoo records")
         self.assertTrue(matching.active, "adopting did not restore the row")
         self.assertIn(archived.id, self.listed_ids(self.bootstrap()))
+    # -- the payload contract the rail's button depends on (OTI-5892) ------
+
+    def test_the_row_carries_active(self):
+        """AC 1: every sidebar row says whether it is archived.
+
+        The rail's enable condition is ``hasField(row, "active")`` — presence,
+        not truthiness — so a row that merely *is* active without carrying the
+        key leaves the button disabled with "needs server support" forever.
+        That is exactly what shipped after OTI-5867 merged, and no other test
+        noticed because every other test asked about the field on the record
+        rather than in the payload.
+
+        Read through ``/turnstone/bootstrap``, the route the sidebar is drawn
+        from, and asserted with ``assertIs`` so a value that is merely truthy
+        (the string ``"True"``, a count) fails: the client compares
+        ``row.active === false`` to pick its label.
+        """
+        session = self.make_session(None, name="Listed")
+        self.login(self.owner)
+
+        payload = self.bootstrap()
+
+        self.assertNotIn("error", payload, payload.get("error"))
+        rows = {row["id"]: row for row in payload["sessions"]}
+        self.assertIn(session.id, rows)
+        self.assertIn(
+            "active", rows[session.id],
+            "the row carries no `active`, so the rail disables Archive forever",
+        )
+        self.assertIs(rows[session.id]["active"], True)
+
+    def test_the_conversation_payload_carries_active(self):
+        """AC 1 for `_as_dict()`: the open conversation says it too.
+
+        ``sheetRow`` falls back to the open conversation when the row is not in
+        the sidebar — which is the state an archived conversation is in when it
+        is opened by id from Sessions › Archived. Without the key that sheet
+        draws "Archive" over an already-archived row, and its one button is the
+        way back that cannot work.
+
+        Asserted on an archived session, because that is the case where the
+        answer is ``False`` and a key that only ever appears when it is true
+        would pass an active-only assertion.
+        """
+        session = self.make_session(None, name="Opened by id")
+        self.login(self.owner)
+        self.archive(session.id)
+
+        payload = self.open_session(session.id)
+
+        self.assertNotIn("error", payload, payload.get("error"))
+        self.assertIn("active", payload["session"])
+        self.assertIs(payload["session"]["active"], False)
+
+    def test_the_route_honours_the_requested_state(self):
+        """AC 3: the payload the rail sends is the payload the route accepts.
+
+        ``archiveRow()`` posts ``{session_id, active: !row.active}`` to
+        ``/turnstone/session/archive`` — one button, one route, both directions.
+        Before OTI-5892 the route took only ``session_id``, so Odoo dropped the
+        extra kwarg with a warning: the archive half appeared to work and the
+        unarchive half silently re-archived, leaving no way back.
+
+        The assertions are the round trip through that one route, because the
+        claim is that a *single* spelling serves both directions: archived
+        (row leaves the listing), then restored (row is back), then archived
+        again — the last one so a route that only ever unarchives once cannot
+        pass.
+        """
+        self.seed_remote(ARCHIVE_WS)
+        session = self.make_session(ARCHIVE_WS, name="Round trip")
+        self.login(self.owner)
+        self.assertIn(session.id, self.listed_ids(self.bootstrap()))
+
+        archived = self.archive(session.id, active=False)
+
+        self.assertNotIn("error", archived, archived.get("error"))
+        self.assertFalse(self.stored(session.id).active)
+        self.assertNotIn(
+            session.id, self.listed_ids(archived),
+            "active=False did not put the row away",
+        )
+        self.assertNotIn(
+            "session", archived,
+            "an archived row still answered with its dict",
+        )
+
+        restored = self.archive(session.id, active=True)
+
+        self.assertNotIn("error", restored, restored.get("error"))
+        self.assertTrue(
+            self.stored(session.id).active,
+            "active=True did not bring the row back — the route ignored the parameter",
+        )
+        self.assertIn(
+            session.id, self.listed_ids(restored),
+            "the restored conversation is not back in the sidebar",
+        )
+        # The header of the conversation the caller is standing on is drawn
+        # from this payload, so it must be there when the row is listed.
+        self.assertEqual(restored["session"]["id"], session.id)
+        self.assertIs(restored["session"]["active"], True)
+
+        again = self.archive(session.id, active=False)
+
+        self.assertNotIn("error", again, again.get("error"))
+        self.assertFalse(self.stored(session.id).active)
+        self.assertNotIn(session.id, self.listed_ids(again))
+
+    def test_omitting_active_keeps_the_routes_own_direction(self):
+        """The parameter is optional, and each route keeps its own default.
+
+        A client that predates the parameter (or a curl call) must keep getting
+        the behaviour the route's name promises: ``/archive`` archives and
+        ``/unarchive`` restores. Without this, the cheap implementation —
+        ``active=False`` as the only reading — would make the second route a
+        no-op, which is a regression on a route that already worked.
+        """
+        session = self.make_session(None, name="Defaults")
+        self.login(self.owner)
+
+        self.assertNotIn("error", self.archive(session.id))
+        self.assertFalse(self.stored(session.id).active)
+
+        payload = self.unarchive(session.id)
+
+        self.assertNotIn("error", payload, payload.get("error"))
+        self.assertTrue(self.stored(session.id).active)
+        self.assertIn(session.id, self.listed_ids(payload))
+
+    def test_unarchive_honours_the_requested_state(self):
+        """The other route takes the same parameter, with the same meaning.
+
+        Two routes with one spelling between them: ``active`` is "the state I
+        want", never "the action I am taking". A client that has the row's
+        current value cannot get the direction wrong by picking a route from a
+        stale copy of it.
+        """
+        session = self.make_session(None, name="Either direction")
+        self.login(self.owner)
+
+        payload = self.unarchive(session.id, active=False)
+
+        self.assertNotIn("error", payload, payload.get("error"))
+        self.assertFalse(
+            self.stored(session.id).active,
+            "active=False on /unarchive did not archive the row",
+        )
+        self.assertNotIn(session.id, self.listed_ids(payload))
+
+    def test_the_route_logs_one_row_per_real_change(self):
+        """The audit trail survives the round trip, in both directions.
+
+        ``action_archive()``/``action_unarchive()`` log only the records that
+        actually changed, and the two routes must keep calling the right one for
+        that to hold: a route that always archived would log nothing on an
+        unarchive, and a trail with a missing entry cannot answer "who brought
+        this back".
+        """
+        session = self.make_session(None, name="Trail")
+        self.login(self.owner)
+
+        self.archive(session.id, active=False)
+        self.archive(session.id, active=False)  # a repeat changes nothing
+        self.archive(session.id, active=True)
+        self.archive(session.id, active=True)  # and neither does this one
+
+        logs = self.env["turnstone.audit.log"].sudo().search([
+            ("session_id", "=", session.id),
+            ("action", "in", ("session_archive", "session_unarchive")),
+        ], order="id")
+        self.assertEqual(
+            logs.mapped("action"),
+            ["session_archive", "session_unarchive"],
+            "one act per real change, in the order they happened",
+        )
+
+    def test_another_user_cannot_unarchive_someone_elses_conversation(self):
+        """The new direction is behind the same rule as the old one.
+
+        ``active=True`` reaches ``action_unarchive()``, which is a different
+        model method than the one OTI-5867's access test exercised. Nothing
+        about it is sudo'd either, so ``rule_session_own`` refuses it — but that
+        is a claim to check, not to assume, because a route that resolved the
+        record through sudo() would pass every positive case in this file.
+        """
+        session = self.make_session(OTHER_WS, name="Owner's chat")
+        self.login(self.owner)
+        self.archive(session.id, active=False)
+        self.assertFalse(self.stored(session.id).active)
+
+        self.login(self.other)
+        payload = self.archive(session.id, active=True)
+
+        self.assertIn("error", payload, "another user restored someone's chat")
+        self.assertFalse(
+            self.stored(session.id).active,
+            "a refused unarchive changed the row anyway",
+        )
+
+    def test_the_rail_sends_the_parameter_the_route_accepts(self):
+        """AC 3 from the client's side: one spelling, and this is it.
+
+        The server half is pinned above; this is the half that would rot
+        silently. If the rail ever posts a bare ``session_id`` again, the route
+        still defaults to archiving and every server-side case here stays
+        green — the button would simply never unarchive. So the shipped JS is
+        read and the payload is asserted to carry ``active``.
+        """
+        source = _read(RAIL_JS)
+        self.assertIn(
+            'archive: "/turnstone/session/archive"', source,
+            "the sheet's archive route changed; the payload below pins its contract",
+        )
+        self.assertIn(
+            'this.railAction("archive", { session_id: row.id, active: !active })',
+            source,
+            "the rail no longer sends `active`, so the row can only ever be archived",
+        )
+
+    def test_the_sheet_label_follows_the_rows_active_value(self):
+        """AC 4: the label is driven by the row's own value, not by its presence.
+
+        ``active === false`` is what makes the button say "Unarchive": the
+        enabled state and the label have to read the same value the same way, or
+        the button offers the wrong direction. Read from the shipped template,
+        because this is a claim about what is drawn.
+        """
+        template = _read(RAIL_TEMPLATE)
+        self.assertIn(
+            "this.sheetRow.active === false", template,
+            "the sheet's archive label does not read the row's `active` value",
+        )
+        self.assertIn("Unarchive", template)
+        self.assertIn("Archive", template)

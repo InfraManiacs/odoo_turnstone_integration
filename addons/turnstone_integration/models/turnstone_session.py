@@ -1675,6 +1675,18 @@ class TurnstoneSession(models.Model):
             "adopted": rec.adopted,
             "has_pending_approval": rec.has_pending_approval,
             "last_activity": rec.last_activity and rec.last_activity.isoformat(),
+            # Whether this conversation is archived, i.e. put away rather than
+            # closed (OTI-5867, and OTI-5892 for this key). The rail does not
+            # infer it: `railActionAvailable("archive", row)` keys on the
+            # PRESENCE of the key, so a row without it draws the action
+            # disabled with "needs server support" and the button is dead. A
+            # row is drawn only while it is active — the listing's implicit
+            # `active = True` is what removes an archived one — so this reads
+            # `True` here in practice; the sheet still needs the value to say
+            # "Archive" or "Unarchive", and `active: False` must arrive as a
+            # boolean rather than as a missing key, because `hasField` is a
+            # presence test and not a truthiness test.
+            "active": rec.active,
             # 0 means nothing has been said yet, which is the only reliable way
             # to tell a draft from a conversation with the same name.
             "message_count": message_count,
@@ -1755,6 +1767,14 @@ class TurnstoneSession(models.Model):
             "parent_session_id": parent.id if parent else None,
             "parent_name": parent.name if parent else None,
             "adopted": rec.adopted,
+            # The same fact as the row's `active`, and the sheet needs it on
+            # this payload too: `sheetRow` falls back to the OPEN conversation
+            # when the row is not in the sidebar, which is exactly the state an
+            # archived conversation is in when it is opened by id from
+            # Sessions › Archived. Without the key that sheet offers "Archive"
+            # for a row that is already archived, and the way back is a dead
+            # button (OTI-5892).
+            "active": rec.active,
             "agent_id": rec.agent_id.id or None,
             "agent_name": rec.agent_id.name or None,
             # Why the transcript is empty, when it is empty for a reason the
