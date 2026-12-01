@@ -317,16 +317,35 @@
         padding: 2px 8px 20px;
     }
 
+    // The section label is a control (it folds the section), so it is a real
+    // <button>. That means undoing the browser's button chrome rather than
+    // adding affordances: same face as the div it replaced, full-width, and
+    // the only visual difference is the focus ring a keyboard user needs.
     .o_ts_rail_group_label {
         display: flex;
         align-items: center;
         gap: 8px;
+        width: 100%;
         padding: 16px 10px 6px;
+        border: none;
+        border-radius: 6px;
+        background: none;
+        // The button's own font, not the theme's: a <button> does not inherit
+        // these from its parent the way a <div> did.
         color: var(--ts-mid);
+        font: inherit;
         font-size: 12px;
         font-weight: 500;
+        line-height: 1.4;
         letter-spacing: 0.08em;
+        text-align: left;
         text-transform: uppercase;
+        cursor: pointer;
+
+        &:focus-visible {
+            outline: 2px solid var(--ts-amber);
+            outline-offset: -2px;
+        }
     }
 
     .o_ts_rail_group_name {

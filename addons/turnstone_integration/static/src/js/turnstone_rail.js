@@ -164,6 +164,17 @@ export function RailMixin(Base) {
                 newGroupDraft: "",
                 // The caller's groups, once the group model is deployed.
                 groups: [],
+                // Which sections the reader has collapsed, by section key.
+                //
+                // Component state, for the same reason `openRuns` in
+                // turnstone_chat.js is: the rail is re-rendered from a 2s poll,
+                // so a `<details>` (or a CSS `:target`, or `hidden` flipped from
+                // the DOM) would be rebuilt open under the reader. A section the
+                // reader closed has to stay closed across every poll, not one.
+                //
+                // Collapsed is an entry carrying `true`; the default (every
+                // section open on first render) stays #5932's decision to change.
+                collapsedGroups: {},
                 // An action in flight, so the sheet can lock that one option.
                 busy: null,
                 // `{sessionId, at}` for the conversations this browser
@@ -351,6 +362,38 @@ export function RailMixin(Base) {
         /** True when a filter is hiding every row (as opposed to no sessions). */
         get railFilteredEmpty() {
             return !!(this.rail.filter || "").trim() && this.railEmpty;
+        }
+
+        // -- folding a section --------------------------------------------------
+
+        /**
+         * Is this section folded shut?
+         *
+         * Read by the template for both the rows (they are not drawn) and the
+         * label's `aria-expanded`, so the two can never disagree: one map is
+         * the whole truth about what is on screen.
+         */
+        railGroupCollapsed(key) {
+            return !!this.rail.collapsedGroups[key];
+        }
+
+        /**
+         * Fold or unfold one section.
+         *
+         * Held in component state rather than left to `<details>` or a CSS
+         * class toggled from the DOM, because the rail is re-rendered from a 2s
+         * poll: anything the browser owns would be rebuilt in its default state
+         * under the reader's cursor. This is `toggleRun`'s reasoning, applied to
+         * the list, and it is deliberately `toggleRun`'s shape too — an
+         * assignment on the reactive object, never a `delete`, so Owl's proxy
+         * records it whether this is the first click on the key or the second.
+         *
+         * The key is the section's own `group.key` (`recents`, `pinned`, `rest`,
+         * `filter`, `group:<id>`), so a section keeps its fold when the rows
+         * inside it change — a rename or a new conversation does not unfold it.
+         */
+        toggleRailGroup(key) {
+            this.rail.collapsedGroups[key] = !this.rail.collapsedGroups[key];
         }
 
         // -- what this browser remembers ---------------------------------------
