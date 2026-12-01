@@ -40,7 +40,11 @@ OTI-5736 adds the transcript, OTI-5738 appends turns and moves the counters):
                          not, and `controllers/main.py` harvests aliases from this feed.
     parent_ws_id         the coordinator that spawned this child, or None
     node_id              which node "hosts" it (always NODE_ID here)
-    created_at, updated_at  epoch seconds (float)
+    created_at, updated_at  epoch seconds (float). `updated_at` is the last
+                         **write** stamp, which is what the retention age limit
+                         measures and what the cap orders by — a poll does not
+                         move it, so reading a session cannot keep it alive
+                         (OTI-5908).
     messages             list of message dicts — transcript, oldest first. Every
                          row is normalised by `normalise_message()`, so role,
                          content, timestamp (and tool_calls/tool_call_id when
@@ -53,6 +57,17 @@ OTI-5736 adds the transcript, OTI-5738 appends turns and moves the counters):
     attachments          list of attachment dicts
     closed               bool, mirrors state == "closed"
     meta                 free-form dict; later tickets stash test-only knobs
+
+A workstream can also be **absent**, and that is a first-class state rather
+than an edge case (OTI-5908). `RetentionPolicy` can expire rows by age or by a
+count cap, and `MockState.expire()` does it on demand; both DELETE the row rather
+than emptying it, because every read surface must then answer exactly what a real
+server answers for an id it does not hold — `404 {"error": "workstream not
+found"}` — and that 404 is what tells a client its mirror is stale rather than
+empty. What was removed, and why, is kept in `MockState.expired_log` (a
+"tombstone"), since a 404 cannot distinguish "expired" from "never existed".
+See `RetentionPolicy` for what is observed on a real server and what this mock
+invents.
 
 A message dict, as `turnstone_client.py::_sync_messages` parses it:
 
@@ -786,10 +801,13 @@ class MockState:
     def _expire_by_age_locked(self, now=None):
         """Drop rows idle for longer than `age_seconds`. Returns the ids.
 
-        Strictly greater: `age_seconds=0` therefore means "expire anything not
-        touched in this same instant", which is a usable way for a test to say
-        "forget everything as soon as I ask", rather than expiring a row in the
-        very request that created it.
+        `age_seconds` is never 0 here — `RetentionPolicy._limit` reads 0 as
+        "off" — so this is a real threshold and not an "expire everything"
+        switch. A test that wants one specific workstream gone immediately uses
+        `expire(ws_id)`. One consequence worth stating: the comparison is `>`,
+        so with a small `age_seconds` a row created in an earlier request is
+        already old enough by the next one, which is what makes a short age
+        usable from a test without a sleep long enough to be flaky.
         """
         age = self.retention.age_seconds
         if age is None:

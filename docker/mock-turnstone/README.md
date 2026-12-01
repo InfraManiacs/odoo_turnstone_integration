@@ -77,6 +77,8 @@ All read from the environment **at startup**, so restart after changing one.
 | `MOCK_TURNSTONE_HEALTH_PUBLIC` | `0` | `1` lets `GET /health` skip the token check, for a container `HEALTHCHECK`. Default keeps health token-protected like everything else |
 | `MOCK_TURNSTONE_PERMISSIONS` | 7 mock scopes | comma-separated permissions reported by `/v1/api/auth/whoami`; set it to pretend the token is weaker than it is |
 | `MOCK_TURNSTONE_LOG_LEVEL` | `INFO` | one line per request goes to stderr at `INFO`; `WARNING` silences the access log, `DEBUG` adds BaseHTTPRequestHandler's own line |
+| `MOCK_TURNSTONE_RETENTION_MAX` | *unset* | keep at most N workstreams, dropping the least recently active first. Unset (the default) means the mock **never forgets** — the behaviour every suite written before OTI-5908 assumes |
+| `MOCK_TURNSTONE_RETENTION_AGE_SECONDS` | *unset* | expire a workstream this many seconds after its last write. Unset means no age limit. Both limits may be set; either alone works. `0` counts as unset |
 | `MOCK_TURNSTONE_REPLY` | `state.DEFAULT_REPLY` | the assistant text **every** prompt gets, verbatim. This server runs no model, so a reply a test can predict is the only honest one. Set it to prove a transcript assertion is reading configuration and not a constant buried in a handler; a blank value is refused at startup. Two in-process servers can answer differently, which is how the "it really is configuration" claim is testable |
 
 The token is never printed and never logged. Point an Odoo `turnstone.connection`
@@ -111,10 +113,10 @@ exactly as the handler wrote them: a top-level JSON list stays a list, because
 
 ## Implemented paths
 
-Route table as of OTI-5738: **21 of 37 declared paths do something, the rest
-answer 501 naming their owner** (12 unclaimed; no ticket in this story any
-longer owns a stub). The live table is always available from the running
-process:
+Route table as of OTI-5908: **24 of 40 declared paths do something, the rest
+answer 501 naming their owner** (all 16 remaining are unclaimed; no ticket in
+this story owns a stub any more). The live table is always available from the
+running process:
 
 ```sh
 curl -H 'Authorization: Bearer mock-token' http://localhost:8099/v1/api/admin/mock/routes
@@ -141,6 +143,9 @@ curl -H 'Authorization: Bearer mock-token' http://localhost:8099/v1/api/admin/mo
 | POST | `/v1/api/admin/mock/reset` | **mock only.** Back to the post-startup shape: no workstreams, ids restart at `ws-000001`, catalogue re-seeded, request log cleared |
 | GET | `/v1/api/admin/mock/state` | **mock only.** Full state snapshot for assertions |
 | POST | `/v1/api/admin/mock/seed` | **mock only.** Create a workstream directly, with any state, transcript, counters and a pinned `ws_id`. `append: true` instead plants `messages` onto an existing `ws_id` |
+| POST | `/v1/api/admin/mock/expire/{ws_id}` | **mock only.** Forget one workstream **now**, whatever the policy says — so a test can kill a session mid-conversation. Deletes it, so every read surface answers `404 {"error": "workstream not found"}`. Body is optional: `{"reason": "..."}` for the tombstone. **404** for an id the store does not hold |
+| GET | `/v1/api/admin/mock/retention` | **mock only.** `current` (the policy in force), `startup` (what the server was launched with, which `reset()` restores), and `expired` (the tombstone log) |
+| POST | `/v1/api/admin/mock/retention` | **mock only.** Change the policy at runtime: `max_workstreams`, `age_seconds`, `sweep` (default true). A field left out keeps its value; `null`/`0` turns that limit off. `400` for a negative or unknown field |
 | GET | `/v1/api/admin/mock/requests` | **mock only.** The request log: method, path, query, status, ms, truncated body |
 | GET | `/v1/api/admin/mock/routes` | **mock only.** The route table above, live from the running process, with `implemented` and `owner` per entry |
 
@@ -390,6 +395,106 @@ console). `messages` is present and `[]` when there are no turns: a missing key
 is what makes the Odoo client treat a healthy session as an empty conversation
 and wipe its mirror, so the mock never omits it.
 
+## Retention: making the mock forget (OTI-5908)
+
+**Off by default, and it is the mock's own invention — read the caveat first.**
+
+A mock that never forgets cannot test a client that has to survive the server
+forgetting, so the mock can be told to forget. Two independent limits:
+
+```sh
+# keep only the 50 most recently written workstreams
+MOCK_TURNSTONE_RETENTION_MAX=50 python docker/mock-turnstone/server.py
+
+# forget anything nobody has written to for ten minutes
+MOCK_TURNSTONE_RETENTION_AGE_SECONDS=600 python docker/mock-turnstone/server.py
+```
+
+With neither set (the default) `sweep()` returns on its first line and no
+workstream is ever removed — criterion 4 of OTI-5908 is that existing suites
+keep passing, so OFF has to be *exactly* the old behaviour and nothing else.
+
+### What an expired workstream looks like
+
+It is **deleted**, so every read surface answers it the way a real server answers
+an id it does not hold:
+
+```sh
+curl -H "$T" $B/v1/api/cluster/ws/ws-000002/detail
+# 404 {"error": "workstream not found", "ws_id": "ws-000002"}
+curl -H "$T" $B/v1/api/route/workstreams/ws-000002/history
+# 404 {"error": "workstream not found", "ws_id": "ws-000002"}
+curl -X POST -H "$T" $B/v1/api/route/workstreams/ws-000002/send -d '{"message":"hi"}'
+# 404 {"error": "workstream not found", "ws_id": "ws-000002"}
+```
+
+**The 404 is the whole point, and it is the opposite of an empty transcript.**
+`turnstone_session.sync_from_server` clears the mirror and records
+`remote_gone` only on a 404; on a 200 with `messages: []` it treats the
+conversation as still intact and simply empty. A mock that expired a workstream
+by emptying it would leave a mirror looking healthy over a conversation that no
+longer exists — the exact class of bug this mock exists to be able to reproduce.
+So expiry deletes.
+
+### What is observed on a real server, and what is invented
+
+Read this before writing a test on top of retention.
+
+| Claim | Status |
+|---|---|
+| An id the server does not hold answers `404 {"error": "workstream not found"}` on detail, and `404 {"error": "coordinator not found"}` on a console history read for an interactive row | **Observed** on Turnstone 1.8.3 (OTI-5906, OTI-5912) |
+| Turnstone expires a workstream after some TTL / count, and *then* answers 404 | **Not observed anywhere.** 1.8.3's published API has no workstream TTL, GC, prune or purge at all (OTI-5906 searched the whole spec), and the only removal-ish behaviour found was `POST .../close`, which is a **soft** close: the row goes `state=closed`, drops out of the live cluster list, and its transcript **stays readable** through `/detail` and `/saved` (OTI-5912 probed it live) |
+| Least recently active is what falls off when a cap is exceeded | **Hypothesis.** `/v1/api/workstreams/saved` returned exactly 100 rows with the newest at the head (OTI-5911), consistent with the oldest falling off the tail — two observations, not a proven clamp |
+
+So: **the mock reproduces the answer a real server gives for a workstream that
+is not there; it invents the reason it is not there.** A durability test written
+against this mock proves "the client survives a 404", which is real and is the
+thing that matters. It does **not** prove the real server will ever produce that
+404 on its own — nothing currently says it will. If Turnstone grows a documented
+retention window, this section becomes a conformance statement instead of a
+caveat, and the policy's shape should be re-derived from it rather than assumed.
+
+Two smaller consequences worth knowing:
+
+* **A read does not keep a workstream alive.** `updated_at` is a last-*write*
+  stamp, so polling `/detail` will not save a session from the age limit. That is
+deliberate — a client polling a forgotten session is exactly what must notice
+  it is gone — but it means `age_seconds` is measured from the last send, not the
+  last look.
+* **A create is what enforces the cap**, in the same lock as the write, so a
+  caller never sees one workstream more than the policy allows. Age expiry is
+  swept at the start of every request, before the route is resolved, so an
+  expired row cannot be served by the request that expires it.
+
+### On-demand expiry, and the tombstone log
+
+A policy cannot express "kill *this* one mid-conversation", which is what a
+durability test actually wants, so there is a control endpoint for it. It works
+with retention OFF:
+
+```sh
+# Kill ws-000001 now; every read surface 404s from the next request on.
+curl -X POST -H "$T" $B/v1/api/admin/mock/expire/ws-000001 -d '{"reason":"durability test"}'
+# {"ws_id":"ws-000001","expired":true,"status":"ok","reason":"durability test",
+#  "kind":"interactive","message_count":4,...}
+
+# The same thing at runtime, without restarting the server.
+curl -X POST -H "$T" $B/v1/api/admin/mock/retention -d '{"max_workstreams":2}'
+curl -H  "$T" $B/v1/api/admin/mock/retention
+# {"current":{"enabled":true,"max_workstreams":2,"age_seconds":null},
+#  "startup":{"enabled":false,...},"expired":[...]}
+```
+
+Why runtime control exists at all: `docker-compose.test.yml` starts **one** mock
+for a whole run, so switching retention on through the environment would switch
+it on for every other suite too. Turn it on in the test that needs it; `reset()`
+restores the **startup** policy, so nothing leaks into the next test.
+
+Expiry is recorded in a **tombstone log** (capped at 200 entries), readable at
+`GET /v1/api/admin/mock/retention` and in the `/state` snapshot. A 404 cannot
+tell "the mock expired it" from "it never existed", and after a failing
+durability test that is the first question worth asking.
+
 ## The console/route split, and why it matters here
 
 Turnstone runs two per-session surfaces and they are **not** interchangeable:
@@ -467,9 +572,36 @@ Bodies are truncated at 2000 characters. The bearer token is never recorded.
 * **No persistence.** State dies with the process, by design — a test that
   leaks state into the next one is a test that fails in a month for no reason.
   Nothing is written to disk anywhere.
+* **No forgetting, unless you ask.** Retention is OFF by default and, when on,
+  expires by deletion (see "Retention"). No TTL, cap or GC runs in a default
+  run, so a workstream stays readable for the life of the process — which is
+  exactly the divergence the retention section exists to make switchable.
 * **No TLS, no multi-tenancy, no rate limiting.** It is a test double on a
   laptop or a compose network; treat every request as trusted apart from the
   token.
+
+## Where this mock knowingly differs from a real Turnstone
+
+One list, so nobody has to infer it from the code. Everything here is a
+deliberate choice, and each row says which way it would bite if a test leaned on
+it.
+
+| Divergence | Why | What it would cost a test that leaned on it |
+|---|---|---|
+| **Retention exists at all.** The real server documents no workstream TTL / GC (OTI-5906), and `close` preserves the transcript (OTI-5912) | A mock that cannot forget cannot test durability | A test that proves "the client survives expiry" is proving it survives the *mock's* expiry. It says nothing about whether Turnstone will ever expire anything |
+| **Expiry deletes the row.** `close` on the real server is soft: `state=closed`, transcript still readable via `/detail` and `/saved` | The 404 is the shape a client's guards key on, and an empty transcript is a different, worse outcome | A test cannot use this mock to check that a **closed** session is still readable. `POST .../close` is still a 501 stub here |
+| **The saved list does not exist** (`GET /v1/api/workstreams/saved` is not declared) | No ticket has needed it yet | Anything proving "the transcript survives close in `/saved`" has no surface here |
+| **No live/durable split.** `live` is always present and never `null`; there is no `persistence_state` pipeline (`healthy`/`pending`/`retrying`/`conflict`) | The mock has no durable store to be behind on | A client guard that keys on `persistence_state` or on `live: null` is untestable here |
+| **Every read is a tail, never a page.** Real 1.8.3 has no cursor or offset on any message read, so rows past the clamp are unreachable — the mock carries this through rather than inventing paging | Matches reality, which is the point | Nothing; this one is faithful |
+| **`message_limit` / `limit` default to the whole transcript**, where the real default is 20 / 100 | A 20-row default would silently truncate the fixtures this mock exists to serve | An assertion that relies on the server's default truncation will not see it. Reproducing it is OTI-5740's |
+| **`history` is served on both surfaces.** The published 1.8.3 spec declares it console-only | An interactive session's transcript needs to be readable at all | Nothing a test should rely on; the real server 404s `coordinator not found` for an interactive row here |
+| **One node, no cluster.** No routing proxy, no eviction under `coordinator.max_active`, no schedules | Out of scope for every ticket so far | Anything about multi-node behaviour or `/route` failover is untestable |
+| **A created session's title is derived from its first turn**, `initial_message` included | The real server does the same (it retitles "Ack One" from the conversation, OTI-5911) | Close enough to be useful; the exact text is not the server's |
+| **No agent behaviour, ever.** No model call, no tools, no approvals unless forced | A predictable reply is what makes a transcript assertion possible | Anything about tool calls or real approval flows needs `force_approval` or a seed |
+| **No auth beyond one bearer token.** No scopes per endpoint, no `admin.coordinator` gating | One token is enough to test the client | A test of "this endpoint needs a permission" cannot be written against this mock (except via `MOCK_TURNSTONE_PERMISSIONS`, which only changes `/whoami`) |
+
+When a divergence closes, delete its row rather than leaving a stale apology in
+the document.
 
 ## Files
 
@@ -499,3 +631,6 @@ This ticket (OTI-5733) is the core: bind/auth/404/route table. Then:
 * **OTI-5740** — switchable failure modes (500, slow, malformed JSON, empty
   history, `{"error": "coordinator not found"}`) so error handling can be tested
   on purpose.
+* **OTI-5908** — **Done**: retention, so the mock can forget. See "Retention"
+  above for the policy, the on-demand "forget this one" endpoint, and the
+  caveat that the real server documents no workstream TTL at all.

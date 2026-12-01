@@ -1303,17 +1303,19 @@ def handle_mock_retention_set(ctx):
     would switch it on for every other suite too. Turn it on here, and `reset()`
     puts it back to the startup policy so the next test inherits nothing.
 
-    Body (both optional; a field left out keeps its current value, `null` turns
-    that limit off):
+    Body (both optional; a field left out keeps its current value, `null` or `0`
+    turns that limit off):
 
         max_workstreams   int  >= 0  (0 or null = no cap)
         age_seconds       number >= 0  (0 or null = no age limit)
         sweep             bool, default true — apply the new policy immediately
 
-    `age_seconds: 0` is legal and means "expire anything whose activity is not in
-    this same instant", which is how a test asks for "forget everything, now"
-    without inventing a threshold. It does not expire the row a request just
-    touched, so a sweep here does not race the request that set it.
+    `0` means **off**, for both limits, because an operator who writes `0` means
+    "no cap" and a mock that answered by expiring everything would be a very
+    confusing way to find that out. A test that wants "forget everything now"
+    does not need a threshold: `POST /v1/api/admin/mock/expire/{ws_id}` forgets
+    one workstream whatever the policy says, and a fresh `reset()` empties the
+    store outright.
     """
     body = ctx.json_body()
     if not isinstance(body, dict):
