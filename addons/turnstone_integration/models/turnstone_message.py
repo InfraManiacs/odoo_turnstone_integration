@@ -1,5 +1,8 @@
 """One turn of a Turnstone conversation, mirrored into Odoo."""
 
+import hashlib
+from datetime import datetime, timezone
+
 from odoo import _, api, fields, models
 
 # How many consecutive stored turns a page must repeat, at minimum, before the
@@ -67,23 +70,26 @@ class TurnstoneMessage(models.Model):
     # disclosed in `sync_note` rather than presented as complete.
 
     @api.model
-    def _render(self, session, messages):
-        """The mirror rows for one Turnstone message list.
+    def _normalise_rows(self, messages):
+        """One dict per Turnstone message that is conversation, view and archive.
 
-        Everything Turnstone sends is not conversation: tool results are
-        enormous, memory pointers and other plumbing are noise, and an output
-        guard notice is a warning rather than a turn. All three are handled
-        here, in one place, so the stored transcript is what the chat shows.
+        This is the SINGLE place that decides what counts as a turn: which
+        roles, which plumbing is dropped, what an attachment-only turn says, and
+        where a tool result is cut down to a stub. Two consumers read it and
+        they must agree by construction rather than by convention, because a
+        turn the chat renders but the archive never records (or the reverse) is
+        exactly the loss `turnstone.turn` exists to prevent:
 
-        A turn with no TEXT is not the same thing as plumbing, and treating the
-        two alike is how a user's own message disappeared (OTI-5825 finding 7,
-        fixed by OTI-5834). An attachment-only turn — content parts with no
-        ``text`` part, or an empty body beside tool calls — has nothing for the
-        bubble to say, but it is something the user sent, and it is theirs. So
-        the blank-turn skip below is scoped to the roles it was written for: a
-        blank ``user`` turn is kept and given a marker describing what it
-        carried, because a missing turn reads as data loss and an empty bubble
-        reads as one the user did not finish writing.
+        * ``_render`` builds the disposable view from ``rendered_body`` — the
+           280-character tool stub the chat shows;
+        * ``_archive_rows`` builds the observed history from ``body`` — the
+           whole turn, because a stub is not a reconstruction of what happened
+           (`decisions/001-durable-transcript-architecture.md` §2, fidelity).
+
+        Each row also carries the facts identity needs and the view drops: the
+        row's own ``timestamp`` (never read before this ticket), its ``_event_id``
+        when the server sends one, a digest of its tool calls, and the
+        ``fingerprint`` over them (§3).
         """
         rows = []
         for idx, msg in enumerate(messages):
@@ -100,6 +106,8 @@ class TurnstoneMessage(models.Model):
                 for t in (msg.get("tool_calls") or [])
             ).strip(", ")
 
+            # The archive keeps the whole turn; the view may shorten it below.
+            full_body = body
             is_guard = role == "system" and body.startswith("Output guard:")
             # Tool results are enormous and already summarised by the agent's
             # next turn. Keep a stub so the transcript shows work happened.
@@ -121,17 +129,162 @@ class TurnstoneMessage(models.Model):
                 # role (OTI-5825 finding 7, fixed by OTI-5834).
                 if role != "user":
                     continue
-                body = self._textless_marker(content)
+                body = full_body = self._textless_marker(content)
 
+            remote_timestamp = self._remote_timestamp(msg.get("timestamp"))
+            tool_call_digest = self._tool_call_digest(msg)
+            event_id = msg.get("_event_id")
             rows.append({
-                "session_id": session.id,
                 "sequence": idx,
                 "role": role,
-                "body": body,
+                "body": full_body,
+                "rendered_body": body,
                 "tool_names": tool_names or False,
                 "is_guard_notice": is_guard,
+                "remote_timestamp": remote_timestamp,
+                "remote_event_id": (
+                    False if event_id in (None, "") else str(event_id)
+                ),
+                "tool_call_digest": tool_call_digest,
+                "fingerprint": self._fingerprint(
+                    role, remote_timestamp, full_body, tool_call_digest,
+                ),
             })
         return rows
+
+    @api.model
+    def _render(self, session, messages):
+        """The mirror rows for one Turnstone message list.
+
+        Everything Turnstone sends is not conversation: tool results are
+        enormous, memory pointers and other plumbing are noise, and an output
+        guard notice is a warning rather than a turn. All three are handled
+        here, in one place, so the stored transcript is what the chat shows.
+
+        A turn with no TEXT is not the same thing as plumbing, and treating the
+        two alike is how a user's own message disappeared (OTI-5825 finding 7,
+        fixed by OTI-5834). An attachment-only turn — content parts with no
+        ``text`` part, or an empty body beside tool calls — has nothing for the
+        bubble to say, but it is something the user sent, and it is theirs. So
+        the blank-turn skip below is scoped to the roles it was written for: a
+        blank ``user`` turn is kept and given a marker describing what it
+        carried, because a missing turn reads as data loss and an empty bubble
+        reads as one the user did not finish writing.
+
+        The filtering itself lives in `_normalise_rows`, shared with the archive
+        so the two records can never disagree about what a turn is.
+        """
+        return [{
+            "session_id": session.id,
+            "sequence": row["sequence"],
+            "role": row["role"],
+            "body": row["rendered_body"],
+            "tool_names": row["tool_names"],
+            "is_guard_notice": row["is_guard_notice"],
+        } for row in self._normalise_rows(messages)]
+
+    @api.model
+    def _archive_rows(self, messages):
+        """`_render`'s turns in the archive's shape: whole bodies, plus identity.
+
+        Called by `turnstone.turn.archive_page` through the sync path, never by
+        the chat: the archive is a second record of the same accepted page, and
+        it is never read back into the view (§4).
+        """
+        return [{
+            "sequence": row["sequence"],
+            "role": row["role"],
+            "body": row["body"],
+            "tool_names": row["tool_names"],
+            "remote_timestamp": row["remote_timestamp"],
+            "remote_event_id": row["remote_event_id"],
+            "tool_call_digest": row["tool_call_digest"],
+            "fingerprint": row["fingerprint"],
+        } for row in self._normalise_rows(messages)]
+
+    @staticmethod
+    def _remote_timestamp(value):
+        """A row's own ``timestamp`` as a naive UTC datetime, or ``False``.
+
+        The field is remote-supplied and has never been read by this module, so
+        it is treated as untrusted input rather than parsed optimistically: the
+        mock and a real 1.8.3 row send epoch seconds, but the contract only says
+        "timestamp", so an ISO-8601 string is accepted too and anything else is
+        recorded as absent rather than guessed at. Naive UTC because that is what
+        an Odoo Datetime column stores (`fields.Datetime` is timezone-naive).
+        """
+        if value is None or value == "":
+            return False
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, (int, float)):
+            try:
+                return datetime.fromtimestamp(value, tz=timezone.utc).replace(
+                    tzinfo=None
+                )
+            except (OverflowError, OSError, ValueError):
+                return False
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return False
+            try:
+                return datetime.fromtimestamp(float(text), tz=timezone.utc).replace(
+                    tzinfo=None
+                )
+            except (OverflowError, OSError, ValueError):
+                pass
+            try:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return False
+            if parsed.tzinfo is not None:
+                parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+            return parsed
+        return False
+
+    @staticmethod
+    def _tool_call_digest(msg):
+        """A stable digest of a row's tool calls: their names and ids.
+
+        Part of the fingerprint (§3) and, on its own, what pairs a tool RESULT
+        with the call it answers: the names say what ran, the ids say which one.
+        Empty when the row called nothing, which is every user row and most
+        assistant ones.
+        """
+        calls = msg.get("tool_calls") or []
+        parts = []
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+            name = fn.get("name") or call.get("name") or ""
+            call_id = call.get("id") or fn.get("id") or ""
+            parts.append("%s:%s" % (name, call_id))
+        if not parts:
+            return False
+        return hashlib.sha1("\x1f".join(parts).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _fingerprint(role, remote_timestamp, body, tool_call_digest):
+        """§3's content identity: ``sha1(role \\0 timestamp \\0 body \\0 tools)``.
+
+        ``remote_timestamp`` contributes only when the row carried one, so a
+        server that sends no timestamps still produces a stable fingerprint over
+        what it did send. This is a DESCRIPTION of a turn, not a name for it —
+        two identical turns share one — which is why `turnstone.turn` has no
+        unique constraint on it and never keys on it.
+        """
+        stamp = ""
+        if remote_timestamp:
+            stamp = remote_timestamp.isoformat()
+        payload = "\x00".join([
+            role or "",
+            stamp,
+            body or "",
+            tool_call_digest or "",
+        ])
+        return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
     @staticmethod
     def _textless_marker(content):
@@ -312,6 +465,12 @@ class TurnstoneMessage(models.Model):
         adds the third rule (see the block comment above): a page that FILLS the
         limit is possibly partial, whatever its length relative to the mirror.
 
+        A page that fills the limit is also why supersession has to be
+        conservative: when a page may be a tail, a turn missing from it may
+        simply not have been served, so the archive appends what it sees and
+        retracts nothing. Only a page that is known whole — an authoritative
+        one, or one under the limit — is allowed to mark turns superseded.
+
         * A page that continues the mirror — it starts with what is stored, or
           repeats the mirror's tail after the window slid — is applied, with the
           stored turns the window slid past kept in front of it, so nothing
@@ -328,6 +487,16 @@ class TurnstoneMessage(models.Model):
         ``messages`` must be the RAW list the server sent: ``_render`` drops
         Turnstone's system plumbing, so a 200-row page can store fewer turns, and
         measuring the limit against the stored rows would miss a truncated page.
+
+        **The archive write happens here, and only where a page is ACCEPTED.**
+        That placement is the decision, not an implementation detail
+        (`decisions/001-durable-transcript-architecture.md` §1): a page the
+        guards above refuse archives nothing, because archiving it would file
+        turns under positions the conversation never had — an archive that
+        accepts everything is a rubbish bin with a durability story. The write
+        runs in the caller's savepoint, immediately before the view is replaced,
+        so the archive is never a superset of a view that failed to save nor a
+        subset of one that saved.
 
         A refusal changes nothing and returns the reason, which the session
         stores so the user (and the next investigator) can see why the mirror
@@ -366,10 +535,16 @@ class TurnstoneMessage(models.Model):
                     "loaded a session's history yet answers this way.",
                 ) % {"kept": len(stored)}
             if incoming == stored:
-                # The same transcript, row for row. Nothing to write — but the
-                # disclosure still belongs on the session, or the next poll would
-                # clear the note this one wrote and the transcript would look
-                # complete again two seconds later.
+                # The same transcript, row for row. The view needs no write —
+                # but the ARCHIVE is still written, because acceptance is what
+                # it records and this page was accepted. It is idempotent: an
+                # archive that already holds these turns matches all of them and
+                # appends nothing. It is also what lets an archive recover a
+                # view that was mirrored before this writer existed.
+                self._archive(session, messages, authoritative, at_limit, bool(existing))
+                # The disclosure still belongs on the session, or the next poll
+                # would clear the note this one wrote and the transcript would
+                # look complete again two seconds later.
                 return note
             if incoming == stored[:len(incoming)]:
                 # The page starts with the whole mirror, so it either IS the
@@ -378,11 +553,9 @@ class TurnstoneMessage(models.Model):
                 # partial view. A page that FILLS the limit and starts with the
                 # mirror takes this branch too: nothing stored is dropped, and
                 # `note` already says the conversation may be longer.
-                if len(incoming) == len(stored):
-                    return note  # nothing to write
-                existing.unlink()
-                self.sudo().create(self._numbered(session, page))
-                return note
+                return self._accept(
+                    session, messages, page, existing, at_limit, note,
+                )
             if len(incoming) < len(stored) and not at_limit:
                 # Shorter and not a prefix: a bounded/tail-only response, which
                 # drops the head. A rewind drops the tail, so it is a prefix and
@@ -398,9 +571,9 @@ class TurnstoneMessage(models.Model):
                 # differing list of the same length or longer is applied as
                 # given — that is what "replace, not append" means, and it is the
                 # behaviour every caller had before this rule existed.
-                existing.unlink()
-                self.sudo().create(self._numbered(session, page))
-                return note
+                return self._accept(
+                    session, messages, page, existing, at_limit, note,
+                )
 
             # At the limit and not a prefix of the mirror: either the window slid
             # forward (normal on a long conversation) or this page does not
@@ -429,7 +602,62 @@ class TurnstoneMessage(models.Model):
                 )
             # `keep == 0` means the page already starts with everything stored:
             # ordinary growth, and the plain disclosure computed above is right.
+            return self._accept(
+                session, messages, page, existing, at_limit, note,
+            )
 
+        # Reached two ways, and both are whole transcripts: an AUTHORITATIVE
+        # caller (it just rewound or cleared the remote itself), or a first sync
+        # with nothing stored to compare against.
+        return self._accept(
+            session, messages, page, existing, at_limit, note,
+            authoritative=authoritative,
+        )
+
+    def _archive(self, session, messages, authoritative, at_limit, view_had_rows):
+        """Record the page we were just told is the transcript. Then nothing.
+
+        Deliberately a separate call from the view write that follows it, and
+        deliberately FIRST: `decisions/001-durable-transcript-architecture.md`
+        §6 step 4 asks for "record what we were told, then show it". The order
+        is a matter of clarity rather than of correctness — both writes are in
+        the caller's savepoint, so neither can outlive the other — but the order
+        is also the one a reader needs in order to see that nothing is archived
+        on a page the guards refused, because every call to this method sits on
+        an accept path.
+
+        ``view_had_rows`` is whether the view was showing anything before this
+        page. Supersession means "the current view stopped showing it" (§2), so
+        a view that was already empty retracts nothing: an incoming page that
+        proves to be a prefix of the archive after a 404 left no turn behind that
+        the view used to show (§3, re-adopt after a 404).
+        """
+        self.env["turnstone.turn"].archive_page(
+            session, self._archive_rows(messages),
+            authoritative=authoritative,
+            # A page at the fetch limit may be a TAIL of a longer conversation,
+            # so it may add turns but must never retract one (§3, §7). An
+            # authoritative caller is different: it changed the remote
+            # transcript itself, so what it got back is the transcript.
+            page_may_be_partial=bool(at_limit) and not authoritative,
+            supersede_allowed=view_had_rows,
+        )
+
+    def _accept(self, session, messages, page, existing, at_limit, note,
+                authoritative=False):
+        """The ONE place an accepted page lands: archive first, then the view.
+
+        Every accept path in `_replace_transcript` returns through here, so the
+        rule "a refused page archives nothing" is a property of the shape of
+        this method's callers rather than a promise each branch has to remember.
+
+        `existing` is read before anything is written, so `view_had_rows`
+        describes the view this page is REPLACING — which is exactly what
+        supersession is a statement about.
+        """
+        self._archive(
+            session, messages, authoritative, at_limit, bool(existing),
+        )
         existing.unlink()
         if page:
             self.sudo().create(self._numbered(session, page))

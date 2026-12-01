@@ -206,6 +206,29 @@ class TurnstoneSession(models.Model):
              "for example a node that answered before it had loaded the history, or "
              "a bounded message tail. Empty when the mirror is following the server.",
     )
+    archive_identity = fields.Selection(
+        [
+            ("unknown", "Not yet verified"),
+            ("event_id", "Event id"),
+            ("fingerprint", "Content fingerprint"),
+        ],
+        default="unknown",
+        readonly=True,
+        help="How a turn is re-identified across syncs in the observed history "
+             "(`turnstone.turn`), as a capability of THIS session's server:\n\n"
+             "- Event id: every observed row carried an increasing `_event_id`, "
+             "so the archive can key on that name. The field is undocumented, so "
+             "this is evidence rather than a promise.\n"
+             "- Content fingerprint: `_event_id` was absent or not increasing on "
+             "some page, so identity falls back to `sha1(role, timestamp, body, "
+             "tool calls)`. It is a description, not a name: two identical turns "
+             "share one.\n"
+             "- Not yet verified: nothing has been observed yet.\n\n"
+             "The tier is a property of the session rather than of one row because "
+             "a page that loses its ids cannot be trusted for the rows around it "
+             "either, and demotion is one-way: silently trusting a field that "
+             "vanished is how an archive grows phantom duplicates.",
+    )
 
     @api.depends("pending_approval_json")
     def _compute_has_pending_approval(self):
