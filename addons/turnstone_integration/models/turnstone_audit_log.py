@@ -35,6 +35,8 @@ class TurnstoneAuditLog(models.Model):
             ("session_rewind", "Rewound a turn"),
             ("session_close", "Closed a session"),
             ("session_rename", "Renamed a conversation"),
+            ("session_archive", "Archived a conversation"),
+            ("session_unarchive", "Restored a conversation"),
             ("sync_remote_gone", "Session deleted on the server"),
             ("attachment_add", "Attached a file"),
             ("attachment_remove", "Removed an attachment"),
