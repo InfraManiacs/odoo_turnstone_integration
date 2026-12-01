@@ -1,0 +1,12 @@
+{
+  "name": "odoo-turnstone-integration",
+  "private": true,
+  "description": "Browser tooling for the Turnstone chat (screenshot evidence, not a build).",
+  "scripts": {
+    "browser-smoke": "node scripts/browser-smoke.mjs",
+    "browser-smoke:headed": "OTI_HEADED=1 node scripts/browser-smoke.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.65.1"
+  }
+}

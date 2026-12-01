@@ -529,8 +529,17 @@ def main():
         ADMIN_LOGIN, "Turnstone Admin (dev)", ADMIN_PASSWORD,
         [admin_group, "base.group_system"],
     )
+    # `base.group_user` is not decoration: without it Odoo treats the account as
+    # non-internal, `/web/session/authenticate` reports `is_internal_user: false`
+    # and `/odoo` redirects straight back to `/web/login_successful`. The JSON-RPC
+    # routes the seed verifies (`/turnstone/bootstrap`) still answer — which is how
+    # OTI-5897 passed while the chat UI was unreachable in a browser for this user.
+    # This login exists to click the chat, so it gets the web client. It grants
+    # nothing Turnstone-side: visibility is still the record rules', and this user
+    # still sees only the three sessions it owns.
     ordinary = ensure_user(
-        USER_LOGIN, "Turnstone User (dev)", USER_PASSWORD, [user_group],
+        USER_LOGIN, "Turnstone User (dev)", USER_PASSWORD,
+        [user_group, "base.group_user"],
     )
     conn = ensure_connection()
     partner = ensure_vendor()

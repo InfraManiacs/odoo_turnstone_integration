@@ -52,11 +52,22 @@ login does not work" is the one failure a dev stack must not have):
 | Login | Password | Groups |
 |---|---|---|
 | `oti-admin` | `admin` | Turnstone Administrator, Settings (`base.group_system`) |
-| `oti-user` | `user` | Turnstone User only |
+| `oti-user` | `user` | Turnstone User + `base.group_user` (the web client) |
 
 The split is the module's real permission model, and the stack proves it live: `oti-admin` sees all
 seven sessions, `oti-user` sees exactly the three they own. If a change to the record rules breaks
 that, it breaks visibly here rather than in a test.
+
+`base.group_user` on `oti-user` is what makes it an *internal* user, and that is a prerequisite for
+seeing the web client at all: without it `/odoo` redirects to `/web/login_successful` and the chat
+is unreachable in a browser, while the JSON-RPC routes still answer. It grants no Turnstone
+visibility — that is still entirely the record rules, which is why the three-session split above
+still holds with it.
+
+**Restart the server after changing it.** `_is_internal()` reads `sudo().has_group('base.group_user')`
+from the running process's group cache, so adding the group in the database is invisible to the
+server that is already up: `/web/session/authenticate` keeps answering `is_internal_user: false`
+until `docker restart oti_dev-odoo-1`. The symptom is a fix that looks like it did not apply.
 
 Six conversations, plus one child workstream, all owned between the two logins:
 
