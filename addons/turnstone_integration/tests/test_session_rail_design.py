@@ -302,9 +302,16 @@ class TestSessionRailDesign(TransactionCase):
     def test_a_row_shows_what_the_payload_actually_carries(self):
         """Name, relative time from `last_activity`, agent · message count,
         preview and the waiting indicator — each one bound to its field, with
-        the unbacked ones conditional rather than substituted."""
+        the unbacked ones conditional rather than substituted.
+
+        The name is bound through `this.railLabel(row)` rather than `row.name`
+        (OTI-5902): the title slot applies the precedence user rename / adopted
+        title → derived first-message label → placeholder, and `railRowLabel`
+        is where that order lives. It still reads `row.name`, so this is the
+        same binding with one documented step between the field and the text.
+        """
         for binding in (
-            "row.name",
+            "this.railLabel(row)",
             "this.timeFor(row)",       # last_activity (openedAt in Recents, OTI-5876)
             "row.agent_name",
             "this.countLabel(row)",    # message_count

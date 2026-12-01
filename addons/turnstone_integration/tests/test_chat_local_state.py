@@ -322,6 +322,94 @@ test("matching is one contiguous substring, never two words apart", () => {
     assert.equal(mod.matchesTitleFilter({ name: "Kafka lag" }, "kafka lag"), true);
 });
 
+// -- the title slot's precedence (OTI-5902) ---------------------------------
+//
+// `railRowLabel` is the one place the order is written down, so these cases
+// are the executable version of "user rename → adopted title → derived
+// first-message label": each one asserts a step, and the pair of the first two
+// is what makes the third safe.
+
+const PLACEHOLDER = "New session";
+
+const row = (fields) => ({
+    name: PLACEHOLDER,
+    name_is_placeholder: true,
+    preview: null,
+    agent_name: "Mock Chat Agent",
+    ...fields,
+});
+
+test("an untitled row shows the first user message, not the agent's name", () => {
+    // The exact defect: every Agent-card chat read "Mock Chat Agent", which
+    // distinguishes nothing. The derived label does.
+    const label = mod.railRowLabel(row({ preview: "What is our Q3 revenue?" }));
+    assert.equal(label, "What is our Q3 revenue?");
+    assert.notEqual(label, "Mock Chat Agent");
+    assert.equal(mod.railLabelIsDerived(row({ preview: "What is our Q3 revenue?" })), true,
+        "and the preview line is suppressed, so the row does not say it twice");
+});
+
+test("two untitled chats of one agent are told apart by their first message", () => {
+    const a = mod.railRowLabel(row({ preview: "What is our Q3 revenue?" }));
+    const b = mod.railRowLabel(row({ preview: "Which invoices are overdue?" }));
+    assert.notEqual(a, b);
+});
+
+test("a user rename wins, even while the row is otherwise untouched", () => {
+    const renamed = row({ name: "Quarterly close", name_is_placeholder: false,
+                          preview: "What is our Q3 revenue?" });
+    assert.equal(mod.railRowLabel(renamed), "Quarterly close");
+    assert.equal(mod.railLabelIsDerived(renamed), false,
+        "a real title still gets its own preview line");
+});
+
+test("an adopted Turnstone title wins over the derived label too", () => {
+    // Adoption writes `name` and clears the flag; from the client's side that
+    // is indistinguishable from a rename, and it must be: both are a title.
+    const adopted = row({ name: "And which of those are over 30 days?",
+                          name_is_placeholder: false,
+                          preview: "What is our Q3 revenue?" });
+    assert.equal(mod.railRowLabel(adopted), "And which of those are over 30 days?");
+});
+
+test("the derived label is bounded, with the ellipsis inside the budget", () => {
+    const long = "a".repeat(200);
+    const label = mod.railRowLabel(row({ preview: long }));
+    assert.equal(label.length, mod.RAIL_LABEL_LENGTH);
+    assert.equal(label.endsWith("…"), true);
+    assert.equal(mod.RAIL_LABEL_LENGTH, 60);
+});
+
+test("a label exactly at the limit is not elided", () => {
+    const exact = "b".repeat(mod.RAIL_LABEL_LENGTH);
+    assert.equal(mod.railRowLabel(row({ preview: exact })), exact);
+});
+
+test("a draft with nothing said yet keeps the placeholder", () => {
+    // No preview is not "an empty label" — nothing has been read about this
+    // conversation, so the row says the one true thing it knows.
+    assert.equal(mod.railRowLabel(row({ preview: null })), PLACEHOLDER);
+    assert.equal(mod.railRowLabel(row({ preview: "   " })), PLACEHOLDER);
+    assert.equal(mod.railLabelIsDerived(row({ preview: null })), false);
+});
+
+test("a row from a server without the flag is left exactly as it was", () => {
+    // `name_is_placeholder` arrives with this change; an older payload, or a
+    // row built by hand in another test, must render its name rather than
+    // being re-read as a placeholder (the client never guesses a rename).
+    assert.equal(mod.railRowLabel({ name: "Mock Chat Agent", preview: "hello" }),
+        "Mock Chat Agent");
+    assert.equal(mod.railRowLabel({ name: "Mock Chat Agent" }), "Mock Chat Agent");
+    assert.equal(mod.railLabelIsDerived({ name: "Mock Chat Agent", preview: "hello" }), false);
+});
+
+test("a missing row is the empty string, never a label", () => {
+    assert.equal(mod.railRowLabel(null), "");
+    assert.equal(mod.railRowLabel(undefined), "");
+    assert.equal(mod.railRowLabel({}), "");
+    assert.equal(mod.railLabelIsDerived(null), false);
+});
+
 // -- running them -----------------------------------------------------------
 
 let failed = 0;

@@ -259,14 +259,30 @@
                                         <div class="o_ts_rail_l1">
                                             <i t-if="row.depth" class="fa fa-level-up fa-rotate-90 o_ts_rail_sub"
                                                title="Subagent"/>
-                                            <span class="o_ts_rail_name" t-out="row.name"/>
+                                            <!-- The title slot, by precedence
+                                                 (OTI-5902): the row's own name
+                                                 (a user rename or Turnstone's
+                                                 adopted title) → the derived
+                                                 first-message label while the
+                                                 name is still the placeholder
+                                                 → the placeholder itself. See
+                                                 `railRowLabel`, which decides
+                                                 it in code and is driven by
+                                                 `tests/test_session_title`.
+                                                 Display only: the rename box
+                                                 edits `row.name`. -->
+                                            <span class="o_ts_rail_name" t-out="this.railLabel(row)"/>
                                             <span t-if="row.favourite" class="o_ts_rail_star"
                                                   title="Favourite">★</span>
                                         </div>
 
                                         <!-- Absent until the preview field
                                              exists. A stand-in would be a claim
-                                             about a conversation nothing read. -->
+                                             about a conversation nothing read.
+                                             Also absent when the title slot is
+                                             already showing this label, so an
+                                             untitled row does not print its one
+                                             message twice. -->
                                         <div t-if="this.previewFor(row)" class="o_ts_rail_preview"
                                              t-out="this.previewFor(row)"/>
 
@@ -296,7 +312,7 @@
                                              a storage read per row per poll. -->
                                         <span class="o_ts_rail_time" t-out="this.timeFor(row)"/>
                                         <button type="button" class="o_ts_rail_kebab"
-                                                t-att-aria-label="'Actions for ' + row.name"
+                                                t-att-aria-label="'Actions for ' + this.railLabel(row)"
                                                 t-att-aria-expanded="rail.sheetId === row.id ? 'true' : 'false'"
                                                 t-on-click.stop="() => this.openRowSheet(row)">···</button>
                                     </div>
@@ -308,7 +324,7 @@
                                             t-att-aria-current="state.session and state.session.id === row.id ? 'true' : null"
                                             t-on-click.stop="() => this.openRailRow(row)">
                                         <span class="o_ts_visually_hidden">
-                                            Open <t t-out="row.name"/>
+                                            Open <t t-out="this.railLabel(row)"/>
                                         </span>
                                     </button>
                                 </div>

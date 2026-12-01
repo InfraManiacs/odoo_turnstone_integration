@@ -208,11 +208,20 @@ class TurnstoneAgent(models.Model):
         return [t.strip() for t in raw.replace("\n", ",").split(",") if t.strip()]
 
     def action_start_session(self):
-        """Start a chat with this agent, from the backend."""
+        """Start a chat with this agent, from the backend.
+
+        The name is the session PLACEHOLDER, not the agent's name, for the same
+        reason `/turnstone/session/new_from_agent` seeds one (OTI-5902): a name
+        the adoption gate does not recognise leaves the session with no way to
+        ever take Turnstone's title, and every chat with this agent then reads
+        the same. This is the backend twin of the Agent card and it shares the
+        same bug, so it gets the same fix.
+        """
         self.ensure_one()
         self._check_user_allowed()
-        session = self.env["turnstone.session"].create({
-            "name": self.name,
+        Session = self.env["turnstone.session"]
+        session = Session.create({
+            "name": Session.placeholder_name(),
             "connection_id": self.connection_id.id,
             "agent_id": self.id,
             "kind": self.kind,

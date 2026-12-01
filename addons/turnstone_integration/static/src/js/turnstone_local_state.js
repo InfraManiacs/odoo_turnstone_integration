@@ -293,6 +293,79 @@ export function rememberOpenSession(uid, storage, value, now = new Date()) {
 }
 
 /**
+ * How much of the derived label a rail row shows.
+ *
+ * About one line at the rail's 400 px, and shorter than `PREVIEW_LENGTH` (140)
+ * because a title slot is narrower than the preview line under it: past ~60
+ * characters the row wraps and stops being a scannable list. The ellipsis is
+ * counted in the budget, so the label never exceeds it.
+ */
+export const RAIL_LABEL_LENGTH = 60;
+
+/**
+ * The text the rail draws in a row's TITLE slot.
+ *
+ * Precedence, highest first — and each step is a field, never an invention:
+ *
+ * 1. **the row's own title** (`row.name`): a name the user typed, or the one
+ *    `_detail_vals()` adopted from Turnstone. `name_is_placeholder` is false
+ *    once either has happened, so nothing here can override it.
+ * 2. **the title is still the placeholder**: stand in the bounded last-thing-
+ *    the-user-said label (`preview`, OTI-5868), clipped to `RAIL_LABEL_LENGTH`.
+ *    This is what tells two chats of the same agent apart before either has a
+ *    title — the whole point of OTI-5902, because the previous fallback WAS the
+ *    agent's name, so a rail of Agent-card chats read `Mock Chat Agent` over
+ *    and over.
+ * 3. **no preview yet** (a brand-new draft nobody has said anything in): the
+ *    placeholder itself. Nothing has been read about this conversation, so
+ *    there is nothing to say about it — see `design/chat-inventory.md`'s rule
+ *    that an element is drawn only when a field backs it.
+ *
+ * Deliberately a pure function of one row, exported here rather than living in
+ * `turnstone_rail.js`, because this module is the one the tests can drive with
+ * `node` (it imports nothing). It is also *display only*: `row.name` is what
+ * the rename box edits and what survives sync, so substituting a label can
+ * never be mistaken for a rename.
+ *
+ * Note the one deliberate asymmetry: `matchesTitleFilter` does NOT search the
+ * preview, so a placeholder row whose visible label is its preview is not
+ * found by words only that label shows. That is the existing, documented
+ * promise ("titles, agent names, skills — never words inside a conversation"),
+ * and widening it here would silently start matching transcript text.
+ */
+export function railRowLabel(row, limit = RAIL_LABEL_LENGTH) {
+    if (!row) {
+        return "";
+    }
+    const name = typeof row.name === "string" ? row.name : "";
+    if (!row.name_is_placeholder) {
+        return name;
+    }
+    const preview = typeof row.preview === "string" ? row.preview.trim() : "";
+    if (!preview) {
+        return name;
+    }
+    if (preview.length <= limit) {
+        return preview;
+    }
+    return preview.slice(0, limit - 1).trimEnd() + "…";
+}
+
+/**
+ * Whether `railRowLabel(row)` returned something derived rather than the title.
+ *
+ * The rail draws the preview as a SECOND line under the title. When the title
+ * slot is already the preview, that line would say the same thing twice, so the
+ * template drops it — this is the one question it has to ask to know.
+ */
+export function railLabelIsDerived(row) {
+    if (!row || !row.name_is_placeholder) {
+        return false;
+    }
+    return typeof row.preview === "string" && !!row.preview.trim();
+}
+
+/**
  * Whether a list row matches the search field.
  *
  * Case-insensitive substring over exactly the three fields the filter is honest
