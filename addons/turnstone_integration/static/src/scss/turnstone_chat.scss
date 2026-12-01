@@ -13,13 +13,21 @@
 //  / prose `#37342f` — plus the surface, hairline and accent steps the same
 //  mockup defines beside them.
 //
-//  Which palette is active:
-//    * `[data-bs-theme="dark"]` on the element (or an ancestor), if something
-//      ever sets it — Bootstrap's own convention, honoured for free;
-//    * otherwise the OS preference. Odoo 19 ships with `$enable-dark-mode:
-//      false` and never writes `data-bs-theme`, so `prefers-color-scheme` is
-//      what actually decides on a stock install, and a user who runs their
-//      desktop dark gets the dark rail.
+//  Which palette is active — and why it is NOT the operating system:
+//    * The **light** tokens below are the unconditional default, so a stock
+//      install renders light and matches Odoo's own light chrome.
+//    * `[data-bs-theme="dark"|"light"]` on the element (or an ancestor) wins
+//      over that default, in both directions. Bootstrap's own convention,
+//      honoured for free, and it is what the chat's own theme switch sets.
+//    * `@media (prefers-color-scheme)` deliberately decides NOTHING here.
+//      Odoo 19 has no user theme setting at all (`$enable-dark-mode: false`,
+//      `ir.http.color_scheme()` returns `light` unconditionally, no theme
+//      field on `res.users`, nothing writes `data-bs-theme` anywhere), so
+//      reading the OS was the chat inventing a preference the product does
+//      not have — and it is why a user on a dark desktop got a dark chat
+//      sitting inside light Odoo. The preference is now explicit and per
+//      user (`res.users.turnstone_chat_theme`, written by the rail's theme
+//      switch) and reaches this file as `data-bs-theme` on the chat root.
 //
 //  Scope is `.o_turnstone_chat` rather than `:root` on purpose: this module's
 //  palette must not repaint Odoo's backend chrome around it.
@@ -53,29 +61,10 @@
     --ts-rail-width: 400px;
 }
 
-@media (prefers-color-scheme: dark) {
-    .o_turnstone_chat {
-        --ts-field: #0f0f10;
-        --ts-surface: #161617;
-        --ts-surface-2: #1c1c1e;
-        --ts-prose: #c9c9c9;
-        --ts-prose-dim: #8f8f92;
-        --ts-faint: #5c5c60;
-        --ts-rule: #{rgba(255, 255, 255, 0.08)};
-        --ts-rule-dash: #{rgba(255, 255, 255, 0.22)};
-        --ts-ink: #f2f2f3;
-        --ts-amber: #e0a63c;
-        --ts-accent: #f2f2f3;
-        --ts-accent-ink: #111111;
-        --ts-sheet: #1a1a1c;
-        --ts-scrim: #{rgba(0, 0, 0, 0.6)};
-        --ts-error: #f08a8a;
-        --ts-think: #141415;
-        --ts-green: #3fb950;
-    }
-}
-
-// An explicit theme wins over the OS preference, in both directions.
+// An explicit theme wins over the light default, in both directions. On a stock
+// Odoo 19 nothing sets the attribute on an *ancestor* (no user theme exists) —
+// the chat sets it on its own root from the user's stored preference, and the
+// ancestor half stays for a future Odoo that grows a real theme setting.
 [data-bs-theme="dark"] .o_turnstone_chat,
 .o_turnstone_chat[data-bs-theme="dark"] {
     --ts-field: #0f0f10;
@@ -188,6 +177,44 @@
     .o_ts_rail_new_open {
         // Nothing to open twice: the button says "Close" while the form is up.
         opacity: 0.75;
+    }
+
+    // The chat's palette switch (OTI-5899). A quiet icon button rather than a
+    // pill: it is a personal preference, not an action on the list, and the
+    // accent pill beside it is where the eye should go. Its colours are tokens
+    // like everything else, so it repaints with the palette it switches.
+    .o_ts_rail_theme {
+        display: grid;
+        flex: none;
+        place-items: center;
+        width: 32px;
+        height: 32px;
+        padding: 0;
+        border: 1px solid var(--ts-rule);
+        border-radius: 999px;
+        background-color: transparent;
+        color: var(--ts-prose-dim);
+        cursor: pointer;
+
+        svg {
+            width: 15px;
+            height: 15px;
+            fill: none;
+            stroke: currentColor;
+            stroke-width: 1.6;
+            stroke-linecap: round;
+            stroke-linejoin: round;
+        }
+
+        &:hover:not(:disabled) {
+            background-color: var(--ts-surface);
+            color: var(--ts-ink);
+        }
+
+        &:disabled {
+            opacity: 0.5;
+            cursor: default;
+        }
     }
 
     .o_ts_rail_secondary {
