@@ -475,21 +475,24 @@ class Smoke {
     /**
      * The start-up half of the contract: a dark OS must not theme the chat.
      *
-     * This runs on the page a person actually lands on, before anything is
-     * clicked, and its premise is proven first — the context really is emulating
-     * `prefers-color-scheme: dark`. On such a page the chat must be LIGHT: that
-     * is the whole of OTI-5899. Before it, a user on a dark desktop got a dark
-     * chat sitting inside light Odoo, which is a preference Odoo 19 does not
-     * even have.
+     * This runs on the page a person actually lands on, before anything else
+     * touches it, and its premise is proven first — the context really is
+     * emulating `prefers-color-scheme: dark`. On such a page the chat must be
+     * LIGHT: that is the whole of OTI-5899. Before it, a user on a dark desktop
+     * got a dark chat sitting inside light Odoo, which is a preference Odoo 19
+     * does not even have.
      *
      * A stored preference of `dark` — left behind by an earlier run that was
-     * killed before it restored `light` — is reported rather than failed on:
-     * the product is right and the database is dirty, and a harness that fails
-     * on that is the noise this ticket is about. `selectTheme` then drives it
-     * back to light through the control, like a person would.
+     * killed before it restored `light` — is a dirty database, not a product
+     * defect, so the check does not fail on it. It also must not SKIP on it: an
+     * assertion that quietly does not run is the failure mode this ticket is
+     * about, in miniature. So the theme is first driven back to light through
+     * the rail's control, exactly as a person would put it back, and the
+     * dark-OS assertion then runs unconditionally on the result.
      */
     async assertDarkOsDoesNotTheme(page, user) {
-        const seen = await this.readTheme(page);
+        const where = `landing page, ${user.login}`;
+        let seen = await this.readTheme(page);
         check(
             seen.osDark,
             `the browser context is not emulating a dark OS as "${user.login}", so "a dark OS does not theme the chat" cannot be checked`,
@@ -498,14 +501,20 @@ class Smoke {
 
         if (seen.attr !== "light") {
             this.log(
-                `    note  the stored preference for ${user.login} is ${JSON.stringify(seen.attr)} — left by an earlier run; restoring light before asserting`
+                `    note  the stored preference for ${user.login} was ${JSON.stringify(seen.attr)} — left by an earlier run; putting it back to light first`
             );
-            return;
+            await this.selectTheme(page, "light", where);
+            seen = await this.readTheme(page);
         }
 
         check(
+            seen.attr === "light",
+            `${where}: the chat is ${JSON.stringify(seen.attr)} on a dark-OS page, expected "light" — light is the default whatever the desktop says`,
+            { seen, hint: "OTI-5899: the palette is the user's stored preference, not the OS's" }
+        );
+        check(
             seen.rail === THEME_FIELD.light || seen.main === THEME_FIELD.light,
-            `a dark OS themed the chat: prefers-color-scheme is dark and data-bs-theme says "light", but the panes are rail ${seen.rail} / main ${seen.main}, expected ${THEME_FIELD.light}`,
+            `${where}: a dark OS themed the chat: prefers-color-scheme is dark and data-bs-theme says "light", but the panes are rail ${seen.rail} / main ${seen.main}, expected ${THEME_FIELD.light}`,
             { seen, hint: "something is reading prefers-color-scheme again — OTI-5899 removed exactly that" }
         );
 
