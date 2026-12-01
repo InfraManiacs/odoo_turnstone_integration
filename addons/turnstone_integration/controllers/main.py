@@ -138,38 +138,61 @@ class TurnstoneController(http.Controller):
           ignored rather than raising: a malformed hint must not cost the user
           their whole sidebar.
 
-        Access is the record rules' decision, not this method's: the search
-        below runs as the caller, so a user sees their own sessions and a
-        manager sees all — never another user's, and never another company's
-        (the connection rule scopes the servers).
+        **The rail is the caller's own sessions for everyone, managers
+        included.** Access *per se* is the record rules' decision — this method
+        never widens or narrows what a user may read — but a listing is a
+        different question from a permission, and the rules cannot answer it:
+        `rule_session_manager` is `[(1, '=', 1)]`, deliberately, so a manager's
+        `search()` returns every session in the database. That is right for the
+        **Sessions table view** and for opening any session by id (deep links,
+        `action_open_chat`), and wrong for a sidebar: an admin's rail was every
+        user's chats, which is a sea of other people's work rather than a list
+        of their own.
+
+        So the owner is an explicit term on every search below, and the record
+        rules still apply on top of it: `user_id` narrows a manager's view to
+        their own sessions, and the ordinary user's `rule_session_own` already
+        says the same thing. `include_id` does not widen it either — it rescues
+        a row from outside the two tiers, not from another owner. Neither the
+        rule nor the table view changes.
         """
+        owner = request.env.user
         Session = request.env["turnstone.session"]
         # Two tiers, because one window over everything lets a long history of
         # closed chats push a live one out of the sidebar. Open sessions keep
         # the original 60-row budget; closed ones are appended after them,
         # bounded, so a chat the user closed stays reachable without ever
         # displacing work in progress.
-        sessions = Session.search([("state", "!=", "closed")], limit=60)
-        closed = Session.search(
-            [("state", "=", "closed"), ("id", "not in", sessions.ids)], limit=20,
+        sessions = Session.search(
+            [("user_id", "=", owner.id), ("state", "!=", "closed")], limit=60,
         )
+        closed = Session.search([
+            ("user_id", "=", owner.id),
+            ("state", "=", "closed"),
+            ("id", "not in", sessions.ids),
+        ], limit=20)
         sessions |= closed
         # The session being opened may be older than either window (a long
         # sidebar), so fetch it explicitly rather than dropping the user onto a
-        # conversation that appears nowhere. Through search(), not browse(): the
-        # record rules still decide whether it comes back.
+        # conversation that appears nowhere. Still the caller's own: the hint
+        # names a row, it does not lend one.
         keep = self._as_ids(include_id)
         missing = [i for i in keep if i not in sessions.ids]
         if missing:
-            sessions |= Session.search([("id", "in", missing)])
+            sessions |= Session.search([
+                ("user_id", "=", owner.id), ("id", "in", missing),
+            ])
 
         # Pull in subagents of everything listed, whatever their state. A
         # coordinator closes its children when it is done, so filtering them out
         # would make the tree appear only while you happen to be standing on a
-        # child — it would vanish the moment you went back to the parent.
+        # child — it would vanish the moment you went back to the parent. The
+        # roll-up follows the caller's own sessions, so it cannot reach into
+        # somebody else's tree: `parent_ws` is drawn from the rows above.
         parent_ws = [s.ws_id for s in sessions if s.ws_id]
         if parent_ws:
             children = Session.search([
+                ("user_id", "=", owner.id),
                 ("parent_ws_id", "in", parent_ws),
                 ("id", "not in", sessions.ids),
             ], limit=60)

@@ -427,14 +427,25 @@ class TestPerCallerState(OrganisationFixture):
         self.assertEqual(row["group_id"], group_id)
         self.assertEqual(row["group_name"], FOLDER)
 
-    def test_a_manager_listing_another_users_session_sees_their_own_empty_state(self):
-        """THE case: the rail is scoped to the person looking at it.
+    def test_a_manager_listing_another_users_session_gets_no_row_at_all(self):
+        """The rail is scoped to the person looking at it — since OTI-5903.
 
-        Not "the manager has no row" — that is the easy half, and it is what the
-        record rules happen to say today. The claim is that the *values* on the
-        row are the manager's, so a manager who has arranged nothing of their own
-        sees an unstarred, unpinned, unfiled chat even though the owner starred,
-        pinned and filed it a moment ago.
+        This case used to assert something weaker: that the manager's rail did
+        carry the owner's chat, but with the *manager's* (empty) star, pin and
+        folder on the row. OTI-5903 decided the row should not be there at all —
+        an admin's rail was every user's chats, which is why it read as a sea of
+        other people's work — so the route-level question "whose values are on
+        that row" no longer has an answer here.
+
+        The value-scoping itself is still real and still pinned, at the model
+        layer where a row for somebody else's session still produces one:
+        ``TestListPayloadCost.test_a_row_for_another_person_carries_the_callers_values``.
+        Keeping the two apart is the point — this case is about *which rows the
+        rail lists*, that one about *whose opinion a row carries when one is
+        built*.
+
+        The manager's way to see the owner's chat is the Sessions table view,
+        which is untouched; see ``test_session_rail_scope``.
         """
         session, group_id = self.arrange_the_owners_chat()
         self.login(self.manager)
@@ -442,11 +453,11 @@ class TestPerCallerState(OrganisationFixture):
         payload = self.rpc("/turnstone/bootstrap")
 
         self.assertNotIn("error", payload, payload.get("error"))
-        row = self.row_for(payload, session)
-        self.assertFalse(row["favourite"], "the manager saw the owner's star")
-        self.assertFalse(row["pinned"], "the manager saw the owner's pin")
-        self.assertIsNone(row["group_id"], "the manager saw the owner's folder")
-        self.assertIsNone(row["group_name"], "the manager saw the owner's folder name")
+        listed = [row["id"] for row in payload.get("sessions") or []]
+        self.assertNotIn(
+            session.id, listed,
+            "another user's chat was in the manager's rail (OTI-5903)",
+        )
         self.assertFalse(
             self.starred(self.manager, session),
             "reading the list must not have created a preference row",
