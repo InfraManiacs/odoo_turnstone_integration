@@ -353,9 +353,59 @@
             outline: 2px solid var(--ts-amber);
             outline-offset: -2px;
         }
+
+        &:hover {
+            color: var(--ts-prose-dim);
+        }
+    }
+
+    // A folded section is a heading with a count, so it needs to read as a
+    // heading rather than as the top of a list that happens to be short: the
+    // label keeps its own line and gets a hairline under it, the rows that
+    // would have followed are where the eye stops. Nothing here hides the
+    // count — the count is the whole reason a folded section is legible.
+    .o_ts_rail_group_folded {
+        padding-bottom: 8px;
+        border-bottom: 1px solid var(--ts-rule);
+    }
+
+    // The disclosure triangle. Drawn for every section, open or folded, and
+    // rotated for open — one shape that changes, so the rail does not grow and
+    // shrink a glyph that moves the label under the cursor. Same triangle as
+    // the folded tool run (`o_ts_think_chev`), because it is the same
+    // gesture.
+    .o_ts_rail_group_chev {
+        flex: none;
+        width: 8px;
+        height: 8px;
+        color: var(--ts-faint);
+        stroke: currentColor;
+        transition: transform 0.15s;
+    }
+
+    .o_ts_rail_group_label[aria-expanded="true"] .o_ts_rail_group_chev {
+        transform: rotate(90deg);
+    }
+
+    // A folded heading is a control worth pointing at, so its chevron comes up
+    // to the label's own weight; an open one can stay quiet.
+    .o_ts_rail_group_label[aria-expanded="false"] .o_ts_rail_group_chev {
+        color: var(--ts-mid);
+    }
+
+    // The rail's only motion is the breathing waiting dot; a rotated chevron
+    // that animates is motion nobody asked for.
+    @media (prefers-reduced-motion: reduce) {
+        .o_ts_rail_group_chev {
+            transition: none;
+        }
     }
 
     .o_ts_rail_group_name {
+        // Takes the slack in the label's flex row, so a long name ellipsises and
+        // pushes the count right instead of overlapping it.
+        flex: 1;
+        min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -369,6 +419,11 @@
         // No opacity: at 0.8 the mid grey composites to 3.20:1 (light) / 3.51:1
         // (dark), under AA. Weight alone separates it from the label's name.
         font-weight: 400;
+        // The count is the one thing a folded section has to say, so it is not
+        // allowed to be squeezed to nothing by a long group name: the name
+        // ellipsises (`o_ts_rail_group_name`), the count keeps its digits.
+        flex: none;
+        font-variant-numeric: tabular-nums;
     }
 
     .o_ts_rail_tag {

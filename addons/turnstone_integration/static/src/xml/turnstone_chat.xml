@@ -243,7 +243,13 @@
                 </div>
 
                 <t t-else="">
-                    <t t-foreach="this.railGroups" t-as="group" t-key="group.key">
+                    <!-- `railVisibleGroups`, not `railGroups`: any section with
+                         no rows is dropped before a header is drawn for it
+                         (OTI-5932). A label, a count of 0 and a chevron that
+                         opens onto nothing is the one shape worse than a long
+                         list — and a group the caller made and never filled is
+                         a normal thing to have. -->
+                    <t t-foreach="this.railVisibleGroups" t-as="group" t-key="group.key">
                         <div class="o_ts_rail_group">
                             <!-- The label is the section's control, so it is a
                                  real button: focusable and Enter/Space operable
@@ -255,9 +261,29 @@
                                  state) because the list is re-rendered from a
                                  2s poll — see `toggleRailGroup`. -->
                             <button type="button" class="o_ts_rail_group_label"
-                                    t-att-aria-expanded="this.railGroupCollapsed(group.key) ? 'false' : 'true'"
+                                    t-att-class="{ 'o_ts_rail_group_folded': this.railGroupCollapsed(group) }"
+                                    t-att-aria-expanded="this.railGroupCollapsed(group) ? 'false' : 'true'"
                                     t-on-click="() => this.toggleRailGroup(group.key)">
+                                <!-- The section's state, drawn twice: once as a
+                                     shape for the eye and once as a word for the
+                                     screen reader. A folded section that shows
+                                     only a count reads as a section with a count
+                                     and nothing else — the chevron is what says
+                                     the rows are behind it, not missing. -->
+                                <svg class="o_ts_rail_group_chev" viewBox="0 0 10 10" aria-hidden="true">
+                                    <path d="M3 1.5 7 5 3 8.5" fill="none" stroke-width="1.5"
+                                          stroke-linecap="round"/>
+                                </svg>
+                                <span class="o_ts_visually_hidden"
+                                      t-out="this.railGroupCollapsed(group) ? 'Collapsed' : 'Expanded'"/>
                                 <span class="o_ts_rail_group_name" t-out="group.label"/>
+                                <!-- The count stays while the section is
+                                     folded, and it is why a folded section
+                                     cannot be mistaken for an empty one: a
+                                     heading that says "238" is a list you can
+                                     open. Same reason it never reads "0" — a
+                                     section with no rows has no header at all
+                                     (`railVisibleGroups`). -->
                                 <span class="o_ts_rail_count" t-out="group.rows.length"/>
                                 <!-- The mockup's badge, and the whole point of it:
                                      this list is a note this browser keeps, not a
@@ -268,7 +294,7 @@
                                       t-out="group.note"/>
                             </button>
 
-                            <t t-if="!this.railGroupCollapsed(group.key)">
+                            <t t-if="!this.railGroupCollapsed(group)">
                                 <t t-foreach="group.rows" t-as="row" t-key="row.id">
                                     <!-- The row is a list item, not a button: a
                                          button cannot contain the kebab button, and

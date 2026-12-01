@@ -138,6 +138,36 @@ function hasField(row, key) {
 }
 
 /**
+ * How many rows a section may draw before the rail folds it on first load.
+ *
+ * The owner's complaint is the rail ballooning: a few hundred conversations,
+ * every section drawn, nothing findable. Past this many rows a section is
+ * worth more as a heading carrying its count than as a wall of rows — and the
+ * count is what makes that honest, because a folded section that says "238" is
+ * a section you can open, not one that is empty.
+ *
+ * Four, not one: a section a reader can take in at a glance should just be
+ * there. Folding three conversations to save three lines is noise added to
+ * save nothing, and it is what makes a collapsed-by-default rail look empty.
+ */
+export const RAIL_AUTO_FOLD_OVER = 4;
+
+/**
+ * The sections never folded on first load, whatever their size.
+ *
+ * These three are where a returning reader looks first — the conversations this
+ * browser opened, the ones deliberately pinned and the ones deliberately
+ * starred — so folding them by count would hide exactly the rows a person
+ * opened the rail for. A large Favourites is a large *deliberate* list, and it
+ * is still the right thing to show.
+ *
+ * `filter` is the fourth for a different reason: a reader who typed a query is
+ * asking to see the matches, and folding the matches away would answer with a
+ * count of the thing they asked for instead of the thing they asked for.
+ */
+const RAIL_ALWAYS_OPEN = new Set(["recents", "pinned", "favourites", "filter"]);
+
+/**
  * Rail behaviour for the chat component.
  *
  * A mixin rather than a rewrite of `TurnstoneChat`: the conversation side of
@@ -172,8 +202,15 @@ export function RailMixin(Base) {
                 // the DOM) would be rebuilt open under the reader. A section the
                 // reader closed has to stay closed across every poll, not one.
                 //
-                // Collapsed is an entry carrying `true`; the default (every
-                // section open on first render) stays #5932's decision to change.
+                // Collapsed is an entry carrying `true` (OTI-5932).
+                //
+                // Only a reader's own choice is ever written here. The default
+                // fold for a long section is *not* seeded into this map, and
+                // that is deliberate: a seeded entry cannot tell "the reader
+                // opened the section the rail folded" from "the reader closed
+                // a section the rail left open", because `false` and absent mean
+                // different things to the next poll. `railGroupCollapsed` reads
+                // this first and falls back to the one-time default.
                 collapsedGroups: {},
                 // An action in flight, so the sheet can lock that one option.
                 busy: null,
@@ -354,6 +391,20 @@ export function RailMixin(Base) {
             return out;
         }
 
+        /**
+         * The sections that have at least one row.
+         *
+         * Every section `railGroups` emits is non-empty by construction today
+         * (`take()` only pushes when it has rows), but the rail draws from this
+         * rather than from `railGroups` so a header can never be left over a
+         * section with nothing under it — a label with a count of 0 and a
+         * chevron that opens onto nothing is the one shape worse than a long
+         * list. The empty state keeps reading `railGroups`; the two agree.
+         */
+        get railVisibleGroups() {
+            return this.railGroups.filter((group) => group.rows.length > 0);
+        }
+
         /** True when the list has nothing to show and the empty state should. */
         get railEmpty() {
             return !this.railGroups.some((g) => g.rows.length);
@@ -370,11 +421,38 @@ export function RailMixin(Base) {
          * Is this section folded shut?
          *
          * Read by the template for both the rows (they are not drawn) and the
-         * label's `aria-expanded`, so the two can never disagree: one map is
+         * label's `aria-expanded`, so the two can never disagree: one answer is
          * the whole truth about what is on screen.
+         *
+         * A reader's own choice in `rail.collapsedGroups` always wins. Absent
+         * there, the section follows the first-render default (OTI-5932) —
+         * which is a *function of the section*, not a stored decision, so a
+         * section that grows past the fold threshold after a poll is still
+         * open if the reader opened it. That is the difference that makes the
+         * default safe: it is re-evaluated, but the reader's answer to it is
+         * not.
          */
-        railGroupCollapsed(key) {
-            return !!this.rail.collapsedGroups[key];
+        railGroupCollapsed(group) {
+            const chosen = this.rail.collapsedGroups[group.key];
+            return chosen === undefined ? this.foldOnFirstRender(group) : !!chosen;
+        }
+
+        /**
+         * Whether a section starts folded (OTI-5932).
+         *
+         * Chosen per section so the rail is neither empty nor a wall: the
+         * sections a returning reader looks for first stay open, and any other
+         * section longer than `RAIL_AUTO_FOLD_OVER` starts folded with its
+         * count showing. A rail holding three conversations therefore renders
+         * exactly as it did before this rule existed — nothing folded, nothing
+         * to un-fold — while a rail holding two hundred renders as a handful of
+         * headings that open.
+         */
+        foldOnFirstRender(group) {
+            if (RAIL_ALWAYS_OPEN.has(group.key)) {
+                return false;
+            }
+            return group.rows.length > RAIL_AUTO_FOLD_OVER;
         }
 
         /**
@@ -388,12 +466,21 @@ export function RailMixin(Base) {
          * assignment on the reactive object, never a `delete`, so Owl's proxy
          * records it whether this is the first click on the key or the second.
          *
+         * Writing `false` as well as `true` is what makes the click final: the
+         * default is overridden for this section from the first click on, in
+         * both directions, so a section the reader opened never re-folds under
+         * them when a poll makes it longer.
+         *
          * The key is the section's own `group.key` (`recents`, `pinned`, `rest`,
          * `filter`, `group:<id>`), so a section keeps its fold when the rows
          * inside it change — a rename or a new conversation does not unfold it.
          */
         toggleRailGroup(key) {
-            this.rail.collapsedGroups[key] = !this.rail.collapsedGroups[key];
+            const group = this.railVisibleGroups.find((g) => g.key === key);
+            if (!group) {
+                return;
+            }
+            this.rail.collapsedGroups[key] = !this.railGroupCollapsed(group);
         }
 
         // -- what this browser remembers ---------------------------------------
