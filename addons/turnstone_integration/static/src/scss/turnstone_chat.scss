@@ -125,7 +125,14 @@
     overflow: hidden;
 
     .o_ts_rail {
-        width: var(--ts-rail-width);
+        // The rail YIELDS on narrow viewports instead of holding a flat 400px
+        // (OTI-5933). Fixed at 400px the conversation fell to 400px at 800px
+        // wide and to 361px at 761px — a narrower reading column than the
+        // navigation column beside it. 28vw is 403px at 1440, so the clamp
+        // lands on 400 and wide screens are pixel-identical to before; below
+        // that it shrinks, and the 280px `min-width` below is the floor. No
+        // breakpoint is needed: this is one continuous ramp.
+        width: clamp(280px, 28vw, 400px);
         min-width: 280px;
         flex: none;
         display: flex;
