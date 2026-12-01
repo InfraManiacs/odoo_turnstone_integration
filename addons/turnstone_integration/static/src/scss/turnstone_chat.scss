@@ -614,7 +614,19 @@
         pointer-events: auto;
     }
 
-    .o_ts_visually_hidden {
+    // Text a screen reader reads and a person does not see. ONE block, two
+    // names: the rail's markup has always said `.o_ts_visually_hidden` and the
+    // composer's attach label has always said `.o_ts_sr`. `.o_ts_sr` had no
+    // rule at all until OTI-5927 — so the label laid out as ordinary text,
+    // wrapped to two lines inside a 34px circle and spilled out of it. Grouping
+    // the two selectors is what stops them drifting into different techniques.
+    //
+    // Absolute, 1px and clipped — deliberately NOT `display: none` or
+    // `visibility: hidden`, both of which remove the text from the
+    // accessibility tree. Hiding this text visually is the fix; deleting it
+    // would leave the control with no accessible name at all.
+    .o_ts_visually_hidden,
+    .o_ts_sr {
         position: absolute;
         width: 1px;
         height: 1px;
@@ -1707,15 +1719,32 @@
         opacity: 0.6;
     }
 
+    // A FIXED 34px control, not a box sized by what is inside it. This is a
+    // `<label>` wrapping an svg, an `<input type=file>` and the label's own
+    // text (`<span class="o_ts_sr">`, hidden by the utility above), so every
+    // dimension a child could influence is stated instead: `width`/`height`
+    // with `box-sizing: border-box` and no padding, `flex: none` so the pill's
+    // flex row cannot stretch it, `position: relative` so the absolutely
+    // positioned sr-only span is contained by this button rather than by some
+    // ancestor, and `overflow: hidden` so anything still mis-styled is clipped
+    // inside the circle instead of spilling out of it. `line-height: 1`
+    // removes the last way a text child could raise the box.
     .o_ts_pill_plus {
+        position: relative;
         display: grid;
         flex: none;
         place-items: center;
+        box-sizing: border-box;
         width: 34px;
         height: 34px;
+        min-width: 34px;
+        min-height: 34px;
         margin-bottom: 5px;
+        padding: 0;
+        overflow: hidden;
         border-radius: 50%;
         color: var(--ts-prose-dim);
+        line-height: 1;
         cursor: pointer;
 
         &:hover {
