@@ -415,6 +415,17 @@ Written against 19.0 and tested on `odoo:19.0-20260926`. Things that changed fro
 
 ## Development
 
+For looking at the UI with realistic data in it, use the persistent stack — one command up,
+seeded, and the database survives a restart:
+
+```sh
+scripts/dev-up.sh          # prints the URL, both logins, and how to reseed
+scripts/dev-down.sh        # stops it; KEEPS the database (--purge deletes it)
+```
+
+See `how-to/local-dev-environment.md`. The bare commands below are the same stack without the
+mock, the seeded users or the seeded conversations:
+
 ```sh
 docker compose logs -f odoo
 docker compose exec odoo odoo --config=/etc/odoo/odoo.conf \
