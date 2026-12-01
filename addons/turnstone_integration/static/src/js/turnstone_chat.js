@@ -106,6 +106,18 @@ export class TurnstoneChat extends RailMixin(Component) {
             busy: null,
             adoptWsId: "",
             isManager: false,
+            // The chat's own palette: "light" or "dark", from the user's stored
+            // preference (`res.users.turnstone_chat_theme`) and changed by the
+            // rail's switch. Light until bootstrap answers, so the first paint
+            // is never dark by accident — Odoo is light, and the chat matches
+            // the chrome around it.
+            //
+            // NOT read from `prefers-color-scheme`: Odoo 19 has no user theme
+            // setting to inherit (see static/src/scss/turnstone_chat.scss and
+            // models/res_users.py), and reading the operating system was the
+            // bug — a dark desktop painted a dark chat inside light Odoo.
+            chatTheme: "light",
+            themeBusy: false,
         });
 
         // Rendered markdown is cached per message id + body so a poll that
@@ -217,6 +229,10 @@ export class TurnstoneChat extends RailMixin(Component) {
         this.syncRailGroups(res);
         this.state.showTools = res.show_tool_calls !== false;
         this.state.isManager = !!res.is_manager;
+        // Applied before the first transcript renders, and re-applied on every
+        // bootstrap: the attribute lives on the chat root, so the token blocks
+        // in the stylesheet take over from the moment it is set.
+        this.state.chatTheme = res.chat_theme === "dark" ? "dark" : "light";
         this.idleInterval = Math.max(this.pollInterval * 3, 5000);
         this.pollInterval = res.poll_interval || 2000;
         this.state.newSession.connection_id =
@@ -577,6 +593,70 @@ export class TurnstoneChat extends RailMixin(Component) {
         }
         this.navStack.pop();
         await this.openSession(target.id, { push: false });
+    }
+
+    // -- the chat's own palette -------------------------------------------
+
+    /**
+     * `data-bs-theme` for the chat root.
+     *
+     * The stylesheet declares the light tokens unconditionally and the dark
+     * ones under `[data-bs-theme="dark"]`, so the whole switch is this one
+     * attribute — there is no per-rule colour to change, and a token the dark
+     * palette forgets cannot fall back to a light value.
+     *
+     * Set on `.o_turnstone_chat` itself, never on `html`: this module's palette
+     * must not repaint Odoo's chrome around the chat, and an ancestor attribute
+     * would also be picked up by anything else in the backend that honours it.
+     */
+    get chatThemeAttr() {
+        return this.state.chatTheme === "dark" ? "dark" : "light";
+    }
+
+    /**
+     * Switch the chat between light and dark, for this user, on the server.
+     *
+     * The attribute moves first, so the click is answered on the same frame —
+     * a palette that waits for a round-trip feels broken. If the write fails the
+     * attribute goes back and the server's own words are shown: a preference
+     * that only existed until the next reload would be worse than no switch.
+     *
+     * Deliberately not optimistic about the *stored* value: `state.chatTheme`
+     * follows the server's answer, so two tabs cannot disagree about what the
+     * next reload will show.
+     */
+    async toggleTheme() {
+        if (this.state.themeBusy) {
+            return;
+        }
+        const before = this.state.chatTheme;
+        const next = before === "dark" ? "light" : "dark";
+        this.state.themeBusy = true;
+        this.state.chatTheme = next;
+        try {
+            const res = await rpc("/turnstone/chat/theme", { theme: next });
+            if (res && res.error) {
+                this.state.chatTheme = before;
+                this.notification.add(res.error, {
+                    type: "danger",
+                    title: _t("Turnstone"),
+                });
+                return;
+            }
+            this.state.chatTheme = res && res.theme === "dark" ? "dark" : "light";
+        } catch (error) {
+            this.state.chatTheme = before;
+            const detail =
+                (error && error.data && error.data.message) || (error && error.message);
+            this.notification.add(
+                detail
+                    ? _t("The theme could not be saved (%(detail)s).", { detail })
+                    : _t("The theme could not be saved."),
+                { type: "danger", title: _t("Turnstone") }
+            );
+        } finally {
+            this.state.themeBusy = false;
+        }
     }
 
     get backTarget() {

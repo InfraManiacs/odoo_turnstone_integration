@@ -114,9 +114,28 @@ class TurnstoneController(http.Controller):
                 "show_tool_calls": icp.get_param(
                     "turnstone_integration.show_tool_calls", "True"
                 ) in ("True", "true", "1", True),
+                # The caller's own palette, read at boot so the first paint is
+                # already correct rather than flashing light and then repainting.
+                # Odoo has no theme setting to inherit (see models/res_users.py),
+                # so this field IS the answer; the default is light.
+                "chat_theme": self._chat_theme(),
             }
         except (UserError, AccessError) as exc:
             return self._error(exc)
+
+    @staticmethod
+    def _chat_theme():
+        """The caller's stored chat palette, `light` when it is somehow unset.
+
+        Read off the caller's own record, which they may always read. `or
+        "light"` covers a row written before the field existed (NULL) and any
+        future value this module does not recognise: the client renders what it
+        is told, so an unknown string would mean no `data-bs-theme` at all and
+        the stylesheet's light default — saying `light` here is the same answer
+        and one the client can act on.
+        """
+        theme = request.env.user.turnstone_chat_theme
+        return theme if theme in ("light", "dark") else "light"
 
     def _session_list(self, include_id=None):
         """Sessions for the sidebar.
@@ -692,6 +711,39 @@ class TurnstoneController(http.Controller):
         except (UserError, AccessError) as exc:
             return self._error(exc)
 
+
+    @http.route("/turnstone/chat/theme", type="jsonrpc", auth="user")
+    def chat_theme(self, theme=None):
+        """Read, or set, the caller's own chat palette.
+
+        A route rather than a direct `res.users` write from the client, for the
+        reason every other write in this module is a route: the browser talks to
+        this module and the module talks to Odoo. It also gives one place to
+        refuse a value the field would refuse anyway, in words a user can read.
+
+        Only ever the caller's own record — `request.env.user`, never an id from
+        the request. A chat palette is a personal choice, and accepting a
+        `user_id` here would turn a cosmetic setting into a way to write on
+        somebody else's user record. `SELF_WRITEABLE_FIELDS` in
+        models/res_users.py is the second half of the same promise: it is what
+        lets an ordinary user write this one field on their own record, and it
+        cannot be used against anyone else's.
+
+        With no `theme`, it answers with the current value — the same payload
+        shape the write returns, so a client can use one handler for both.
+        """
+        try:
+            self._require_user()
+            if theme is not None:
+                if theme not in ("light", "dark"):
+                    raise UserError(
+                        _("A chat theme is either light or dark, not %(theme)s.",
+                          theme=theme)
+                    )
+                request.env.user.turnstone_chat_theme = theme
+            return {"theme": self._chat_theme()}
+        except (UserError, AccessError) as exc:
+            return self._error(exc)
 
     @http.route("/turnstone/session/send", type="jsonrpc", auth="user")
     def session_send(self, session_id, body):

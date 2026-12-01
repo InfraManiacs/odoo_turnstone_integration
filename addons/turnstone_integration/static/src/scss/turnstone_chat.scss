@@ -13,13 +13,21 @@
 //  / prose `#37342f` — plus the surface, hairline and accent steps the same
 //  mockup defines beside them.
 //
-//  Which palette is active:
-//    * `[data-bs-theme="dark"]` on the element (or an ancestor), if something
-//      ever sets it — Bootstrap's own convention, honoured for free;
-//    * otherwise the OS preference. Odoo 19 ships with `$enable-dark-mode:
-//      false` and never writes `data-bs-theme`, so `prefers-color-scheme` is
-//      what actually decides on a stock install, and a user who runs their
-//      desktop dark gets the dark rail.
+//  Which palette is active — and why it is NOT the operating system:
+//    * The **light** tokens below are the unconditional default, so a stock
+//      install renders light and matches Odoo's own light chrome.
+//    * `[data-bs-theme="dark"|"light"]` on the element (or an ancestor) wins
+//      over that default, in both directions. Bootstrap's own convention,
+//      honoured for free, and it is what the chat's own theme switch sets.
+//    * `@media (prefers-color-scheme)` deliberately decides NOTHING here.
+//      Odoo 19 has no user theme setting at all (`$enable-dark-mode: false`,
+//      `ir.http.color_scheme()` returns `light` unconditionally, no theme
+//      field on `res.users`, nothing writes `data-bs-theme` anywhere), so
+//      reading the OS was the chat inventing a preference the product does
+//      not have — and it is why a user on a dark desktop got a dark chat
+//      sitting inside light Odoo. The preference is now explicit and per
+//      user (`res.users.turnstone_chat_theme`, written by the rail's theme
+//      switch) and reaches this file as `data-bs-theme` on the chat root.
 //
 //  Scope is `.o_turnstone_chat` rather than `:root` on purpose: this module's
 //  palette must not repaint Odoo's backend chrome around it.
@@ -32,11 +40,17 @@
     --ts-surface-2: #efedea;
     --ts-prose: #37342f;
     --ts-prose-dim: #6d6a64;
+    // The third grey, and the last one a paragraph may use (OTI-5914).
+    // `--ts-faint` below is for icons, rules and disabled states only: at
+    // 2.55:1 on the field it can never carry text at WCAG AA.
+    --ts-mid: #756f67;
     --ts-faint: #a09c95;
     --ts-rule: #{rgba(40, 35, 30, 0.1)};
     --ts-rule-dash: #{rgba(40, 35, 30, 0.3)};
     --ts-ink: #1b1a17;
-    --ts-amber: #a06a08;
+    // #a06a08 was 4.30:1 on the field, under AA for the waiting line — the one
+    // line in the rail that has to be read. This is 5.15:1.
+    --ts-amber: #8f5f07;
     --ts-accent: #1b1a17;
     --ts-accent-ink: #f8f7f5;
     --ts-sheet: #ffffff;
@@ -53,29 +67,10 @@
     --ts-rail-width: 400px;
 }
 
-@media (prefers-color-scheme: dark) {
-    .o_turnstone_chat {
-        --ts-field: #0f0f10;
-        --ts-surface: #161617;
-        --ts-surface-2: #1c1c1e;
-        --ts-prose: #c9c9c9;
-        --ts-prose-dim: #8f8f92;
-        --ts-faint: #5c5c60;
-        --ts-rule: #{rgba(255, 255, 255, 0.08)};
-        --ts-rule-dash: #{rgba(255, 255, 255, 0.22)};
-        --ts-ink: #f2f2f3;
-        --ts-amber: #e0a63c;
-        --ts-accent: #f2f2f3;
-        --ts-accent-ink: #111111;
-        --ts-sheet: #1a1a1c;
-        --ts-scrim: #{rgba(0, 0, 0, 0.6)};
-        --ts-error: #f08a8a;
-        --ts-think: #141415;
-        --ts-green: #3fb950;
-    }
-}
-
-// An explicit theme wins over the OS preference, in both directions.
+// An explicit theme wins over the light default, in both directions. On a stock
+// Odoo 19 nothing sets the attribute on an *ancestor* (no user theme exists) —
+// the chat sets it on its own root from the user's stored preference, and the
+// ancestor half stays for a future Odoo that grows a real theme setting.
 [data-bs-theme="dark"] .o_turnstone_chat,
 .o_turnstone_chat[data-bs-theme="dark"] {
     --ts-field: #0f0f10;
@@ -83,6 +78,7 @@
     --ts-surface-2: #1c1c1e;
     --ts-prose: #c9c9c9;
     --ts-prose-dim: #8f8f92;
+    --ts-mid: #7f7f85;
     --ts-faint: #5c5c60;
     --ts-rule: #{rgba(255, 255, 255, 0.08)};
     --ts-rule-dash: #{rgba(255, 255, 255, 0.22)};
@@ -104,11 +100,12 @@
     --ts-surface-2: #efedea;
     --ts-prose: #37342f;
     --ts-prose-dim: #6d6a64;
+    --ts-mid: #756f67;
     --ts-faint: #a09c95;
     --ts-rule: #{rgba(40, 35, 30, 0.1)};
     --ts-rule-dash: #{rgba(40, 35, 30, 0.3)};
     --ts-ink: #1b1a17;
-    --ts-amber: #a06a08;
+    --ts-amber: #8f5f07;
     --ts-accent: #1b1a17;
     --ts-accent-ink: #f8f7f5;
     --ts-sheet: #ffffff;
@@ -153,6 +150,20 @@
         gap: 10px;
     }
 
+    // The type scale (OTI-5914): three sizes, and the ranking is carried by
+    // colour and weight on top of them. Everything a reader *reads* in this
+    // panel is one of —
+    //   14.5px  the row's name
+    //    13px   the preview, and the time (promoted from 12px: it is the third
+    //           thing scanned on a row and it was invisible at 1px below the
+    //           preview)
+    //    12px   the meta line, group labels, notes, the waiting line, the
+    //           form's labels and hints
+    // — plus 17px for the panel's own title and 10px for true micro-labels (the
+    // tag, the pill, the sub marker), which are punctuation rather than prose.
+    // Before this every row mixed four sizes (14.5 / 13 / 12 / 11.5) whose
+    // steps were 1.5px, 1px and 0.5px — below where the eye ranks them — which
+    // is why the list read as texture instead of a list.
     .o_ts_rail_title {
         flex: 1;
         margin: 0;
@@ -174,7 +185,7 @@
         background-color: var(--ts-accent);
         color: var(--ts-accent-ink);
         font: inherit;
-        font-size: 12.5px;
+        font-size: 13px;
         font-weight: 600;
         white-space: nowrap;
         cursor: pointer;
@@ -190,6 +201,44 @@
         opacity: 0.75;
     }
 
+    // The chat's palette switch (OTI-5899). A quiet icon button rather than a
+    // pill: it is a personal preference, not an action on the list, and the
+    // accent pill beside it is where the eye should go. Its colours are tokens
+    // like everything else, so it repaints with the palette it switches.
+    .o_ts_rail_theme {
+        display: grid;
+        flex: none;
+        place-items: center;
+        width: 32px;
+        height: 32px;
+        padding: 0;
+        border: 1px solid var(--ts-rule);
+        border-radius: 999px;
+        background-color: transparent;
+        color: var(--ts-prose-dim);
+        cursor: pointer;
+
+        svg {
+            width: 15px;
+            height: 15px;
+            fill: none;
+            stroke: currentColor;
+            stroke-width: 1.6;
+            stroke-linecap: round;
+            stroke-linejoin: round;
+        }
+
+        &:hover:not(:disabled) {
+            background-color: var(--ts-surface);
+            color: var(--ts-ink);
+        }
+
+        &:disabled {
+            opacity: 0.5;
+            cursor: default;
+        }
+    }
+
     .o_ts_rail_secondary {
         height: 32px;
         padding: 0 14px;
@@ -198,11 +247,14 @@
         background-color: transparent;
         color: var(--ts-prose);
         font: inherit;
-        font-size: 12.5px;
+        font-size: 13px;
         cursor: pointer;
 
+        // Disabled is a quiet grey, not a half-transparent black: at 0.5 the
+        // label composited to 2.76:1 (light) / 3.65:1 (dark), and even an
+        // inactive control still has to be readable to say why it is inactive.
         &:disabled {
-            opacity: 0.5;
+            color: var(--ts-mid);
             cursor: default;
         }
     }
@@ -235,10 +287,11 @@
             background: none;
             color: var(--ts-ink);
             font: inherit;
-            font-size: 13.5px;
+            font-size: 13px;
 
             &::placeholder {
-                color: var(--ts-faint);
+                // Placeholder text is text: it was `--ts-faint` at 2.55:1.
+                color: var(--ts-mid);
             }
             // Safari's own clear button is a different shade in each theme.
             &::-webkit-search-cancel-button {
@@ -250,8 +303,8 @@
     // The honest limits of the filter, in the mockup's own words.
     .o_ts_rail_filter_note {
         padding: 5px 14px 0;
-        color: var(--ts-faint);
-        font-size: 11px;
+        color: var(--ts-mid);
+        font-size: 12px;
         line-height: 1.5;
     }
 
@@ -269,8 +322,8 @@
         align-items: center;
         gap: 8px;
         padding: 16px 10px 6px;
-        color: var(--ts-faint);
-        font-size: 11.5px;
+        color: var(--ts-mid);
+        font-size: 12px;
         font-weight: 500;
         letter-spacing: 0.08em;
         text-transform: uppercase;
@@ -283,20 +336,23 @@
         // A user-made group name is the user's case, not the label's.
         text-transform: none;
         letter-spacing: 0;
-        font-size: 11.5px;
+        font-size: 12px;
     }
 
     .o_ts_rail_count {
+        // No opacity: at 0.8 the mid grey composites to 3.20:1 (light) / 3.51:1
+        // (dark), under AA. Weight alone separates it from the label's name.
         font-weight: 400;
-        opacity: 0.8;
     }
 
     .o_ts_rail_tag {
         padding: 1px 8px;
         border-radius: 999px;
         background-color: var(--ts-surface-2);
-        color: var(--ts-faint);
-        font-size: 9.5px;
+        // A micro-label on `--ts-surface-2`: mid is 4.25:1 there in light, so
+        // this one rides `--ts-prose-dim` (4.61 / 5.28).
+        color: var(--ts-prose-dim);
+        font-size: 10px;
         font-weight: 600;
         letter-spacing: 0.02em;
         text-transform: none;
@@ -323,8 +379,21 @@
 
         // A closed conversation keeps its row and its transcript (the listing
         // contract, OTI-5742) but reads as history rather than as live work.
-        &.o_ts_rail_row_closed .o_ts_rail_mid {
-            opacity: 0.55;
+        //
+        // It dims through the token ladder, not `opacity`: a 0.55 composite
+        // over the field put the name at 3.82:1, the preview at 2.18:1 and the
+        // meta at 2.10:1 — the row said "history" by becoming unreadable. Ink
+        // and dim steps are still legal at full strength, so the state is
+        // carried by the preview/meta greys going one step quieter instead.
+        &.o_ts_rail_row_closed {
+            .o_ts_rail_name {
+                color: var(--ts-prose-dim);
+            }
+
+            .o_ts_rail_preview,
+            .o_ts_rail_meta {
+                color: var(--ts-mid);
+            }
         }
 
         // A subagent sits under its parent because that is what explains why
@@ -383,6 +452,7 @@
 
     .o_ts_rail_sub {
         margin-right: 4px;
+        // A one-character marker, decorative and aria-hidden in the template.
         color: var(--ts-faint);
         font-size: 10px;
     }
@@ -396,8 +466,10 @@
 
     .o_ts_rail_time {
         flex: none;
-        color: var(--ts-faint);
-        font-size: 12px;
+        // Promoted from 12px/`--ts-faint`: same size as the preview, ranked by
+        // colour (mid, not dim) and by its end column instead of a 1px whisper.
+        color: var(--ts-mid);
+        font-size: 13px;
         white-space: nowrap;
     }
 
@@ -418,8 +490,8 @@
         align-items: center;
         gap: 6px;
         margin-top: 3px;
-        color: var(--ts-faint);
-        font-size: 11.5px;
+        color: var(--ts-mid);
+        font-size: 12px;
         line-height: 1.4;
     }
 
@@ -445,7 +517,6 @@
         font-size: 12px;
         line-height: 1.4;
     }
-
     // The quiet pulse: the one piece of motion in the rail, and it means the
     // agent is waiting on the user, not that something is loading.
     .o_ts_rail_waitdot {
@@ -477,9 +548,11 @@
         border: none;
         border-radius: 8px;
         background: transparent;
-        color: var(--ts-faint);
+        // A text glyph, not an icon: it is the row's menu affordance and it
+        // has to be legible when a touch device shows it permanently.
+        color: var(--ts-mid);
         font: inherit;
-        font-size: 15px;
+        font-size: 14.5px;
         font-weight: 600;
         line-height: 1;
         letter-spacing: 1px;
@@ -559,7 +632,7 @@
         margin: 18px 10px 4px;
         padding-top: 12px;
         border-top: 1px solid var(--ts-rule);
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font-size: 12px;
         line-height: 1.6;
 
@@ -582,7 +655,7 @@
     // whole list rather than one section.
     .o_ts_rail_footer {
         margin: 10px 10px 4px;
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font-size: 12px;
         line-height: 1.6;
     }
@@ -613,21 +686,21 @@
             margin-bottom: 6px;
             color: var(--ts-ink);
             font-family: inherit;
-            font-size: 16px;
+            font-size: 14.5px;
             font-weight: 500;
         }
 
         p {
             max-width: 30ch;
             margin-bottom: 18px;
-            font-size: 13.5px;
+            font-size: 13px;
             line-height: 1.6;
         }
     }
 
     .o_ts_rail_muted {
         color: var(--ts-prose-dim);
-        font-size: 12.5px;
+        font-size: 13px;
         line-height: 1.6;
     }
 
@@ -686,7 +759,16 @@
 
         &.o_ts_rail_agent_busy {
             pointer-events: none;
-            opacity: 0.6;
+            // Quiet by colour, not by fading the card: at 0.6 the facts line
+            // composited to 2.29:1 (light) / 2.46:1 (dark).
+            .o_ts_rail_agent_name {
+                color: var(--ts-prose-dim);
+            }
+
+            .o_ts_rail_agent_facts,
+            .o_ts_rail_muted {
+                color: var(--ts-mid);
+            }
         }
     }
 
@@ -700,7 +782,7 @@
     .o_ts_rail_agent_name {
         overflow: hidden;
         color: var(--ts-ink);
-        font-size: 13.5px;
+        font-size: 13px;
         font-weight: 500;
         white-space: nowrap;
         text-overflow: ellipsis;
@@ -711,8 +793,8 @@
         flex-wrap: wrap;
         gap: 8px;
         margin-top: 4px;
-        color: var(--ts-faint);
-        font-size: 11px;
+        color: var(--ts-mid);
+        font-size: 12px;
 
         i {
             margin-right: 3px;
@@ -725,8 +807,8 @@
         label {
             display: block;
             margin-bottom: 3px;
-            color: var(--ts-faint);
-            font-size: 11px;
+            color: var(--ts-mid);
+            font-size: 12px;
             font-weight: 500;
             letter-spacing: 0.04em;
             text-transform: uppercase;
@@ -754,14 +836,14 @@
         }
 
         &::placeholder {
-            color: var(--ts-faint);
+            color: var(--ts-mid);
         }
     }
 
     .o_ts_rail_hint {
         margin-top: 3px;
-        color: var(--ts-faint);
-        font-size: 11px;
+        color: var(--ts-mid);
+        font-size: 12px;
         line-height: 1.5;
     }
 
@@ -773,8 +855,8 @@
         > label {
             display: block;
             margin-bottom: 4px;
-            color: var(--ts-faint);
-            font-size: 11px;
+            color: var(--ts-mid);
+            font-size: 12px;
             font-weight: 500;
             letter-spacing: 0.04em;
             text-transform: uppercase;
@@ -835,7 +917,7 @@
         overflow: hidden;
         color: var(--ts-ink);
         font-family: inherit;
-        font-size: 14px;
+        font-size: 14.5px;
         font-weight: 500;
         white-space: nowrap;
         text-overflow: ellipsis;
@@ -890,8 +972,9 @@
         padding: 1px 8px;
         border-radius: 999px;
         background-color: var(--ts-surface-2);
-        color: var(--ts-faint);
-        font-size: 9.5px;
+        // Mid is 4.25:1 on `--ts-surface-2` in light; prose-dim is 4.61 / 5.28.
+        color: var(--ts-prose-dim);
+        font-size: 10px;
         font-weight: 600;
         white-space: nowrap;
     }
@@ -920,8 +1003,10 @@
 
     .o_ts_sheet_sub {
         padding: 10px 16px 2px;
-        color: var(--ts-faint);
-        font-size: 11.5px;
+        // The sheet's own surface is `--ts-sheet`, where mid is 4.37:1 dark —
+        // under AA. prose-dim is 5.39 in both themes.
+        color: var(--ts-prose-dim);
+        font-size: 12px;
         letter-spacing: 0.06em;
         text-transform: uppercase;
     }
@@ -1084,7 +1169,7 @@
     .o_ts_head_meta {
         overflow: hidden;
         margin-top: 1px;
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font-size: 12px;
         line-height: 1.4;
         white-space: nowrap;
@@ -1152,7 +1237,7 @@
         padding: 0;
         border: none;
         background: none;
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font: inherit;
         font-size: 11.5px;
         line-height: 1.2;
@@ -1254,7 +1339,7 @@
         padding: 9px 14px;
         border: none;
         background: none;
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font: inherit;
         font-size: 12.5px;
         text-align: left;
@@ -1329,7 +1414,7 @@
 
     .o_ts_step_lbl {
         margin-bottom: 4px;
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font-size: 10.5px;
         font-weight: 500;
         letter-spacing: 0.07em;
@@ -1358,7 +1443,7 @@
     }
 
     .o_ts_step_none {
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font-style: italic;
     }
 
@@ -1443,7 +1528,7 @@
 
     .o_ts_apv_head_lbl {
         flex: none;
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font-size: 10.5px;
         font-weight: 500;
         letter-spacing: 0.07em;
@@ -1465,7 +1550,8 @@
         padding: 1px 8px;
         border-radius: 999px;
         background-color: var(--ts-surface-2);
-        color: var(--ts-faint);
+        // On `--ts-surface-2`, mid is 4.25:1 light; prose-dim is 4.61 / 5.28.
+        color: var(--ts-prose-dim);
         font-size: 10px;
         font-weight: 600;
     }
@@ -1487,7 +1573,7 @@
     }
 
     .o_ts_apv_preview_none {
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font-family: var(--ts-font);
         font-style: italic;
     }
@@ -1496,7 +1582,7 @@
     // after a failed command.
     .o_ts_apv_truth {
         margin-top: 9px;
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font-size: 11.5px;
         line-height: 1.55;
     }
@@ -1542,7 +1628,7 @@
     }
 
     .o_ts_apv_sending {
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font-size: 12px;
     }
 
@@ -1641,7 +1727,7 @@
         resize: none;
 
         &::placeholder {
-            color: var(--ts-faint);
+            color: var(--ts-mid);
         }
 
         &:disabled {
@@ -1683,7 +1769,7 @@
         max-width: 700px;
         margin: 7px auto 0;
         padding: 0 6px;
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font-size: 11.5px;
         line-height: 1.5;
         text-align: center;
@@ -1694,8 +1780,15 @@
         max-width: 700px;
         margin: 0 auto;
         padding: 0 6px 6px;
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font-size: 11.5px;
+
+        // Odoo's bootstrap `text-muted` is a literal grey that is 2.34:1 in
+        // dark and 3.09:1 in light on this pane. The accepted-format fact is
+        // prose, so it takes the pane's own quiet colour instead.
+        .text-muted {
+            color: var(--ts-mid) !important;
+        }
     }
 
     .o_ts_chip_x {
@@ -1716,7 +1809,7 @@
         padding: 8px 22px;
         overflow-y: auto;
         border-top: 1px solid var(--ts-rule);
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font-size: 11.5px;
     }
 
@@ -1752,14 +1845,14 @@
         align-items: center;
         justify-content: space-between;
         padding: 2px 0 4px;
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font-size: 11.5px;
     }
 
     .o_ts_children_toggle {
         border: none;
         background: none;
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font: inherit;
         font-size: 11.5px;
         text-decoration: underline;
@@ -1779,9 +1872,18 @@
     }
 
     // A finished subagent stays listed — the record of what ran is the point —
-    // but reads as history rather than as something still happening.
+    // but reads as history rather than as something still happening. Same rule
+    // as a closed rail row: the grey ladder says it, not a fade that would put
+    // the name under AA.
     .o_ts_child_done {
-        opacity: 0.6;
+        .o_ts_child_name {
+            color: var(--ts-prose-dim);
+        }
+
+        .o_ts_child_activity,
+        .o_ts_child_tools {
+            color: var(--ts-mid);
+        }
     }
 
     .o_ts_child_state {
@@ -1789,7 +1891,8 @@
         padding: 1px 8px;
         border-radius: 999px;
         background-color: var(--ts-surface-2);
-        color: var(--ts-faint);
+        // On `--ts-surface-2`, mid is 4.25:1 light; prose-dim is 4.61 / 5.28.
+        color: var(--ts-prose-dim);
         font-size: 10px;
         font-weight: 600;
     }
@@ -1804,12 +1907,12 @@
     }
 
     .o_ts_child_activity {
-        color: var(--ts-faint);
+        color: var(--ts-mid);
     }
 
     .o_ts_child_tools {
         flex: none;
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font-size: 11px;
     }
 
@@ -1837,7 +1940,7 @@
         gap: 8px;
         align-items: center;
         justify-content: center;
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font-size: 13.5px;
 
         svg {
@@ -1868,7 +1971,7 @@
 
     .o_ts_loading {
         padding: 22px;
-        color: var(--ts-faint);
+        color: var(--ts-mid);
         font-size: 13px;
     }
 
