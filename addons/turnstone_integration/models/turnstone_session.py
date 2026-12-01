@@ -229,6 +229,24 @@ class TurnstoneSession(models.Model):
              "either, and demotion is one-way: silently trusting a field that "
              "vanished is how an archive grows phantom duplicates.",
     )
+    # The archive's own coverage, as `decisions/001-durable-transcript-
+    # architecture.md` §7 asks for: an archive that silently omits what it never
+    # saw is worse than no archive, because it invites false confidence. Both
+    # are written ONCE, by the first page the archive records, and never
+    # rewritten — they describe how the archive begins, which does not change.
+    observed_from_start = fields.Boolean(
+        readonly=True,
+        help="True only when the first page the archive recorded provably began "
+             "at the conversation's first turn — the server served fewer rows "
+             "than its detail limit, so there was nothing older to serve. False "
+             "means coverage begins wherever that first read happened to start.",
+    )
+    observed_note = fields.Text(
+        readonly=True,
+        help="Why the archive does not begin at the conversation's first turn, in "
+             "the user's words. Empty when it does begin there — the note is the "
+             "evidence of a gap, not a permanent disclaimer.",
+    )
 
     @api.depends("pending_approval_json")
     def _compute_has_pending_approval(self):
@@ -890,6 +908,163 @@ class TurnstoneSession(models.Model):
             self._sync_linked_records(messages or [])
             self._sync_subagents()
         return True
+
+    # -- the archive as a readable transcript ------------------------------
+
+    def _record_archive_coverage(self, page_may_be_partial):
+        """Record, once, where the archive's coverage begins (§7).
+
+        Called by the archive writer on the first page it records for this
+        session. ``page_may_be_partial`` is the writer's own verdict on that
+        page: it filled the fetch limit, so it may be a TAIL of a longer
+        conversation and the archive therefore starts late.
+
+        Written once and never rewritten, because it is a statement about the
+        archive's beginning, and the CALLER is what knows this page is the first
+        one: it passes nothing special, but only calls this when the archive
+        held no rows before the page it just recorded. A session archived before
+        this ran must not have its coverage invented from a later page — that is
+        the one thing worse than a gap, a gap presented as complete.
+
+        Deliberately quiet when coverage IS complete: a session whose archive
+        starts at its first turn carries no note at all, rather than a
+        reassurance nobody needs on every conversation in the database.
+        """
+        self.ensure_one()
+        if self.observed_from_start or self.observed_note:
+            return False
+        # An archive with nothing in it has no coverage to describe, and saying
+        # "coverage is complete" over zero rows would be a claim about a read
+        # that returned nothing. Superseded rows count here: they were observed
+        # too, so an archive that holds only history is still an archive.
+        if not self.env["turnstone.turn"].sudo().search_count([
+            ("session_id", "=", self.id),
+        ]):
+            return False
+        if page_may_be_partial:
+            vals = {
+                "observed_from_start": False,
+                "observed_note": _(
+                    "The first read of this workstream was a %(limit)s-row tail "
+                    "— as many conversation rows as Turnstone's detail endpoint "
+                    "will serve — so turns older than the first one archived "
+                    "here were never served and are not in Odoo's archive.",
+                ) % {"limit": SESSION_DETAIL_MESSAGE_LIMIT},
+            }
+        else:
+            vals = {"observed_from_start": True, "observed_note": False}
+        self.sudo().write(vals)
+        return True
+
+    def _archive_payload(self):
+        """The archived transcript, as the chat reads it when the remote is gone.
+
+        This is the one place the archive is read by the render path, and the
+        condition is deliberately narrow: **only for a workstream Turnstone has
+        answered 404 for**. §4 of the design forbids the archive becoming what
+        the chat shows generally — a rewound turn reappearing in the thread is
+        the bug OTI-5744 fixed — and this ticket's own rule is the same one from
+        the other side: prefer the live view whenever the remote is alive,
+        because the archive can have gaps from before it started observing and a
+        live page is always better evidence than a reconstruction. A truncated
+        live view is still preferred to a complete-looking archive, and the
+        truncation is disclosed by `sync_note` as it already was.
+
+        ``superseded_at = False`` is the view semantics applied to the archive:
+        a turn the transcript stopped showing is history, not the conversation,
+        so it must not be rendered as though it were still part of it. That is
+        also why the 404 does not un-supersede anything — a rewound turn stays
+        rewound however the workstream ends.
+
+        The rows are bounded by the number the live path clamps to
+        (`SESSION_DETAIL_MESSAGE_LIMIT`) and the bound is disclosed rather than
+        applied silently: this runs on a two-second poll, and a 2,000-turn
+        archive read every two seconds is a cost with nothing buying it. Older
+        live turns are counted in ``hidden_older`` so a reader is told what they
+        are not seeing.
+
+        `available` is the client's single switch, and it is False in three
+        cases, each of which is a fact rather than a fallback:
+
+        * the remote is alive — render the live view, always;
+        * the view still holds a transcript (a closed session keeps one across
+          the 404) — render it, because it is not an empty thread;
+        * the archive is empty — keep the honest error.
+
+        There is deliberately no fourth case where an empty list is offered as
+        though it were a transcript.
+        """
+        self.ensure_one()
+        # The cheap exit is the common one: every poll of every live session
+        # passes through here, and the archive is not consulted while the remote
+        # is alive. Returning without a query is what keeps this addition free
+        # for the sessions that do not need it.
+        empty = {
+            "available": False,
+            "messages": [],
+            "hidden_older": 0,
+            "truncated_bodies": 0,
+            "observed_from_start": bool(self.observed_from_start),
+            "observed_note": self.observed_note or "",
+        }
+        if not self.remote_gone:
+            return empty
+        # A CLOSED session keeps its transcript across the 404 (`keep_transcript`
+        # in `_record_remote_gone`), because that copy is then the only one
+        # there is. When the view still has something to show the thread is not
+        # empty, and the archive has no business replacing what is already
+        # there: the rule this whole key exists for is "render the archive
+        # INSTEAD OF AN EMPTY THREAD", not "render the archive when convenient".
+        # It also keeps this change exactly as narrow as it claims to be — a
+        # session that rendered its own transcript before renders it now.
+        if self.message_ids:
+            return empty
+        Turn = self.env["turnstone.turn"].sudo()
+        domain = [
+            ("session_id", "=", self.id),
+            ("superseded_at", "=", False),
+        ]
+        total = Turn.search_count(domain)
+        if not total:
+            # A forgotten workstream Odoo never archived (nothing was ever read
+            # back from it) is still the honest-error case: the client says so
+            # rather than drawing an empty thread.
+            return empty
+        recs = Turn.search(
+            domain, order="observed_seq desc", limit=SESSION_DETAIL_MESSAGE_LIMIT,
+        ).sorted("observed_seq")
+        Message = self.env["turnstone.message"]
+        return {
+            "available": True,
+            "messages": [
+                {
+                    # Prefixed, and that is not cosmetic: the client keys its
+                    # rendered blocks on `id`, and an archive row's id comes from
+                    # a different table — a bare int would collide with a view
+                    # row's and OWL would drop one of two distinct turns.
+                    "id": "a%d" % turn.id,
+                    "role": turn.role,
+                    "body": turn.body or "",
+                    "tool_names": turn.tool_names or "",
+                    # The archive keeps a guard notice as a `system` row and has
+                    # no column for the distinction, so it is re-derived from the
+                    # one rule the writer itself uses to decide what a guard is.
+                    "is_guard_notice": Message.guard_notice_text(
+                        turn.role, turn.body,
+                    ),
+                    "archived": True,
+                    # Visible here as a fact, not silently applied: the archive
+                    # stores the whole turn up to a cap and says when it lost
+                    # anything (§2, fidelity).
+                    "truncated": bool(turn.body_truncated),
+                }
+                for turn in recs
+            ],
+            "hidden_older": max(0, total - len(recs)),
+            "truncated_bodies": sum(1 for turn in recs if turn.body_truncated),
+            "observed_from_start": bool(self.observed_from_start),
+            "observed_note": self.observed_note or "",
+        }
 
     def _preview_vals(self):
         """The `preview` key a sync may write, or nothing at all.
@@ -1858,6 +2033,11 @@ class TurnstoneSession(models.Model):
             # reads as data loss.
             "remote_gone": rec.remote_gone,
             "sync_note": rec.sync_note or "",
+            # The archived transcript — what the chat renders when the view is
+            # empty because Turnstone no longer has the workstream. `available`
+            # is False whenever the remote is alive, so a client cannot fall
+            # back to history while a live view exists.
+            "archive": rec._archive_payload(),
             "supports_attachments": rec.supports_attachments,
             "activity": rec.activity or "",
             "activity_state": rec.activity_state or "",

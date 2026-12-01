@@ -108,7 +108,7 @@ class TurnstoneMessage(models.Model):
 
             # The archive keeps the whole turn; the view may shorten it below.
             full_body = body
-            is_guard = role == "system" and body.startswith("Output guard:")
+            is_guard = self.guard_notice_text(role, body)
             # Tool results are enormous and already summarised by the agent's
             # next turn. Keep a stub so the transcript shows work happened.
             if role == "tool":
@@ -316,6 +316,21 @@ class TurnstoneMessage(models.Model):
         if attachments > 1:
             return _("(%(count)s attachments)") % {"count": attachments}
         return _("(no text)")
+
+    @staticmethod
+    def guard_notice_text(role, body):
+        """Whether a stored row is a Turnstone output-guard warning.
+
+        ONE definition, shared by the three places that need it: the writer
+        (`_normalise_rows`), so a guard never becomes a plain `system` row the
+        view then drops; and the archive's READ path
+        (`turnstone.session._archive_payload`), which renders `turnstone.turn`
+        rows and has no `is_guard_notice` column to read — the archive stores
+        the role and the body, and the rule is a function of exactly those.
+        Re-deriving it in two places is how a guard notice rendered from the
+        archive would quietly become an ordinary system turn.
+        """
+        return role == "system" and (body or "").startswith("Output guard:")
 
     @staticmethod
     def _comparable(rows):

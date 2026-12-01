@@ -260,7 +260,9 @@ class TurnstoneTurn(models.Model):
         * ``page_may_be_partial`` — the page fills the fetch limit, so it may be
           a TAIL of a longer conversation. Such a page may add turns but must
           never retract one, because a turn missing from it may simply not have
-          been served (§3, §7).
+          been served (§3, §7). It also decides the session's
+          `observed_from_start`/`observed_note`, which say where the archive's
+          coverage begins.
         * ``supersede_allowed`` — the view was SHOWING turns before this sync.
           Supersession is defined as "the current view stopped showing it" (§2),
           so when the view was already empty (the 404 cleared it, and the archive
@@ -327,6 +329,10 @@ class TurnstoneTurn(models.Model):
         identity_after = self._settle_identity(session, rows, identity)
         if identity_after != identity:
             session.sudo().write({"archive_identity": identity_after})
+        # Coverage is a statement about the archive's BEGINNING, so it is
+        # recorded by the first page recorded and never rewritten (§7); the
+        # session method is a no-op once either field is set.
+        session._record_archive_coverage(page_may_be_partial)
         return {
             "matched": matched,
             "appended": len(new),

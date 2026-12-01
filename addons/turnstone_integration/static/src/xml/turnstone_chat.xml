@@ -657,6 +657,23 @@
                     <span t-out="notice.text"/>
                 </div>
 
+                <!-- The quiet marker above an ARCHIVED transcript. A separate
+                     element from the notice above it, because it says a
+                     different thing: that note explains why the live view is
+                     empty, and this one says what the thread below actually is.
+                     Both can be on screen together, and neither is an alert.
+
+                     It exists because the one outcome worse than showing
+                     nothing is showing history as though it were a live
+                     conversation (see archiveNotice): the marker is what stops a
+                     reader mistaking a record for a session. -->
+                <t t-set="archive" t-value="this.archiveNotice"/>
+                <div t-if="archive" class="o_ts_archive_notice small px-3 py-2"
+                     role="note">
+                    <i class="fa fa-history me-1" aria-hidden="true"/>
+                    <span t-out="archive.text"/>
+                </div>
+
                 <!-- The conversation. ONE prose column: speaker label, then
                      the turn's own words rendered as markdown with a reading
                      measure. No bubbles, no alternating alignment — a bubble
@@ -882,7 +899,7 @@
                      textarea stays a textarea: Shift+Enter must not send. -->
                 <footer class="o_ts_composer">
                     <div class="o_ts_pill"
-                         t-att-class="{ 'o_ts_pill_off': state.session.state === 'closed' }">
+                         t-att-class="{ 'o_ts_pill_off': this.composerLocked }">
                         <label t-if="state.session.supports_attachments"
                                class="o_ts_pill_plus"
                                title="Attach a file — images, PDF, text/CSV/JSON">
@@ -900,7 +917,7 @@
                                   aria-label="Message this agent"
                                   t-model="state.draft"
                                   t-on-keydown="(ev) => this.onKeydown(ev)"
-                                  t-att-disabled="state.session.state === 'closed'"/>
+                                  t-att-disabled="this.composerLocked"/>
                         <button type="button" class="o_ts_pill_send"
                                 aria-label="Send" title="Send — Enter · Shift+Enter for a new line"
                                 t-att-disabled="state.sending or state.busy or !state.draft.trim()"
@@ -916,9 +933,7 @@
                          upload cannot take, said beside the button rather than
                          discovered on failure. -->
                     <div class="o_ts_composer_note">
-                        <span t-if="state.session.state === 'closed'">
-                            This conversation is closed — it cannot take a new message.
-                        </span>
+                        <span t-if="this.composerLocked" t-out="this.composerLocked"/>
                         <span t-else="" t-out="this.composerNote"/>
                     </div>
                 </footer>
