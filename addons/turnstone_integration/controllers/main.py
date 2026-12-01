@@ -396,7 +396,7 @@ class TurnstoneController(http.Controller):
             return self._error(exc)
 
     @http.route("/turnstone/session/archive", type="jsonrpc", auth="user")
-    def session_archive(self, session_id):
+    def session_archive(self, session_id, active=None):
         """Put a conversation away in the sidebar, without telling Turnstone.
 
         Archive is local tidiness, not a statement about the work: the remote
@@ -410,38 +410,83 @@ class TurnstoneController(http.Controller):
         decision on who may put a row away, and nothing here widens or narrows
         them. `action_archive` writes without sudo for the same reason.
 
-        Answers with the sidebar rows and no session payload. The session is
-        gone from the listing by construction — that is the point of the call —
-        so returning its dict would invite a caller to redraw a header for a
-        conversation the sidebar no longer offers. The client drops it.
+        `active` is **the state the caller wants the row to be in**, and a
+        single route serves both directions because the rail has one button: it
+        posts `{session_id, active: !row.active}` here, so `active: false` puts
+        the row away and `active: true` brings it back (OTI-5892). Omitted, the
+        route does what its name says — archive — which is what it did before
+        the parameter existed. This is the *only* spelling: `/turnstone/`
+        `session/unarchive` is the same operation with the other default, so a
+        caller never has to guess which of two routes takes the target state.
+
+        Answers with the sidebar rows. When the row is now *in* the listing
+        (the unarchive direction, or a no-op on an active row) it answers with
+        the session payload too, because the header of the conversation the
+        caller is standing on has changed. It does **not** when the row has
+        just left — that is the point of the call — because returning its dict
+        would invite a caller to redraw a header for a conversation the sidebar
+        no longer offers.
         """
-        try:
-            session = self._session(session_id)
-            session.check_access("write")
-            session.action_archive()
-            return {"sessions": self._session_list()}
-        except (UserError, AccessError) as exc:
-            return self._error(exc)
+        return self._set_session_active(session_id, False if active is None else active)
 
     @http.route("/turnstone/session/unarchive", type="jsonrpc", auth="user")
-    def session_unarchive(self, session_id):
+    def session_unarchive(self, session_id, active=None):
         """Bring a conversation back into the sidebar.
 
-        Answers with the session dict *and* the listing, because both surfaces
-        have changed: the row is back in the rail, and if the caller was
-        standing on the conversation the header is now drawn from a record
-        that is once again listed.
+        The same operation as `session_archive()` with `active=True` as its
+        default, and it honours an explicit `active` for the same reason that
+        route does: one parameter, meaning "the state I want", on both, so a
+        client that has the row's current value cannot get the direction wrong
+        by picking the route from a stale copy of it.
+        """
+        return self._set_session_active(session_id, True if active is None else active)
+
+    def _set_session_active(self, session_id, active):
+        """Archive or restore one conversation, as the caller asked.
+
+        The shared body of the two routes above. Nothing here decides access:
+        `_session()` applies the record rules and `check_access("write")` asks
+        them again for the write, and `action_archive`/`action_unarchive` write
+        without sudo — so another user's conversation is refused by the ORM,
+        and a manager's is allowed, exactly as for rename.
+
+        Each of those two methods logs one audit row for each record that
+        actually changed, so a repeat in either direction adds nothing to the
+        trail. Calling the one that matches the wanted state (rather than
+        always archiving) is what keeps that true: `action_archive()` on an
+        already-archived row would log nothing, but `action_unarchive()` on an
+        archived row is the only way back and must be reachable through the
+        route the client already calls.
         """
         try:
             session = self._session(session_id)
             session.check_access("write")
-            session.action_unarchive()
-            return {
-                "session": session._as_dict(),
-                "sessions": self._session_list(include_id=session.id),
-            }
+            if self._flag(active, default=False):
+                session.action_unarchive()
+            else:
+                session.action_archive()
+            payload = {"sessions": self._session_list(include_id=session.id)}
+            if session.active:
+                payload["session"] = session._as_dict()
+            return payload
         except (UserError, AccessError) as exc:
             return self._error(exc)
+
+    @staticmethod
+    def _flag(value, default=False):
+        """A truth value from a JSON-RPC body parameter.
+
+        A JSON boolean arrives as a real `bool`, so this is mostly `bool()`.
+        The string forms are accepted rather than silently inverted: `bool("false")`
+        is `True`, and a caller that sent "false" must not get the row archived
+        because of a type it did not expect. Omitted means the route's own
+        default — see `session_archive()`.
+        """
+        if value is None:
+            return default
+        if isinstance(value, str):
+            return value.strip().lower() not in ("", "0", "false", "no", "off")
+        return bool(value)
 
     # -- organising a session: star, pin, folder --------------------------
     #
