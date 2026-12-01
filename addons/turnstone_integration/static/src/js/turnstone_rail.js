@@ -8,6 +8,8 @@ import { browser } from "@web/core/browser/browser";
 import {
     RECENTS_SIZE,
     matchesTitleFilter,
+    railLabelIsDerived,
+    railRowLabel,
     readRecents,
 } from "@turnstone_integration/js/turnstone_local_state";
 
@@ -426,14 +428,34 @@ export function RailMixin(Base) {
         }
 
         /**
+         * What the row's title slot draws (OTI-5902).
+         *
+         * Delegated to `railRowLabel` so the precedence — user rename / adopted
+         * title, then the derived first-message label, then the placeholder —
+         * lives in the one module the tests can drive with `node`, next to the
+         * filter it has to stay honest against. Display only: the rename box
+         * and the rename route still work on `row.name`.
+         */
+        railLabel(row) {
+            return railRowLabel(row);
+        }
+
+        /**
          * The row's second line, or nothing.
          *
          * `preview` is added to the list payload by OTI-5868. Until then the
          * key is simply absent and the line is simply not drawn: a stand-in
          * ("No preview yet", the first message) would be a claim about a
          * conversation the rail has not read.
+         *
+         * Suppressed when the title slot is already showing this same label
+         * (`railLabelIsDerived`): an untitled row would otherwise print the one
+         * message twice, one line above the other.
          */
         previewFor(row) {
+            if (railLabelIsDerived(row)) {
+                return null;
+            }
             const preview = row?.preview;
             return typeof preview === "string" && preview.trim() ? preview.trim() : null;
         }

@@ -312,7 +312,7 @@ class TurnstoneController(http.Controller):
             if kind not in ("interactive", "coordinator"):
                 kind = "interactive"
             session = request.env["turnstone.session"].create({
-                "name": name or _("New session"),
+                "name": name or request.env["turnstone.session"].placeholder_name(),
                 "connection_id": conn.id,
                 "skill": skill or False,
                 "persona": persona or False,
@@ -337,6 +337,24 @@ class TurnstoneController(http.Controller):
         This is the path users should normally take: the agent already carries a
         valid kind/skill/persona/model combination, so the quiet failure mode
         (an interactive session asked to fan out) cannot happen by accident.
+
+        The name seeds the PLACEHOLDER (`New session`), not `agent.name`. That
+        looks backwards — the agent's name is more informative than
+        "New session" — but it is the one thing that made a title impossible on
+        this path: `_detail_vals()` adopts Turnstone's own title only while the
+        name still reads as the placeholder, precisely so a user's rename
+        survives every poll (OTI-5866). Seeding `agent.name` made that gate
+        false from the first instant, so every chat started here was stamped
+        with the agent's name for its whole life, and the rail showed one
+        `Mock Chat Agent` row after another (OTI-5902).
+
+        The agent's name is not lost: it is `agent_id`, which the rail draws as
+        the row's own meta line (`row.agent_name`), and which the row sheet and
+        the Sessions list read. What the title slot holds is the conversation's
+        own title once Turnstone has one — and until then the rail stands in the
+        first user message (`railRowLabel` in `turnstone_local_state.js`), which
+        distinguishes two chats of the same agent in a way the agent's name
+        never could.
         """
         try:
             self._require_user()
@@ -351,8 +369,9 @@ class TurnstoneController(http.Controller):
                     detail=_("Tried to start an agent they are not permitted to use."),
                 )
                 raise
-            session = request.env["turnstone.session"].create({
-                "name": name or agent.name,
+            Session = request.env["turnstone.session"]
+            session = Session.create({
+                "name": name or Session.placeholder_name(),
                 "connection_id": agent.connection_id.id,
                 "agent_id": agent.id,
                 "kind": agent.kind,

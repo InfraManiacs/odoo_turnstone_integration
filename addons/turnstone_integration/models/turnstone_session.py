@@ -40,6 +40,16 @@ _UNRESOLVED = object()
 #: in the budget, so the stored value is always <= this.
 PREVIEW_LENGTH = 140
 
+#: The name a session is created with, before anyone has given it one.
+#:
+#: This is the ONLY name `_detail_vals()` will adopt Turnstone's own title over,
+#: and that restriction is what makes a user's rename survive every poll
+#: (OTI-5866). Every creation path therefore has to seed THIS rather than a
+#: descriptive label: a session seeded with its agent's name never reads as the
+#: placeholder, so it could never adopt a title and every chat started from that
+#: agent's card kept the agent's name for the life of the conversation (OTI-5902).
+PLACEHOLDER_NAME = "New session"
+
 # Odoo's HTTP layer wraps every JSON-RPC handler in `service.model.retrying()`,
 # which catches these and RE-RUNS THE WHOLE HANDLER BODY up to
 # MAX_TRIES_ON_CONCURRENCY_FAILURE (5) times (`odoo/service/model.py:30`, used
@@ -1013,6 +1023,37 @@ class TurnstoneSession(models.Model):
             self.ws_id, self.id, keep_transcript,
         )
 
+    @api.model
+    def placeholder_name(self):
+        """The name a session starts with, in the caller's language.
+
+        One definition for the writers (`controllers/main.py::session_new` and
+        `session_new_from_agent`, `turnstone.agent.action_start_session`) and the
+        reader (`_has_placeholder_name`), so "what the placeholder is" cannot
+        drift between them — which is exactly how the Agent card came to seed a
+        name the adoption gate could never match (OTI-5902).
+        """
+        return _("New session")
+
+    def _has_placeholder_name(self):
+        """Whether `name` is still the one this session was created with.
+
+        This is the read side of the gate `_detail_vals()` applies before it
+        adopts a remote title, and the only thing that may open it: once a name
+        is set — by a user's rename or by an earlier adoption — the comparison
+        is false forever, so no poll can undo it (OTI-5866). The refuse-wide
+        change this guards against is "the server knows the title, so just write
+        it", which silently renames every organised conversation on the next
+        poll.
+
+        Three spellings, each a real case rather than defensiveness: the
+        placeholder in the caller's language, the English one (a row written
+        while the user's language was English, read back after a switch), and
+        NULL (a row from before the field's default existed).
+        """
+        self.ensure_one()
+        return self.name in (_("New session"), PLACEHOLDER_NAME, False)
+
     def _detail_vals(self, detail):
         """The header fields one detail response actually carries.
 
@@ -1074,9 +1115,12 @@ class TurnstoneSession(models.Model):
         # the comparison is false forever, so no sync can undo it (OTI-5866's
         # rename route relies on exactly this). Do not widen it to "the server's
         # title is authoritative": that silently renames every conversation a
-        # user organised, on the next poll. `test_session_rename` pins it.
+        # user organised, on the next poll. `test_session_rename` pins it, and
+        # `test_session_title` pins that the Agent-card path reaches this line at
+        # all — it could not before OTI-5902, because that path seeded the agent's
+        # name and the gate was false from the first instant.
         title = persisted.get("title") or live.get("title")
-        if title and self.name in (_("New session"), "New session", False):
+        if title and self._has_placeholder_name():
             vals["name"] = title
         if persisted.get("node_id"):
             vals["node_id"] = persisted["node_id"]
@@ -1663,8 +1707,13 @@ class TurnstoneSession(models.Model):
         return {
             "id": rec.id,
             # `name` is the title: Turnstone's own title once it has one, the
-            # agent's name before that.
+            # placeholder before that — NOT the agent's name, which used to be
+            # seeded here and made every Agent-card chat read the same
+            # (OTI-5902). `name_is_placeholder` is how a client knows the title
+            # slot is still empty and may stand in the first-message label
+            # (`railRowLabel` in `static/src/js/turnstone_local_state.js`).
             "name": rec.name,
+            "name_is_placeholder": rec._has_placeholder_name(),
             "state": rec.state,
             "agent_id": rec.agent_id.id or None,
             "agent_name": rec.agent_id.name or None,
@@ -1748,6 +1797,9 @@ class TurnstoneSession(models.Model):
             "id": rec.id,
             "ws_id": rec.ws_id or None,
             "name": rec.name,
+            # The same fact the rail row carries, so the header can apply the
+            # same precedence a later ticket may want to (OTI-5902).
+            "name_is_placeholder": rec._has_placeholder_name(),
             "state": rec.state,
             "skill": rec.skill or None,
             "persona": rec.persona or None,
