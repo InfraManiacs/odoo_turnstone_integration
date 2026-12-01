@@ -149,28 +149,29 @@ class TestTheArchiveIsRendered(ArchiveReadPathCase):
         fixed, reintroduced through the one door this ticket opens.
         """
         session = self._sync()
-        self.assertEqual(self._rewind_one(session), 1, "the rewind did not happen")
-
-        archive = self._archive(self._payload(session))
-        live_bodies = [row["body"] for row in archive["messages"]]
-        archived = self.env["turnstone.turn"].sudo().search([
+        session.action_rewind(turns=1)
+        superseded = self.env["turnstone.turn"].sudo().search([
             ("session_id", "=", session.id), ("superseded_at", "!=", False),
         ])
-        self.assertTrue(archived, "the fixture must have left a superseded turn behind")
-        for turn in archived:
+        self.assertTrue(
+            superseded,
+            "the rewind left nothing superseded, so this case would prove nothing",
+        )
+
+        self._forget()
+        session.sync_from_server()
+        archive = self._archive(self._payload(session))
+        self.assertTrue(archive["available"], "the archive must be rendered here")
+
+        rendered = [row["body"] for row in archive["messages"]]
+        self.assertTrue(rendered, "the fixture must leave live turns to render")
+        for turn in superseded:
             self.assertNotIn(
-                turn.body, live_bodies,
+                turn.body, rendered,
                 "a superseded turn is rendered in the archived transcript; the "
                 "thread must show the conversation as it stood, not every turn "
                 "ever observed",
             )
-
-    def _rewind_one(self, session):
-        """Rewind the conversation by one turn, through the real endpoint."""
-        session.action_rewind(turns=1)
-        return self.env["turnstone.turn"].sudo().search_count([
-            ("session_id", "=", session.id), ("superseded_at", "!=", False),
-        ])
 
     def test_a_truncated_archive_says_so_rather_than_looking_complete(self):
         """`observed_from_start`/`observed_note` record coverage honestly (§7).
@@ -305,6 +306,11 @@ class TestNoArchiveIsAnHonestError(ArchiveReadPathCase):
         sync read it back. The honest answer is the note that already exists, and
         an `available: False` archive — not an empty list presented as a thread.
         """
+        # The workstream exists on the server (so there is something to forget)
+        # but Odoo has never synced it, so nothing was ever observed: the row a
+        # session gets when a workstream is reaped between creation and its
+        # first read.
+        self.mock.seed_transcript(WS_ID, _transcript(0, TURNS))
         session = self.make_session(name="Never read", ws_id=WS_ID)
         self.assertEqual(
             self.env["turnstone.turn"].sudo().search_count([

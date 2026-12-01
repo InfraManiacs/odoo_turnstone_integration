@@ -97,7 +97,7 @@ class TestArchiveReadDesign(TransactionCase):
             "the conversation no longer reads the shared accessor, so the "
             "archive and the live view can disagree about what is on screen",
         )
-        self.assertIn("this.threadMessages", _getter(self.js, "threadMessages"))
+        self.assertIn("archivedTranscript", _getter(self.js, "threadMessages"))
 
     def test_the_archive_is_only_used_when_the_server_offers_it(self):
         """`available` is the server's verdict, and the client does not second-guess it.
@@ -108,7 +108,7 @@ class TestArchiveReadDesign(TransactionCase):
         """
         body = _getter(self.js, "archivedTranscript")
         self.assertIn("archive.available", body)
-        self.assertIn("return null", body)
+        self.assertIn(": null", body)
 
     def test_the_archive_is_never_merged_into_the_live_transcript(self):
         """A half-live, half-archive thread would be a conversation that never was.
@@ -154,9 +154,9 @@ class TestArchiveReadDesign(TransactionCase):
         self.assertIn("o_ts_archive_notice", xml)
         self.assertIn("fa-history", xml, "the marker has no glyph, so it reads as prose")
         self.assertEqual(
-            xml.count("o_ts_archive_notice"), 2,
-            "the archive marker is drawn exactly once (class + kind), not per row; "
-            "a mark repeated on every turn is decoration, not a warning",
+            xml.count("o_ts_archive_notice"), 1,
+            "the archive marker is drawn exactly once, above the thread — not per "
+            "row; a mark repeated on every turn is decoration, not a warning",
         )
         self.assertNotIn("alert alert-", xml, "the marker must not be a Bootstrap alert")
 
