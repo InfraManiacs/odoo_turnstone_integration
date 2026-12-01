@@ -32,6 +32,24 @@ Configuration, all read from the environment at startup:
     MOCK_TURNSTONE_LOG_LEVEL   logging level, default INFO. Every request is
                                logged, because "what did Odoo actually send" is
                                the first question about any test failure.
+    MOCK_TURNSTONE_RETENTION_MAX
+                               keep at most N workstreams, dropping the least
+                               recently active first. UNSET (the default) means
+                               the mock never forgets, which is what every
+                               suite written before OTI-5908 assumes.
+    MOCK_TURNSTONE_RETENTION_AGE_SECONDS
+                               expire a workstream this many seconds after its
+                               last activity. UNSET means no age limit. Both
+                               may be set; either alone works.
+
+**Retention is OFF by default and is the mock's own invention.** Turnstone 1.8.3
+publishes no workstream TTL or GC (OTI-5906), and `POST .../close` is a soft
+close that keeps the transcript readable (OTI-5912), so there is no real
+"expired" behaviour to copy. What the mock does reproduce is the *answer* a real
+server gives for an id it does not hold: `404 {"error": "workstream not found"}`
+on every surface. An expired workstream is therefore deleted, not emptied — the
+difference between a 404 and an empty transcript is what decides whether a
+client's mirror is cleared or left alone. See README.md "Retention".
     MOCK_TURNSTONE_REPLY       the assistant text every prompt gets, verbatim.
                                This server runs no model, so a reply a test can
                                predict is the only honest one. Default in
@@ -123,6 +141,10 @@ class Config:
             "admin.skills,admin.personas,chat",
         )
         self.permissions = [p.strip() for p in permissions.split(",") if p.strip()]
+        # Retention (OTI-5908). OFF unless the environment names a limit, and
+        # parsed here rather than at the store so a bad value fails at startup
+        # with a message about the variable, not somewhere inside a handler.
+        self.retention = state.RetentionPolicy.from_env(env)
 
     @classmethod
     def from_env(cls):
@@ -133,13 +155,14 @@ class Config:
         """A safe startup line: never prints the token itself."""
         return (
             "mock-turnstone listening on http://%s:%d (token from MOCK_TURNSTONE_TOKEN, "
-            "%d permissions, health %s, reply %d chars)"
+            "%d permissions, health %s, reply %d chars, retention %s)"
             % (
                 self.host,
                 self.port,
                 len(self.permissions),
                 "public" if self.health_public else "token-protected",
                 len(self.reply),
+                self.retention.describe(),
             )
         )
 
@@ -1149,7 +1172,10 @@ def handle_mock_seed(ctx):
         ws_id=explicit_id,
         kind=kind,
         name=body.get("name"),
-        title=body.get("title"),
+        # Absent means "derive one from the transcript, as every other write path
+        # does"; an explicit null means "this one is deliberately untitled",
+        # which is the case `scripts/dev-seed.py` seeds on purpose.
+        title=body["title"] if "title" in body else state.UNSET,
         state=body.get("state"),
         skill=body.get("skill"),
         persona=body.get("persona"),
@@ -1188,7 +1214,6 @@ def handle_mock_seed(ctx):
 
 def handle_mock_requests(ctx):
     """GET /v1/api/admin/mock/requests — what arrived, in order.
-
     The single most useful debugging view in this harness: "one send became
     five", "the client never called detail", "the body was empty" are all
     answered by reading this rather than by adding logging to the addon.
@@ -1201,6 +1226,116 @@ def handle_mock_requests(ctx):
         "total": state.STORE.request_count(),
         "returned": len(entries),
         "requests": entries,
+    }
+
+
+def handle_mock_expire(ctx):
+    """POST /v1/api/admin/mock/expire/{ws_id} — forget one workstream NOW.
+
+    The on-demand half of retention (OTI-5908). A test needs to kill a session
+    *mid-conversation* and watch the client notice, which a policy cannot express
+    — "expire after 30 seconds" either waits 30 seconds or expires something the
+    test was not aiming at. This works with retention OFF too: it is a fixture,
+    not the policy.
+
+    The workstream is **deleted**, not emptied, so every read surface answers it
+    the way a real server answers an id it does not hold:
+
+        GET /v1/api/cluster/ws/{id}/detail       404 {"error":"workstream not found"}
+        GET .../workstreams/{id}/history         404 {"error":"workstream not found"}
+        POST .../workstreams/{id}/send           404 {"error":"workstream not found"}
+
+    which is the shape that makes the addon clear its mirror and record
+    ``remote_gone``. An empty transcript instead would leave a mirror that looks
+    healthy over a conversation that no longer exists — the exact bug this mock
+    exists to be able to reproduce.
+
+    Read the 404 as two claims, only one of which is verified. The *shape* is
+    observed on Turnstone 1.8.3 (a gone id 404s, body and all — OTI-5906/5912).
+    The *trigger* — "the server forgot it" — is not: 1.8.3 documents no workstream
+    TTL or GC, and close is a soft close that keeps the transcript. See
+    `RetentionPolicy` and README.md "Retention".
+
+    Body is optional and carries `reason`, recorded on the tombstone so a failed
+    test can say why the mock forgot it. Answers the tombstone entry, so a test
+    can assert on one response instead of a second `/state` read. 404 for an id
+    the store does not hold: the endpoint says what happened, and "expired" is
+    not a thing to report about a workstream that was never there.
+    """
+    ws_id = ctx.ws_id()
+    body = ctx.json_body()
+    if body and not isinstance(body, dict):
+        raise bad_request("expire body must be a JSON object, or omitted")
+    reason = (body or {}).get("reason") or "on-demand"
+    if not isinstance(reason, str):
+        raise bad_request("reason must be a string")
+    try:
+        state.STORE.expire(ws_id, reason=reason)
+    except KeyError as exc:
+        raise not_found("workstream not found", ws_id=ws_id) from exc
+    entry = state.STORE.expired(limit=1, ws_id=ws_id)[-1]
+    return 200, dict(entry, status="ok", expired=True,
+                     detail="the workstream is GONE: every read surface now answers "
+                            "404 {\"error\": \"workstream not found\"}")
+
+
+def handle_mock_retention_get(ctx):
+    """GET /v1/api/admin/mock/retention — the policy in force, and what it forgot.
+
+    Reported rather than inferred because the policy is process-wide and a test
+    that reads it is asserting the harness, not the addon. `startup` is what the
+    server was launched with (`reset()` restores it); `current` may differ if a
+    test changed it at runtime.
+    """
+    store = state.STORE
+    return 200, {
+        "current": store.retention.as_dict(),
+        "startup": store.startup_retention.as_dict(),
+        "expired": store.expired(limit=ctx.int_arg("limit", 100)),
+    }
+
+
+def handle_mock_retention_set(ctx):
+    """POST /v1/api/admin/mock/retention — change the policy without a restart.
+
+    `docker-compose.test.yml` starts one mock for a whole run, so the environment
+    cannot be the only way to turn retention on: a suite that exercises expiry
+    would switch it on for every other suite too. Turn it on here, and `reset()`
+    puts it back to the startup policy so the next test inherits nothing.
+
+    Body (both optional; a field left out keeps its current value, `null` or `0`
+    turns that limit off):
+
+        max_workstreams   int  >= 0  (0 or null = no cap)
+        age_seconds       number >= 0  (0 or null = no age limit)
+        sweep             bool, default true — apply the new policy immediately
+
+    `0` means **off**, for both limits, because an operator who writes `0` means
+    "no cap" and a mock that answered by expiring everything would be a very
+    confusing way to find that out. A test that wants "forget everything now"
+    does not need a threshold: `POST /v1/api/admin/mock/expire/{ws_id}` forgets
+    one workstream whatever the policy says, and a fresh `reset()` empties the
+    store outright.
+    """
+    body = ctx.json_body()
+    if not isinstance(body, dict):
+        raise bad_request("retention body must be a JSON object")
+    unknown = set(body) - {"max_workstreams", "age_seconds", "sweep"}
+    if unknown:
+        raise bad_request("unknown retention field(s): %s" % ", ".join(sorted(unknown)))
+    kwargs = {}
+    for name in ("max_workstreams", "age_seconds"):
+        if name in body:
+            kwargs[name] = body[name]
+    try:
+        policy = state.STORE.set_retention(**kwargs)
+    except ValueError as exc:
+        raise bad_request(str(exc)) from exc
+    swept = state.STORE.sweep() if body.get("sweep", True) else []
+    return 200, {
+        "current": policy,
+        "startup": state.STORE.startup_retention.as_dict(),
+        "swept": swept,
     }
 
 
@@ -1334,6 +1469,16 @@ ROUTES = [
           note="MOCK ONLY: create a workstream/transcript directly, with a pinned id"),
     Route("GET", "/v1/api/admin/mock/requests", handle_mock_requests,
           note="MOCK ONLY: the request log, for asserting what Odoo sent"),
+    # -- retention (OTI-5908) ----------------------------------------------
+    # Not session=True: expiring an id that does not exist must answer the
+    # control plane's own 404, and the console/route kind split does not apply
+    # to a workstream being deleted.
+    Route("POST", "/v1/api/admin/mock/expire/{ws_id}", handle_mock_expire,
+          note="MOCK ONLY: forget one workstream now, so every read surface 404s"),
+    Route("GET", "/v1/api/admin/mock/retention", handle_mock_retention_get,
+          note="MOCK ONLY: the retention policy in force and what it has expired"),
+    Route("POST", "/v1/api/admin/mock/retention", handle_mock_retention_set,
+          note="MOCK ONLY: change the retention policy at runtime"),
     Route("GET", "/v1/api/admin/mock/routes", handle_mock_routes,
           note="MOCK ONLY: this table, with which entries are stubs and who owns them"),
 ]
@@ -1469,6 +1614,11 @@ class MockRequestHandler(BaseHTTPRequestHandler):
         status, payload = 500, {"error": "handler produced no response"}
         try:
             config = self.server.config
+            # Retention runs BEFORE the route is resolved, and before anything is
+            # read: an expired workstream must look exactly like one that never
+            # existed, on every path, and a sweep that ran after resolution would
+            # let one request serve a row it had just decided to forget.
+            state.STORE.sweep()
             route = find_route(lookup_method, path)
             check_auth(self.headers.get("Authorization"), route, config)
             raw_body = self._read_body()
@@ -1571,6 +1721,11 @@ class MockServer(ThreadingHTTPServer):
         super().__init__(address, handler)
         self.store = state.STORE
         self.config = config or Config.from_env()
+        # The store is process-wide but the policy comes from THIS server's
+        # environment, so building a server is what puts a policy in force. A
+        # second server with a different setting replaces it — which is honest,
+        # because two servers already share one set of workstreams.
+        self.store.configure_retention(self.config.retention)
 
 
 def make_server(config=None):
