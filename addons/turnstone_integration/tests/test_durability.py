@@ -364,8 +364,10 @@ class TestDurabilityIsDisclosed(TurnstoneTransactionCase):
           `{"error": str(exc)}`, which is the toast the user sees. A silent
           no-op, or a `True` with nothing sent, is the failure mode where the
           user's message vanishes;
-        * the message **says Turnstone no longer has this conversation**. A bare
-          "HTTP 404" is not a user-facing explanation;
+        * the message **says Turnstone no longer has this conversation**. A
+          failure that surfaces as an unexplained refusal is not an explanation;
+          the user has to be able to tell "the server forgot this chat" from
+          "the network is down" and from "Odoo broke";
         * the session does **not** end up claiming to be working. `action_send`
           writes `state="thinking"` only after the send succeeds, so a regression
           that moved that write earlier would show a spinner over a dead chat;
