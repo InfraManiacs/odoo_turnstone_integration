@@ -1,3 +1,5 @@
+from . import test_archive_read_design
+from . import test_archive_read_path
 from . import test_automation_core
 from . import test_automation_launch
 from . import test_automation_ui
@@ -32,3 +34,4 @@ from . import test_trigger_webhook
 from . import test_trigger_website
 from . import test_turn_archive
 from . import test_turn_model
+

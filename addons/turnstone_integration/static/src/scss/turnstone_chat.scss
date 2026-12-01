@@ -1659,6 +1659,30 @@
         }
     }
 
+    // "Archived copy — this conversation is history." The quiet marker above a
+    // transcript read from `turnstone.turn` because Turnstone no longer has the
+    // workstream. Deliberately the SAME shape as the notice above it (a note
+    // attached to the thread, never an alert) and deliberately not coloured as
+    // a fault: nothing is wrong with a conversation that is over, and amber
+    // here would read as "something failed". The dim rule is what says
+    // "history" — this is a record, not a live session.
+    .o_ts_archive_notice {
+        display: flex;
+        flex: 0 0 auto;
+        gap: 8px;
+        align-items: flex-start;
+        max-height: 40vh;
+        padding: 10px 22px;
+        overflow-y: auto;
+        border-bottom: 1px solid var(--ts-rule);
+        border-left: 3px solid var(--ts-rule-dash);
+        background-color: var(--ts-surface-2);
+        color: var(--ts-prose-dim);
+        font-size: 12.5px;
+        line-height: 1.55;
+        overflow-wrap: anywhere;
+    }
+
     // -- the composer -------------------------------------------------------
 
     .o_ts_composer {
@@ -2238,7 +2262,8 @@
 
         .o_ts_children,
         .o_ts_links,
-        .o_ts_sync_notice {
+        .o_ts_sync_notice,
+        .o_ts_archive_notice {
             padding-right: 14px;
             padding-left: 14px;
         }
