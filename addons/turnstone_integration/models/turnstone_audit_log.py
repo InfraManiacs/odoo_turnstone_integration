@@ -38,6 +38,7 @@ class TurnstoneAuditLog(models.Model):
             ("session_archive", "Archived a conversation"),
             ("session_unarchive", "Restored a conversation"),
             ("sync_remote_gone", "Session deleted on the server"),
+            ("archive_identity", "Archive identity tier changed"),
             ("attachment_add", "Attached a file"),
             ("attachment_remove", "Removed an attachment"),
             ("connection_test", "Tested a connection"),
