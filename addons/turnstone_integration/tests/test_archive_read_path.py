@@ -294,6 +294,44 @@ class TestTheLiveViewWins(ArchiveReadPathCase):
         session.sync_from_server()
         self.assertTrue(self._archive(self._payload(session))["available"])
 
+    def test_a_closed_session_keeps_rendering_its_own_transcript(self):
+        """A closed session is not an empty thread, so the archive does not replace it.
+
+        `_record_remote_gone(keep_transcript=True)` keeps the view for a session
+        already closed this side, because that copy is then the only one there
+        is. The archive's job is to fill an EMPTY thread; taking over a thread
+        that already renders would widen this ticket from "stop showing nothing"
+        to "change what a working page shows", and the second one is not needed
+        to keep a conversation.
+        """
+        session = self._sync()
+        kept = [row["body"] for row in self._payload(session)["messages"]]
+
+        # Close it this side first, so the 404 is expected rather than news.
+        session.action_close()
+        self._forget()
+        session.sync_from_server()
+        payload = self._payload(session)
+
+        self.assertTrue(payload["remote_gone"])
+        self.assertEqual(
+            [row["body"] for row in payload["messages"]], kept,
+            "a closed session's kept transcript was cleared",
+        )
+        self.assertFalse(
+            self._archive(payload)["available"],
+            "the archive took over a thread that already had a transcript to "
+            "render; it exists for the EMPTY thread only",
+        )
+        # And the archive still holds the conversation — this is about the read
+        # path, not about durability.
+        self.assertEqual(
+            self.env["turnstone.turn"].sudo().search_count([
+                ("session_id", "=", session.id),
+            ]), TURNS,
+            "the archive itself must be untouched",
+        )
+
 
 @tagged("post_install", "-at_install")
 class TestNoArchiveIsAnHonestError(ArchiveReadPathCase):

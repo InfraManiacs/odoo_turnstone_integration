@@ -983,10 +983,16 @@ class TurnstoneSession(models.Model):
         live turns are counted in ``hidden_older`` so a reader is told what they
         are not seeing.
 
-        `available` is the client's single switch, and it is False in exactly
-        two cases: the remote is alive (render the live view), or the archive is
-        empty (keep the honest error). There is deliberately no third case where
-        an empty list is offered as though it were a transcript.
+        `available` is the client's single switch, and it is False in three
+        cases, each of which is a fact rather than a fallback:
+
+        * the remote is alive — render the live view, always;
+        * the view still holds a transcript (a closed session keeps one across
+          the 404) — render it, because it is not an empty thread;
+        * the archive is empty — keep the honest error.
+
+        There is deliberately no fourth case where an empty list is offered as
+        though it were a transcript.
         """
         self.ensure_one()
         # The cheap exit is the common one: every poll of every live session
@@ -1002,6 +1008,16 @@ class TurnstoneSession(models.Model):
             "observed_note": self.observed_note or "",
         }
         if not self.remote_gone:
+            return empty
+        # A CLOSED session keeps its transcript across the 404 (`keep_transcript`
+        # in `_record_remote_gone`), because that copy is then the only one
+        # there is. When the view still has something to show the thread is not
+        # empty, and the archive has no business replacing what is already
+        # there: the rule this whole key exists for is "render the archive
+        # INSTEAD OF AN EMPTY THREAD", not "render the archive when convenient".
+        # It also keeps this change exactly as narrow as it claims to be — a
+        # session that rendered its own transcript before renders it now.
+        if self.message_ids:
             return empty
         Turn = self.env["turnstone.turn"].sudo()
         domain = [

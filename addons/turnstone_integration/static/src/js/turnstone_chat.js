@@ -1454,10 +1454,11 @@ export class TurnstoneChat extends RailMixin(Component) {
             // Saying which copy this is resolves that: archived here, not lost.
             //
             // Three states, and the third is the one this line exists for: the
-            // archive is only offered when the server says it has one
-            // (`archive.available`), it is empty, or the session's own
-            // transcript survived. Never say "nothing to show" while a
-            // transcript is on screen BELOW the notice.
+            // session's own transcript survived the 404 (a closed session keeps
+            // its copy — `keep_transcript`), or the server offers the archive
+            // (`archive.available`, which it sets only over an EMPTY thread), or
+            // neither. Never say "nothing to show" while a transcript is on
+            // screen BELOW the notice.
             const archived = this.archivedTranscript;
             const kept = (session.messages || []).length > 0;
             const what = kept || archived
