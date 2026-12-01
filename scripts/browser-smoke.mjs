@@ -22,9 +22,12 @@
  *
  * The three checks that matter most, and what they catch:
  *
- *   - theme CHANGED between light and dark. A screenshot of a "dark" rail that
- *     is still 248,247,245 is not a dark screenshot; it is a light one with the
- *     wrong name. The pair is compared, not each taken on trust.
+ *   - the palette is the CHAT's, never the OS's (OTI-5899, OTI-5928). A dark OS
+ *     must still paint a LIGHT chat — `data-bs-theme="light"`, panes
+ *     248,247,245 — and dark is reached only by clicking the rail's own theme
+ *     control, which is then asserted in its own right. A screenshot of a
+ *     "dark" rail that is still 248,247,245 is not a dark screenshot; it is a
+ *     light one with the wrong name.
  *   - the rail rendered ROWS. `o_ts_rail_row` count > 0 — an empty rail is an
  *     empty screenshot, and an empty screenshot has no evidence in it.
  *   - a hit-test at the composer's centre returns the composer. A toast, a
@@ -46,9 +49,16 @@
  *   - a FRESH context per user, never a reused profile: stale session cookies
  *     and a stale `localStorage` pointer from the last run make "the first open
  *     selects nothing" and the Recents ring lie.
- *   - theme is `prefers-color-scheme`, emulated with `emulateMedia`. Stock Odoo
- *     19 never writes `data-bs-theme`, so setting that attribute would produce
- *     a screenshot of the light theme labelled dark.
+ *   - the OS decides NOTHING about the chat's palette. Odoo 19 has no user
+ *     theme at all (`$enable-dark-mode: false`, `ir.http.color_scheme()`
+ *     returns `light`, nothing writes `data-bs-theme`), so the chat reads
+ *     `res.users.turnstone_chat_theme` — light by default, written by the
+ *     rail's control — and reaches the DOM as `data-bs-theme` on the chat root.
+ *     This file therefore emulates a DARK OS on purpose and asserts the chat is
+ *     light anyway: "dark desktop, dark chat inside it" was the defect OTI-5899
+ *     removed. Emulating `prefers-color-scheme` and expecting the palette to
+ *     follow is the stale assertion OTI-5928 replaced here (it predates the
+ *     fix and encodes the opposite of the shipped contract).
  */
 
 import { mkdir, writeFile } from "node:fs/promises";
@@ -113,10 +123,31 @@ const VIEWPORTS = [
     { name: "390", width: 390, height: 844 },
 ];
 
-const THEMES = ["light", "dark"];
-
 /** The colour each theme paints `.o_ts_rail`/`.o_ts_main` with (from the SCSS tokens). */
 const THEME_FIELD = { light: "rgb(248, 247, 245)", dark: "rgb(15, 15, 16)" };
+
+/**
+ * The two palettes the run proves, always in this order: light first, because
+ * that is the state a page lands in, so the dark step is always a real switch.
+ */
+const THEMES = ["light", "dark"];
+
+/**
+ * How long a control may take to change the page. A theme switch is one RPC to
+ * the same host, so this is generous by an order of magnitude — it is only
+ * there so a control that does nothing fails in seconds with a sentence instead
+ * of hanging for the asset-build timeout.
+ */
+const INTERACTION_TIMEOUT = 15_000;
+
+/**
+ * The stylesheet's phone breakpoint (`@media (max-width: 760px)`), where the
+ * rail and the thread stop sharing the screen and the root's `o_ts_conv_open` /
+ * `o_ts_conv_list` class starts hiding one of them. Kept here because the
+ * harness has to know which pane a width really draws — at or below this, only
+ * one is on screen, so a check on "the visible pane" has one answer.
+ */
+const PHONE_BREAKPOINT = 760;
 
 const SELECTORS = {
     loginField: "input[name=login]",
@@ -125,6 +156,7 @@ const SELECTORS = {
     navbar: ".o_main_navbar",
     chatRoot: ".o_turnstone_chat",
     rail: ".o_ts_rail",
+    railTheme: ".o_ts_rail_theme",
     railRow: ".o_ts_rail_row",
     railRowOn: ".o_ts_rail_row_on",
     railName: ".o_ts_rail_name",
@@ -134,6 +166,7 @@ const SELECTORS = {
     headName: ".o_ts_head_name",
     composer: ".o_ts_composer",
     composerInput: ".o_ts_pill_input",
+    phoneBack: ".o_ts_phone_back",
 };
 
 // ---------------------------------------------------------------------------
@@ -208,6 +241,13 @@ class Smoke {
             deviceScaleFactor: 1,
             locale: "en-US",
             timezoneId: "America/New_York",
+            // A DARK operating system, deliberately. The chat's palette must
+            // ignore it (OTI-5899): light is the default whatever the desktop
+            // says, and dark only happens when the user clicks the rail's theme
+            // control. Running the whole set on a dark-OS browser is what makes
+            // every light screenshot below a proof of that, not a coincidence
+            // of the harness's own environment.
+            colorScheme: "dark",
         });
         const page = await context.newPage();
 
@@ -258,6 +298,16 @@ class Smoke {
             outcome === "redirected",
             `login as "${user.login}" neither redirected nor showed an error within ${NAV_TIMEOUT}ms — the app is not answering`,
             { url: page.url(), hint: "is the dev stack up and finished booting? scripts/dev-up.sh --status" }
+        );
+
+        // The dark-OS emulation is the premise of every theme assertion below,
+        // so prove it is actually in force before anything is concluded from
+        // it. A `newContext({colorScheme})` that silently did nothing would
+        // make "the chat is light" trivially true and the whole check vacuous.
+        check(
+            await page.evaluate(() => matchMedia("(prefers-color-scheme: dark)").matches),
+            `the browser context did not take colorScheme: dark as "${user.login}" — prefers-color-scheme does not report dark`,
+            { hint: "the theme checks below are only meaningful on a dark-OS context" }
         );
 
         // A non-internal user lands on /web/login_successful and NEVER gets a
@@ -355,44 +405,222 @@ class Smoke {
     // -- theme --------------------------------------------------------------
 
     /**
-     * Put the page in a theme and PROVE the app took it.
+     * What the page's palette actually is, right now, read from the product.
      *
-     * The assertion is on the computed background of both panes, which come
-     * from the same `--ts-*` tokens; if the emulation did nothing, the value is
-     * still the other theme's and this throws instead of filing a mislabelled
-     * screenshot.
+     * Three signals, because a theme claim needs more than one: the attribute
+     * the component sets (`data-bs-theme` on the chat root — the user's stored
+     * preference), the OS's own answer (which must not decide anything), and
+     * the computed background of both panes, which comes from the `--ts-*`
+     * tokens. The attribute alone can lie: a component that renders the wrong
+     * palette still wears the right name.
      */
-    async applyTheme(page, theme) {
-        await page.emulateMedia({ colorScheme: theme });
-        // Let the media query re-evaluate and the (polled, re-rendered) root settle.
-        await page.waitForTimeout(150);
-
-        const expected = THEME_FIELD[theme];
-        const seen = await page.evaluate(
-            ({ railSel, mainSel }) => {
+    async readTheme(page) {
+        return page.evaluate(
+            ({ rootSel, railSel, mainSel }) => {
                 const read = (sel) => {
                     const el = document.querySelector(sel);
                     return el ? getComputedStyle(el).backgroundColor : null;
                 };
-                return { rail: read(railSel), main: read(mainSel) };
+                const root = document.querySelector(rootSel);
+                return {
+                    attr: root ? root.getAttribute("data-bs-theme") : null,
+                    rail: read(railSel),
+                    main: read(mainSel),
+                    osDark: matchMedia("(prefers-color-scheme: dark)").matches,
+                };
             },
-            { railSel: SELECTORS.rail, mainSel: SELECTORS.main }
+            { rootSel: SELECTORS.chatRoot, railSel: SELECTORS.rail, mainSel: SELECTORS.main }
         );
+    }
+
+    /**
+     * Assert the page is painting `theme`, on the product's own signal.
+     *
+     * The attribute is the contract (`.o_turnstone_chat[data-bs-theme="dark"]`
+     * is what the stylesheet keys on), and the background is the result. Both
+     * are asserted because either alone is a claim: the attribute without the
+     * palette is a mislabelled screenshot, and a palette without the attribute
+     * means something is repainting the chat that is not its own theme switch.
+     */
+    async assertTheme(page, theme, where) {
+        const expected = THEME_FIELD[theme];
+        const seen = await this.readTheme(page);
 
         // On a phone only one pane is drawn; assert on whichever is visible.
+        // Above the breakpoint both are, and they share the same `--ts-field`,
+        // so the rail is the reference there.
         const railVisible = await page.locator(SELECTORS.rail).isVisible();
         const mainVisible = await page.locator(SELECTORS.main).isVisible();
         const target = railVisible ? "rail" : mainVisible ? "main" : null;
         check(
             target !== null,
-            `neither pane is visible at ${page.viewportSize().width}px, so the theme cannot be checked`,
+            `neither pane is visible at ${where}, so the theme cannot be checked`,
             seen
+        );
+
+        check(
+            seen.attr === theme,
+            `${where}: the chat root's data-bs-theme is ${JSON.stringify(seen.attr)}, expected "${theme}" — that attribute is the whole theme switch (the stylesheet keys its dark tokens on it)`,
+            { ...seen, hint: 'the chat root must carry data-bs-theme="light" or "dark"; the OS never writes it' }
         );
         check(
             seen[target] === expected,
-            `${theme} theme was not applied — ${target} background is ${seen[target]}, expected ${expected}`,
-            { ...seen, hint: "prefers-color-scheme emulation is what decides this, not data-bs-theme" }
+            `${where}: ${theme} theme was not painted — ${target} background is ${seen[target]}, expected ${expected}`,
+            { ...seen, hint: "the palette comes from the chat's --ts-* tokens under [data-bs-theme], never from prefers-color-scheme" }
         );
+
+        return seen;
+    }
+
+    /**
+     * The start-up half of the contract: a dark OS must not theme the chat.
+     *
+     * This runs on the page a person actually lands on, before anything else
+     * touches it, and its premise is proven first — the context really is
+     * emulating `prefers-color-scheme: dark`. On such a page the chat must be
+     * LIGHT: that is the whole of OTI-5899. Before it, a user on a dark desktop
+     * got a dark chat sitting inside light Odoo, which is a preference Odoo 19
+     * does not even have.
+     *
+     * A stored preference of `dark` — left behind by an earlier run that was
+     * killed before it restored `light` — is a dirty database, not a product
+     * defect, so the check does not fail on it. It also must not SKIP on it: an
+     * assertion that quietly does not run is the failure mode this ticket is
+     * about, in miniature. So the theme is first driven back to light through
+     * the rail's control, exactly as a person would put it back, and the
+     * dark-OS assertion then runs unconditionally on the result.
+     */
+    async assertDarkOsDoesNotTheme(page, user) {
+        const where = `landing page, ${user.login}`;
+        let seen = await this.readTheme(page);
+        check(
+            seen.osDark,
+            `the browser context is not emulating a dark OS as "${user.login}", so "a dark OS does not theme the chat" cannot be checked`,
+            { seen, hint: "signIn must open the context with colorScheme: 'dark'" }
+        );
+
+        if (seen.attr !== "light") {
+            this.log(
+                `    note  the stored preference for ${user.login} was ${JSON.stringify(seen.attr)} — left by an earlier run; putting it back to light first`
+            );
+            await this.selectTheme(page, "light", where);
+            seen = await this.readTheme(page);
+        }
+
+        check(
+            seen.attr === "light",
+            `${where}: the chat is ${JSON.stringify(seen.attr)} on a dark-OS page, expected "light" — light is the default whatever the desktop says`,
+            { seen, hint: "OTI-5899: the palette is the user's stored preference, not the OS's" }
+        );
+        check(
+            seen.rail === THEME_FIELD.light || seen.main === THEME_FIELD.light,
+            `${where}: a dark OS themed the chat: prefers-color-scheme is dark and data-bs-theme says "light", but the panes are rail ${seen.rail} / main ${seen.main}, expected ${THEME_FIELD.light}`,
+            { seen, hint: "something is reading prefers-color-scheme again — OTI-5899 removed exactly that" }
+        );
+
+        this.passed(
+            `a dark OS leaves the chat light (${user.login})`,
+            `prefers-color-scheme: dark, data-bs-theme="light", rail ${seen.rail}`
+        );
+    }
+
+    /**
+     * Put the chat in `theme` the way a person does — through the rail's control.
+     *
+     * `emulateMedia` is deliberately NOT how the theme is chosen any more: the
+     * OS decides nothing (OTI-5899), so emulating it would only produce a
+     * screenshot of the light theme labelled dark. `.o_ts_rail_theme` is the
+     * real path — it calls `toggleTheme()`, which moves the attribute and then
+     * writes `res.users.turnstone_chat_theme` on the server.
+     *
+     * The control is a toggle, not a switch with a target, so "make it dark"
+     * means "click once if it is light". The attribute is waited on rather than
+     * slept on, and re-read after the RPC has had time to answer: `toggleTheme`
+     * is optimistic on the attribute and reverts it if the server refuses, so a
+     * single read straight after the click would believe a write that failed.
+     * That revert is exactly the defect the click proves against.
+     */
+    async selectTheme(page, theme, where) {
+        const control = page.locator(SELECTORS.railTheme);
+        check(
+            (await control.count()) === 1,
+            `${where}: expected exactly one theme control (${SELECTORS.railTheme}), found ${await control.count()} — a person has no way to choose a palette without it`
+        );
+        check(
+            await control.isVisible(),
+            `${where}: the theme control is not visible — the rail is hidden, so the theme cannot be chosen on this surface`
+        );
+
+        const before = (await this.readTheme(page)).attr;
+        if (before === theme) {
+            await this.assertTheme(page, theme, where);
+            this.passed(`theme ${theme} at ${where}`, `already ${theme} (data-bs-theme="${theme}")`);
+            return;
+        }
+
+        await control.click();
+        const moved = await page
+            .waitForSelector(`${SELECTORS.chatRoot}[data-bs-theme="${theme}"]`, {
+                timeout: INTERACTION_TIMEOUT,
+            })
+            .then(() => true)
+            .catch(() => false);
+        check(
+            moved,
+            `${where}: clicking ${SELECTORS.railTheme} did not move the chat root to data-bs-theme="${theme}" (it was "${before}") within ${INTERACTION_TIMEOUT}ms`,
+            { hint: "the rail's theme control is the only way a palette is chosen; emulateMedia is not" }
+        );
+
+        // Let the write land and any revert show up, then assert the result.
+        // `toggleTheme` is optimistic on the attribute and puts it back when
+        // /turnstone/chat/theme refuses, so a read taken the same frame as the
+        // click would believe a preference the server never accepted.
+        await page.waitForTimeout(700);
+        const after = await this.assertTheme(page, theme, where);
+        check(
+            after.attr === theme,
+            `${where}: the chat root went back to data-bs-theme="${after.attr}" after the switch to "${theme}" — the server refused the preference write`,
+            { hint: "toggleTheme reverts the attribute when /turnstone/chat/theme answers with an error" }
+        );
+
+        this.passed(
+            `theme ${theme} at ${where}`,
+            `clicked the rail control from "${before}" to "${after.attr}", panes ${THEME_FIELD[theme]}`
+        );
+    }
+
+    /**
+     * Choose a theme while a conversation is open, on either width.
+     *
+     * Above the breakpoint the rail and the thread are side by side, so the
+     * control is simply there. On a phone the conversation IS the screen and
+     * the rail — with the control in it — is `display: none`, so the panes have
+     * to be swapped: `.o_ts_phone_back` to the list (which changes nothing about
+     * the session; it keeps polling), click the control, and open the same row
+     * again. That is the path a person takes, driven rather than dodged.
+     */
+    async chooseThemeWithConversationOpen(page, viewport, theme, conversation) {
+        const where = `${viewport.name}px`;
+        if (await page.locator(SELECTORS.railTheme).isVisible()) {
+            await this.selectTheme(page, theme, `${where}, conversation open`);
+            return;
+        }
+
+        await page.locator(SELECTORS.phoneBack).click();
+        await page.waitForSelector(SELECTORS.railTheme, {
+            state: "visible",
+            timeout: INTERACTION_TIMEOUT,
+        });
+        await this.selectTheme(page, theme, `${where}, list pane`);
+
+        await page
+            .locator(SELECTORS.railRow)
+            .filter({ hasText: conversation })
+            .first()
+            .locator(SELECTORS.railOpen)
+            .click();
+        await page.waitForSelector(SELECTORS.turn, { timeout: NAV_TIMEOUT });
+        await page.waitForTimeout(300);
     }
 
     // -- screenshots --------------------------------------------------------
@@ -538,6 +766,12 @@ class Smoke {
             `the conversation pane is not visible at ${viewport.name}px ${theme}`
         );
 
+        // The rail is display:none while a phone shows the thread, and it is
+        // also where the theme control lives. `chooseThemeWithConversationOpen`
+        // walks that path through the real control; above the breakpoint it is
+        // just a click.
+        await this.chooseThemeWithConversationOpen(page, viewport, theme, conversation);
+
         const head = await page.locator(SELECTORS.headName).first().innerText().catch(() => "");
         check(
             head.trim() === conversation,
@@ -625,18 +859,29 @@ class Smoke {
         const { context, page, console_ } = await this.signIn(user, viewport);
 
         try {
+            // First, before anything is clicked: a dark OS on the page a person
+            // lands on must leave the chat light. This is the shipped contract,
+            // and the thing the old `emulateMedia` assertion had backwards.
+            await this.assertDarkOsDoesNotTheme(page, user);
+
+            // The run leaves each user on `light` (the default the database
+            // holds), so a second run starts where the first one did.
             for (const theme of THEMES) {
-                await this.applyTheme(page, theme);
+                await this.selectTheme(page, theme, `${viewport.name}px, rail`);
                 await this.captureRail(page, viewport, theme, user);
             }
+            await this.selectTheme(page, "light", `${viewport.name}px, rail`);
 
             await this.openConversation(page, viewport, user.conversation);
 
             for (const theme of THEMES) {
-                await this.applyTheme(page, theme);
                 await this.captureConversation(page, viewport, theme, user);
                 await this.assertComposerReachable(page, viewport, theme);
             }
+
+            // Leave the stored preference at its default, so the next run — and
+            // a person who opens the chat afterwards — finds the chat light.
+            await this.chooseThemeWithConversationOpen(page, viewport, "light", user.conversation);
 
             // Nothing above may leave a page error behind: an error in the
             // console is a component that failed to render something, which is
