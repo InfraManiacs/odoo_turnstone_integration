@@ -173,6 +173,144 @@ DEFAULT_MODEL_ALIAS = DEFAULT_MODELS[0]["alias"]
 # "how many sends arrived" stays correct even when the log has rolled over.
 REQUEST_LOG_LIMIT = 500
 
+# How many expired workstreams the tombstone log keeps (OTI-5908). Same reason as
+# the request log: a suite that runs for an hour must not grow this without
+# limit, and the newest entries are the ones a failing test asks about.
+EXPIRED_LOG_LIMIT = 200
+
+
+class _Unset:
+    """The "argument not supplied" marker, for arguments where None is a value.
+
+    `create_workstream(title=None)` has to keep meaning "this row deliberately
+    has no title" — that is the untitled case a UI test arranges on purpose
+    (`scripts/dev-seed.py` seeds exactly one such session). Deriving a title when
+    the caller said None would silently delete that case. So the *default* is
+    this sentinel, which means "derive one the way the real server does", and an
+    explicit None still means no title.
+    """
+
+    def __repr__(self):
+        return "UNSET"
+
+
+#: Pass as `title` to have the store derive one from the first turn.
+UNSET = _Unset()
+
+
+class RetentionPolicy:
+    """How long the mock keeps a workstream. **OFF unless asked for.**
+
+    A mock that never forgets cannot test a design that has to survive the
+    server forgetting, so this is the knob that makes expiry reproducible. Two
+    independent limits, and either may be the only one set:
+
+      max_workstreams   keep at most N rows. When a write takes the count over,
+                        the least recently active rows are dropped.
+      age_seconds       a row whose last activity is older than this is dropped.
+
+    OFF is the default and is *exactly* the old behaviour: `sweep()` returns
+    immediately and nothing is ever removed. Every suite written before this
+    existed assumes that, and criterion 4 of OTI-5908 is that they keep passing.
+
+    ## What "expired" looks like to a client — and what is verified
+
+    The row is **removed from the store**, so every read surface answers it the
+    way a real server answers an id it does not have:
+
+        GET /v1/api/cluster/ws/{id}/detail   -> 404 {"error": "workstream not found"}
+        GET .../workstreams/{id}/history     -> 404 {"error": "workstream not found"}
+        POST .../workstreams/{id}/send       -> 404 {"error": "workstream not found"}
+
+    **That 404 shape is observed on the real server; the retention trigger is
+    not.** As of OTI-5906 (`discoveries/turnstone-docs-retention.md`) Turnstone
+    1.8.3's published API has no documented TTL, GC or prune for workstreams at
+    all, and the live probe (OTI-5912) found `POST .../close` is a *soft* close
+    that keeps the transcript readable. So there is no observed "the server
+    forgot it" behaviour to copy — only the observed "this id is not there"
+    answer, which is what a gone row must produce. The *trigger* (this policy) is
+    the mock's own invention and is flagged as such in README.md.
+
+    That distinction is the one that matters downstream: 404 and 200-with-an-
+    empty-transcript drive completely different client guards. The addon clears
+    its mirror and records `remote_gone` only on a 404, and leaves the mirror
+    alone on anything else, so an expired row MUST be a 404 rather than an empty
+    conversation. This class therefore deletes rather than empties.
+
+    Which rows eviction takes when the cap is exceeded is also a judgement: the
+    only nearby evidence is `/v1/api/workstreams/saved` returning exactly 100
+    rows with the newest at the head (OTI-5911, a hypothesis from two
+    observations), which is consistent with the oldest falling off the tail. So
+    "least recently active first" is the reading of that, applied to
+    `updated_at`; a busy session outlives an idle one, which is what retention
+    normally means.
+    """
+
+    #: Env names, in one place so the README, the docstring and the parser agree.
+    ENV_MAX = "MOCK_TURNSTONE_RETENTION_MAX"
+    ENV_AGE = "MOCK_TURNSTONE_RETENTION_AGE_SECONDS"
+
+    def __init__(self, max_workstreams=None, age_seconds=None):
+        self.max_workstreams = self._limit(
+            max_workstreams, self.ENV_MAX, integer=True
+        )
+        self.age_seconds = self._limit(age_seconds, self.ENV_AGE, integer=False)
+
+    @staticmethod
+    def _limit(value, name, integer):
+        """One limit, normalised: None or 0 means "no limit", negatives refused.
+
+        `0` reads as "off" rather than "keep nothing" on purpose: an operator
+        who writes `MOCK_TURNSTONE_RETENTION_MAX=0` means "no cap", and a mock
+        that answered by expiring every row on first request would be a very
+        confusing way to find that out.
+        """
+        if value is None or value == "" or value is False:
+            return None
+        try:
+            number = int(value) if integer else float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "%s must be a number (%r given)" % (name, value)
+            ) from exc
+        if number < 0:
+            raise ValueError("%s must not be negative (%r given)" % (name, value))
+        return number or None
+
+    @classmethod
+    def from_env(cls, environ):
+        """The policy named by the environment. Absent variables mean OFF."""
+        return cls(
+            max_workstreams=environ.get(cls.ENV_MAX),
+            age_seconds=environ.get(cls.ENV_AGE),
+        )
+
+    @property
+    def enabled(self):
+        return self.max_workstreams is not None or self.age_seconds is not None
+
+    def as_dict(self):
+        """JSON-safe, for `GET /v1/api/admin/mock/retention` and the snapshot."""
+        return {
+            "enabled": self.enabled,
+            "max_workstreams": self.max_workstreams,
+            "age_seconds": self.age_seconds,
+        }
+
+    def describe(self):
+        """One phrase for the startup line, so an operator sees the policy."""
+        if not self.enabled:
+            return "off (workstreams are never forgotten)"
+        parts = []
+        if self.max_workstreams is not None:
+            parts.append("keep newest %d" % self.max_workstreams)
+        if self.age_seconds is not None:
+            parts.append("expire after %gs idle" % self.age_seconds)
+        return ", ".join(parts)
+
+    def __repr__(self):
+        return "RetentionPolicy(%s)" % self.describe()
+
 # The assistant reply this server gives every prompt (OTI-5738).
 #
 # A constant, not a completion: the mock runs no model, so the only honest reply
@@ -425,6 +563,12 @@ class MockState:
         self.workstreams = {}
         self.requests = []
         self.request_seq = 0
+        # OFF until a server is built from an environment that says otherwise
+        # (`MockServer.__init__` -> `configure_retention`). The store is
+        # process-wide, so the policy is too: two in-process servers share one
+        # retention setting, exactly as they share one set of workstreams.
+        self.retention = RetentionPolicy()
+        self.startup_retention = RetentionPolicy()
         self.reset()
 
     # -- lifecycle ---------------------------------------------------------
@@ -440,6 +584,13 @@ class MockState:
             self.workstreams = {}
             self.requests = []
             self.request_seq = 0
+            # Retention goes back to what the server was STARTED with, not to
+            # off: a suite that launches the mock with a policy expects every
+            # test in it to run under that policy. A policy a *test* set at
+            # runtime is deliberately undone here, so one test turning retention
+            # on cannot leak into the next one.
+            self.retention = copy.copy(self.startup_retention)
+            self.expired_log = []
             self._ids = itertools.count(1)
             self.skills = copy.deepcopy(list(DEFAULT_SKILLS))
             self.personas = copy.deepcopy(list(DEFAULT_PERSONAS))
@@ -469,7 +620,7 @@ class MockState:
 
     # -- workstreams -------------------------------------------------------
 
-    def create_workstream(self, kind, name=None, title=None, state=None,
+    def create_workstream(self, kind, name=None, title=UNSET, state=None,
                           skill=None, persona=None, model_alias=None,
                           parent_ws_id=None, messages=None, meta=None,
                           tokens=0, tool_calls=0, context_ratio=0.0,
@@ -484,6 +635,16 @@ class MockState:
         `ws_id` pins the id, for a test that wants to name the workstream in an
         assertion instead of reading the id back. A pinned id that is already
         taken raises KeyError rather than replacing the existing record.
+
+        `title` defaults to UNSET, meaning "derive one from the first turn the
+        way the real server does". This is OTI-5908's fix for a real asymmetry:
+        `plant_transcript`/`append_message`/`send_turn` all derived a title and
+        this, the *main* creation path, did not — so a session created with an
+        `initial_message` (which is every session the addon starts, because
+        `action_send` goes through create, not send) came back with no title at
+        all while a seeded one had one. Passing `title=None` explicitly still
+        means "no title", which is the untitled case `scripts/dev-seed.py`
+        arranges on purpose.
         """
         if kind not in ("coordinator", "interactive"):
             raise ValueError("kind must be 'coordinator' or 'interactive', not %r" % (kind,))
@@ -491,6 +652,8 @@ class MockState:
         # transcript goes through this method (create, seed), and a row that
         # skipped the normaliser would be a second shape to reason about.
         rows = normalise_messages(messages)
+        if title is UNSET:
+            title = _derived_title(rows[0]) if rows else None
         now = time.time()
         with self.lock:
             if ws_id is not None:
@@ -524,7 +687,164 @@ class MockState:
                 "meta": copy.deepcopy(dict(meta or {})),
             }
             self.workstreams[ws_id] = record
-            return copy.deepcopy(record)
+            # A create can push the count over the cap, so the eviction runs in
+            # the same lock rather than waiting for the next request: a caller
+            # that creates and then reads the state must not see one workstream
+            # more than its own policy allows.
+            self._enforce_max_locked(now)
+            return copy.deepcopy(self.workstreams.get(ws_id) or record)
+
+    # -- retention (OTI-5908) ----------------------------------------------
+    #
+    # Expiry is DELETION, not emptying: a row that is gone must answer 404 on
+    # every read surface, because that is the only shape that tells the addon's
+    # mirror "the server no longer has this" (it clears the transcript and sets
+    # `remote_gone` on a 404, and leaves the mirror alone on anything else). See
+    # `RetentionPolicy` for what is observed on a real server and what is this
+    # mock's assumption.
+
+    def configure_retention(self, policy):
+        """Adopt `policy` as this process's policy, now and after every reset.
+
+        Called once by `MockServer` from the environment. `reset()` restores
+        *this* policy, so a suite started with retention on stays on for every
+        test in it.
+        """
+        with self.lock:
+            self.startup_retention = copy.copy(policy or RetentionPolicy())
+            self.retention = copy.copy(self.startup_retention)
+            return self.retention.as_dict()
+
+    def set_retention(self, max_workstreams=UNSET, age_seconds=UNSET):
+        """Change the live policy without restarting the server.
+
+        Exists because `docker-compose.test.yml` starts ONE mock for every suite:
+        turning retention on through the environment would switch it on for
+        tests that assume the old behaviour. A suite that wants to exercise
+        expiry turns it on here, and `reset()` puts it back to the startup
+        policy so the next test inherits nothing.
+
+        An argument left as UNSET keeps its current value; pass None to switch
+        that limit off.
+        """
+        with self.lock:
+            self.retention = RetentionPolicy(
+                max_workstreams=(
+                    self.retention.max_workstreams
+                    if max_workstreams is UNSET else max_workstreams
+                ),
+                age_seconds=(
+                    self.retention.age_seconds
+                    if age_seconds is UNSET else age_seconds
+                ),
+            )
+            return self.retention.as_dict()
+
+    def sweep(self, now=None):
+        """Apply the retention policy and return the ids it removed.
+
+        Called at the start of every request (so every surface tells the same
+        story) and after every create (so a cap takes effect immediately). The
+        fast path returns without touching the store when retention is off,
+        which is what makes "OFF by default" actually free.
+        """
+        with self.lock:
+            if not self.retention.enabled:
+                return []
+            dropped = self._expire_by_age_locked(now)
+            dropped.extend(self._enforce_max_locked(now))
+            return dropped
+
+    def expire(self, ws_id, reason="on-demand"):
+        """Forget one workstream NOW, whatever the policy says.
+
+        The control-plane hook: a test can kill a session mid-conversation and
+        watch the client notice, which is the whole point of OTI-5908. Works with
+        retention OFF — this is a fixture, not the policy.
+
+        Raises KeyError for an id the store does not hold, so the endpoint can
+        answer 404 rather than pretending it expired something.
+        """
+        with self.lock:
+            if ws_id not in self.workstreams:
+                raise KeyError("no such workstream: %s" % ws_id)
+            return self._remove_locked(ws_id, reason)
+
+    def expired(self, limit=100, ws_id=None):
+        """The tombstone log: what this store forgot, newest last.
+
+        Separate from the workstreams themselves because the interesting question
+        after a failed durability test is "did the mock expire it or did it never
+        exist", and a 404 cannot tell the two apart.
+        """
+        with self.lock:
+            rows = self.expired_log
+            if ws_id:
+                rows = [r for r in rows if r.get("ws_id") == ws_id]
+            return copy.deepcopy(rows[-limit:] if limit else rows)
+
+    def _expire_by_age_locked(self, now=None):
+        """Drop rows idle for longer than `age_seconds`. Returns the ids.
+
+        Strictly greater: `age_seconds=0` therefore means "expire anything not
+        touched in this same instant", which is a usable way for a test to say
+        "forget everything as soon as I ask", rather than expiring a row in the
+        very request that created it.
+        """
+        age = self.retention.age_seconds
+        if age is None:
+            return []
+        now = time.time() if now is None else float(now)
+        dropped = []
+        for ws_id, record in list(self.workstreams.items()):
+            last = record.get("updated_at") or record.get("created_at") or 0
+            try:
+                idle = now - float(last)
+            except (TypeError, ValueError):
+                continue
+            if idle > age:
+                dropped.append(self._remove_locked(ws_id, "age"))
+        return dropped
+
+    def _enforce_max_locked(self, now=None):
+        """Drop the least recently active rows over `max_workstreams`.
+
+        Least-recently-active first, so a session somebody is talking to outlives
+        one nobody has touched — the reading of the only adjacent evidence there
+        is (`/workstreams/saved` returning 100 rows with the newest at the head).
+        """
+        cap = self.retention.max_workstreams
+        if cap is None:
+            return []
+        overflow = len(self.workstreams) - cap
+        if overflow <= 0:
+            return []
+        ordered = sorted(
+            self.workstreams.items(),
+            key=lambda kv: (kv[1].get("updated_at") or 0, kv[1].get("created_at") or 0),
+        )
+        return [self._remove_locked(ws_id, "max_workstreams")
+                for ws_id, _record in ordered[:overflow]]
+
+    def _remove_locked(self, ws_id, reason):
+        """Delete one row and record the tombstone. Caller holds the lock."""
+        record = self.workstreams.pop(ws_id, None)
+        if record is None:
+            return ws_id
+        self.expired_log.append({
+            "ws_id": ws_id,
+            "kind": record.get("kind"),
+            "state": record.get("state"),
+            "name": record.get("name"),
+            "title": record.get("title"),
+            "created_at": record.get("created_at"),
+            "updated_at": record.get("updated_at"),
+            "message_count": len(record.get("messages") or []),
+            "reason": reason,
+            "at": time.time(),
+        })
+        del self.expired_log[:-EXPIRED_LOG_LIMIT]
+        return ws_id
 
     def get(self, ws_id):
         """One workstream, or None. A copy: mutate and `save()` it."""
@@ -925,6 +1245,8 @@ class MockState:
                 "models": copy.deepcopy(self.models),
                 "attachments": copy.deepcopy(self.attachments),
                 "request_count": self.request_seq,
+                "retention": self.retention.as_dict(),
+                "expired": copy.deepcopy(self.expired_log[-EXPIRED_LOG_LIMIT:]),
             }
 
 
