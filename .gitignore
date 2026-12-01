@@ -3,3 +3,12 @@
 __pycache__/
 .idea/
 .vscode/
+
+# Node, for the browser harness only (scripts/browser-smoke.mjs). There is no
+# build step and no bundled JS: `npm install` is only ever for tooling.
+node_modules/
+
+# Screenshot evidence is produced per run and is never committed — a PNG in the
+# repository outlives the revision it was taken on and becomes a claim nobody
+# can date. `scripts/browser-smoke.mjs` writes here and prints the folder.
+artifacts/
