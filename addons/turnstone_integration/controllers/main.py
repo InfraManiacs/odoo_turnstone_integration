@@ -100,6 +100,11 @@ class TurnstoneController(http.Controller):
                     for c in usable
                 ],
                 "sessions": self._session_list(include_id=current_session_id),
+                # The caller's own folders, so the rail can draw its group
+                # sections and the row-sheet can offer "file in a group" before
+                # the user opens the sheet. Scoped to the caller by hand, not by
+                # the record rules alone — see `_group_list()`.
+                "groups": self._group_list(),
                 "is_manager": request.env.user.has_group(
                     "turnstone_integration.group_turnstone_manager"
                 ),
@@ -365,6 +370,305 @@ class TurnstoneController(http.Controller):
             return {"session": session._as_dict()}
         except (UserError, AccessError) as exc:
             return self._error(exc)
+
+    @http.route("/turnstone/session/rename", type="jsonrpc", auth="user")
+    def session_rename(self, session_id, name):
+        """Rename a conversation the caller may write.
+
+        Access is `_session()`'s decision plus the record rule behind it, and
+        neither is widened for this: a session belongs to its owner (a manager
+        may rename any, because `rule_session_manager` lets them write every
+        session anyway), and `action_rename` writes without sudo on a recordset
+        that has already been checked. Renaming somebody else's conversation is
+        therefore refused by the ORM, not by a second hand-written check here.
+
+        The name is the only thing this route can set. See `action_rename` for
+        why that boundary is deliberate rather than an oversight.
+        """
+        try:
+            session = self._session(session_id)
+            session.check_access("write")
+            return {
+                "session": session.action_rename(name),
+                "sessions": self._session_list(include_id=session.id),
+            }
+        except (UserError, AccessError) as exc:
+            return self._error(exc)
+
+    @http.route("/turnstone/session/archive", type="jsonrpc", auth="user")
+    def session_archive(self, session_id, active=None):
+        """Put a conversation away in the sidebar, without telling Turnstone.
+
+        Archive is local tidiness, not a statement about the work: the remote
+        workstream keeps running, the transcript stays, and the agent is not
+        stopped. `/turnstone/session/close` is the route that ends the remote
+        workstream — see `action_archive` for why the two must not be
+        conflated.
+
+        Access is `_session()`'s decision plus `check_access("write")`, exactly
+        as rename is: `rule_session_own` and `rule_session_manager` are the
+        decision on who may put a row away, and nothing here widens or narrows
+        them. `action_archive` writes without sudo for the same reason.
+
+        `active` is **the state the caller wants the row to be in**, and a
+        single route serves both directions because the rail has one button: it
+        posts `{session_id, active: !row.active}` here, so `active: false` puts
+        the row away and `active: true` brings it back (OTI-5892). Omitted, the
+        route does what its name says — archive — which is what it did before
+        the parameter existed. This is the *only* spelling: `/turnstone/`
+        `session/unarchive` is the same operation with the other default, so a
+        caller never has to guess which of two routes takes the target state.
+
+        Answers with the sidebar rows. When the row is now *in* the listing
+        (the unarchive direction, or a no-op on an active row) it answers with
+        the session payload too, because the header of the conversation the
+        caller is standing on has changed. It does **not** when the row has
+        just left — that is the point of the call — because returning its dict
+        would invite a caller to redraw a header for a conversation the sidebar
+        no longer offers.
+        """
+        return self._set_session_active(session_id, False if active is None else active)
+
+    @http.route("/turnstone/session/unarchive", type="jsonrpc", auth="user")
+    def session_unarchive(self, session_id, active=None):
+        """Bring a conversation back into the sidebar.
+
+        The same operation as `session_archive()` with `active=True` as its
+        default, and it honours an explicit `active` for the same reason that
+        route does: one parameter, meaning "the state I want", on both, so a
+        client that has the row's current value cannot get the direction wrong
+        by picking the route from a stale copy of it.
+        """
+        return self._set_session_active(session_id, True if active is None else active)
+
+    def _set_session_active(self, session_id, active):
+        """Archive or restore one conversation, as the caller asked.
+
+        The shared body of the two routes above. Nothing here decides access:
+        `_session()` applies the record rules and `check_access("write")` asks
+        them again for the write, and `action_archive`/`action_unarchive` write
+        without sudo — so another user's conversation is refused by the ORM,
+        and a manager's is allowed, exactly as for rename.
+
+        Each of those two methods logs one audit row for each record that
+        actually changed, so a repeat in either direction adds nothing to the
+        trail. Calling the one that matches the wanted state (rather than
+        always archiving) is what keeps that true: `action_archive()` on an
+        already-archived row would log nothing, but `action_unarchive()` on an
+        archived row is the only way back and must be reachable through the
+        route the client already calls.
+        """
+        try:
+            session = self._session(session_id)
+            session.check_access("write")
+            if self._flag(active, default=False):
+                session.action_unarchive()
+            else:
+                session.action_archive()
+            payload = {"sessions": self._session_list(include_id=session.id)}
+            if session.active:
+                payload["session"] = session._as_dict()
+            return payload
+        except (UserError, AccessError) as exc:
+            return self._error(exc)
+
+    @staticmethod
+    def _flag(value, default=False):
+        """A truth value from a JSON-RPC body parameter.
+
+        A JSON boolean arrives as a real `bool`, so this is mostly `bool()`.
+        The string forms are accepted rather than silently inverted: `bool("false")`
+        is `True`, and a caller that sent "false" must not get the row archived
+        because of a type it did not expect. Omitted means the route's own
+        default — see `session_archive()`.
+        """
+        if value is None:
+            return default
+        if isinstance(value, str):
+            return value.strip().lower() not in ("", "0", "false", "no", "off")
+        return bool(value)
+
+    # -- organising a session: star, pin, folder --------------------------
+    #
+    # Every route below acts on the CALLER's own preference row for the session,
+    # never the session's owner's. That is the whole security story of this
+    # block, and it is not merely a convention:
+    #
+    # * `rule_preference_own` scopes writes and creates to `user_id = me`, and it
+    #   is the only write rule in play (the manager rule is read-only), so a
+    #   route that tried to name somebody else would be refused by the ORM.
+    # * `rule_preference_manager` widens *reading* to every preference. So a
+    #   manager may READ the owner's star — which is exactly why no route here
+    #   reads a preference it did not scope to `request.env.user` itself, and
+    #   why `_own_by_session()` carries the `user_id` term by hand.
+    #
+    # A manager therefore organises their own sidebar: starring a session
+    # somebody else started stars it for THEM, and their star is invisible to
+    # its owner. That is what a personal sidebar means, and the rail's sections
+    # are scoped to the person looking at them.
+    #
+    # Every route answers with the same `{"sessions": [...]}` shape the rail
+    # already re-renders from, plus the caller's own preference for the session
+    # it touched. The client has one set of fields to read whether it called a
+    # toggle or a bootstrap.
+
+    @staticmethod
+    def _group_list():
+        """The caller's OWN folders as `{id, name, sequence}`, in their order.
+
+        `_mine()`, not `search([])`: a manager's record rules widen reading to
+        every folder, and this list feeds a chooser for the caller's own
+        sidebar. See `turnstone.session.group._mine()`.
+
+        Used by `bootstrap()` (so the rail can draw its sections on first paint)
+        and by the route that creates one, so both hand the client the same
+        shape.
+        """
+        return [
+            {"id": g.id, "name": g.name, "sequence": g.sequence}
+            for g in request.env["turnstone.session.group"]._mine()
+        ]
+
+    def _own_preference(self, session):
+        """The CALLER's preference row for `session`, created if it has none.
+
+        Only the routes that actually set something use this, because creating a
+        row is a write: resolving a preference this way on a read path would
+        write one row per session on every page load, and a `last_opened_at` on
+        a chat nobody opened is a lie the recents ordering would believe. The
+        read path goes through `_own_by_session()`, which never writes.
+
+        `upsert_for()` owns the (session, user) pair and the create-race, so
+        there is nothing here but the two arguments it needs: the session, and
+        `opened=False` because starring or filing a chat is not opening it.
+        """
+        return request.env["turnstone.session.preference"].upsert_for(
+            session, opened=False,
+        )
+
+    def _preference_payload(self, session):
+        """The caller's own star/pin/folder for one session, as JSON.
+
+        Read back through the grouped query the sidebar uses, so the value the
+        client is handed after a toggle is the value the next poll will show,
+        not a Python-side guess at it.
+        """
+        pref = request.env["turnstone.session.preference"]._own_by_session([session.id])
+        row = pref.get(session.id) or {}
+        return {
+            "session_id": session.id,
+            "favourite": bool(row.get("favourite")),
+            "pinned": bool(row.get("pinned")),
+            "group_id": row.get("group_id"),
+            "group_name": row.get("group_name"),
+        }
+
+    @http.route("/turnstone/session/favourite", type="jsonrpc", auth="user")
+    def session_favourite(self, session_id, favourite=None):
+        """Star or un-star a chat, for the caller.
+
+        `favourite` omitted means "flip it", which is what a single ★ control
+        sends; an explicit value is accepted so a client that knows the target
+        state does not depend on the server agreeing with its copy of it.
+
+        Starring is not opening: `opened=False`, so the recents ordering does
+        not move a chat the user never opened to the top of "last opened".
+        """
+        try:
+            session = self._session(session_id)
+            pref = self._own_preference(session)
+            value = (not pref.favourite) if favourite is None else bool(favourite)
+            pref.write({"favourite": value})
+            return {
+                "preference": self._preference_payload(session),
+                "sessions": self._session_list(include_id=session.id),
+            }
+        except (UserError, AccessError) as exc:
+            return self._error(exc)
+
+    @http.route("/turnstone/session/pin", type="jsonrpc", auth="user")
+    def session_pin(self, session_id, pinned=None):
+        """Pin or unpin a chat, for the caller. `pinned` omitted flips it.
+
+        Same `opened=False` as the star, for the same reason.
+        """
+        try:
+            session = self._session(session_id)
+            pref = self._own_preference(session)
+            value = (not pref.pinned) if pinned is None else bool(pinned)
+            pref.write({"pinned": value})
+            return {
+                "preference": self._preference_payload(session),
+                "sessions": self._session_list(include_id=session.id),
+            }
+        except (UserError, AccessError) as exc:
+            return self._error(exc)
+
+    @http.route("/turnstone/session/group", type="jsonrpc", auth="user")
+    def session_group(self, session_id, group_id=None):
+        """File the chat into one of the CALLER's folders, or unfiled if None.
+
+        The folder is chosen from the caller's own list (the client gets it from
+        `/turnstone/session/groups`), and `_check_group_owned()` in the model is
+        the other half of that promise: it refuses a `group_id` that belongs to
+        somebody else, whichever route stored it. So this method does not need
+        to restate the ownership test — but it does need to *not* pass the
+        caller's id in, which `upsert_for()` guarantees by treating `user_id` as
+        an argument rather than a value.
+
+        Filing the same chat twice moves it rather than adding a second folder:
+        `group_id` is one field on the one row per (session, user).
+        """
+        try:
+            session = self._session(session_id)
+            pref = self._own_preference(session)
+            pref.write({"group_id": int(group_id) if group_id else False})
+            return {
+                "preference": self._preference_payload(session),
+                "sessions": self._session_list(include_id=session.id),
+            }
+        except (UserError, AccessError) as exc:
+            return self._error(exc)
+
+    @http.route("/turnstone/session/groups", type="jsonrpc", auth="user")
+    def session_groups(self, name=None):
+        """The caller's own folders, and the way to make one.
+
+        One route for both, because the rail's sheet needs exactly these two
+        things and the client already calls one endpoint for both: with `name`
+        it creates a folder and answers with it, without it answers with the
+        list. Splitting them would give the sheet two failure paths to report
+        for one interaction.
+
+        "My groups" means the caller's: `_group_list()` scopes it by hand, and
+        a manager is deliberately NOT offered the team's folders here. A manager
+        may read every folder (that is how the team-organisation question is
+        answered), but this list feeds a *chooser for their own sidebar*, and
+        offering somebody else's folder would be an option whose only possible
+        outcome is the refusal `_check_group_owned()` gives.
+        """
+        try:
+            self._require_user()
+            Group = request.env["turnstone.session.group"]
+            group = None
+            if name is not None:
+                label = (name or "").strip()
+                if not label:
+                    raise UserError(_("A group needs a name."))
+                # As the caller, so `user_id` defaults to them and the create
+                # branch of `rule_group_own` refuses anything else.
+                group = Group.create({"name": label})
+            return {
+                # `groups` is the key `syncRailGroups()` reads; the flat list is
+                # the one shape the rail needs, `{id, name}`, plus `sequence` so
+                # a client can keep the person's own order without a second
+                # call.
+                "groups": self._group_list(),
+                "group": {"id": group.id, "name": group.name} if group else None,
+            }
+        except (UserError, AccessError) as exc:
+            return self._error(exc)
+
 
     @http.route("/turnstone/session/send", type="jsonrpc", auth="user")
     def session_send(self, session_id, body):

@@ -8,85 +8,12 @@ import { _t } from "@web/core/l10n/translation";
 import { user } from "@web/core/user";
 import { browser } from "@web/core/browser/browser";
 import { renderMarkdown } from "@turnstone_integration/js/markdown";
-
-/**
- * Where the chat remembers what this user was looking at.
- *
- * Keyed by user id, and the user id is stored inside the value too: Odoo does
- * not clear localStorage on logout, so on a shared browser the next person to
- * sign in must not inherit the previous one's conversation. Per-user keys are
- * what makes that impossible, and the uid in the payload catches a store that
- * was copied or hand-edited into another user's key.
- */
-const STORAGE_VERSION = 1;
-
-const storageKey = (uid) =>
-    uid ? `turnstone_integration.chat.v${STORAGE_VERSION}.uid:${uid}` : null;
-
-function positiveInt(value) {
-    const n = Number(value);
-    return Number.isInteger(n) && n > 0 ? n : null;
-}
-
-/** Read the remembered session for `uid`, or null. Never throws. */
-function readStoredSession(uid, storage) {
-    const key = storageKey(uid);
-    if (!key || !storage) {
-        return null;
-    }
-    try {
-        const raw = storage.getItem(key);
-        if (!raw) {
-            return null;
-        }
-        const data = JSON.parse(raw);
-        if (!data || Number(data.uid) !== Number(uid)) {
-            return null;
-        }
-        const sessionId = positiveInt(data.session_id);
-        if (!sessionId) {
-            return null;
-        }
-        return {
-            sessionId,
-            agentId: positiveInt(data.agent_id),
-            agentName: typeof data.agent_name === "string" ? data.agent_name : null,
-            connectionId: positiveInt(data.connection_id),
-        };
-    } catch {
-        // Corrupt JSON, or storage disabled: remembering a session is a
-        // convenience and must never be the reason the chat fails to open.
-        return null;
-    }
-}
-
-/** Write (or, with a null value, clear) the remembered session. Never throws. */
-function writeStoredSession(uid, storage, value) {
-    const key = storageKey(uid);
-    if (!key || !storage) {
-        return;
-    }
-    try {
-        if (!value) {
-            storage.removeItem(key);
-            return;
-        }
-        storage.setItem(
-            key,
-            JSON.stringify({
-                uid,
-                version: STORAGE_VERSION,
-                session_id: value.sessionId,
-                agent_id: value.agentId ?? null,
-                agent_name: value.agentName ?? null,
-                connection_id: value.connectionId ?? null,
-            })
-        );
-    } catch {
-        // Private mode or a full quota. Losing the pointer costs one empty
-        // picker; throwing here would cost the whole chat.
-    }
-}
+import { RailMixin, glyphInitial } from "@turnstone_integration/js/turnstone_rail";
+import {
+    positiveInt,
+    readStoredSession,
+    rememberOpenSession,
+} from "@turnstone_integration/js/turnstone_local_state";
 
 /**
  * What to tell the user when a send does not complete.
@@ -126,11 +53,12 @@ function sendFailureMessage(error) {
  * rewound or a tool that was denied shows up correctly rather than being merged
  * into a stale local copy.
  */
-export class TurnstoneChat extends Component {
+export class TurnstoneChat extends RailMixin(Component) {
     static template = "turnstone_integration.TurnstoneChat";
     static props = { action: { type: Object, optional: true }, "*": true };
 
     setup() {
+        super.setup();
         this.notification = useService("notification");
         this.action = useService("action");
 
@@ -148,7 +76,26 @@ export class TurnstoneChat extends Component {
             showTools: true,
             children: [],
             showChildren: false,
-            expandedTools: {},
+            // Which folded tool runs are open, by run key. Collapsed by default:
+            // the whole point of the redesign is that a conversation reads as
+            // prose, and the machinery is available rather than in the way.
+            openRuns: {},
+            // The approval action surface. Closed by default — the in-flow line
+            // in the thread is what says a decision is waiting, and the mockup
+            // draws that line, not the sheet, as the resting state.
+            approvalOpen: false,
+            // Which pane a phone is showing: "list" or "conversation". At
+            // <=760px the rail and the thread are one screen each, so this IS
+            // the navigation between them (the CSS below the phone breakpoint
+            // is the only thing that reads it; on a wide screen both panes are
+            // side by side and this changes nothing).
+            //
+            // Component state, for the same reason `openRuns` is: the session
+            // is polled every ~2s and the transcript re-renders from the
+            // server's copy, so anything the browser owns — a checkbox, a
+            // <details>, a CSS :target — would be reset under the reader. A
+            // pane the user opened must survive every poll, not one.
+            phonePane: "list",
             agents: [],
             mode: "agent",          // "agent" picker, or "custom" full form
             attachments: [],
@@ -165,13 +112,18 @@ export class TurnstoneChat extends Component {
         // changes nothing does not re-parse the whole transcript every 2s.
         this._mdCache = new Map();
 
+        // The grouped transcript for the last body list seen, so a 2s poll that
+        // changes nothing does not rebuild (or re-key) the whole conversation.
+        // Rebuilding is cheap; re-keying is not — a new run key every poll would
+        // close every panel the user had opened.
+        this._blocks = null;
+        this._blocksSig = null;
+
         // localStorage is the only place this survives a reload, and it is
-        // namespaced by the signed-in user (see storageKey).
+        // namespaced by the signed-in user (see `storageKey` in
+        // turnstone_local_state.js, which owns the format).
         this.storage = browser.localStorage;
         this.uid = user.userId;
-        // Mirror of what was last written, so polling the same session does
-        // not rewrite storage on every tick.
-        this._stored = null;
 
         this.threadRef = useRef("thread");
         this.pollHandle = null;
@@ -262,6 +214,7 @@ export class TurnstoneChat extends Component {
         // full form rather than showing an empty chooser.
         this.state.mode = this.state.agents.length ? "agent" : "custom";
         this.state.sessions = res.sessions || [];
+        this.syncRailGroups(res);
         this.state.showTools = res.show_tool_calls !== false;
         this.state.isManager = !!res.is_manager;
         this.idleInterval = Math.max(this.pollInterval * 3, 5000);
@@ -272,9 +225,18 @@ export class TurnstoneChat extends Component {
         this.state.loading = false;
     }
 
-    async openSession(sessionId, { push = false, silent = false } = {}) {
+    async openSession(sessionId, { push = false, silent = false, show = true } = {}) {
         if (push && this.state.session && this.state.session.id !== sessionId) {
             this.navStack.push({ id: this.state.session.id, name: this.state.session.name });
+        }
+        // Opening a conversation is what "open" means on a phone: the panes
+        // swap here, before the round-trip, so the sheet is already gone and
+        // the tap feels answered. A restore the user did not ask for passes
+        // `show: false` and leaves the list on screen — landing on a phone
+        // with yesterday's thread over the list would hide the thing the
+        // person came to do.
+        if (show) {
+            this.state.phonePane = "conversation";
         }
         this.stopPolling();
         const res = await rpc("/turnstone/session/get", { session_id: sessionId, sync: true });
@@ -291,6 +253,8 @@ export class TurnstoneChat extends Component {
         this.loadChildren();
         await this.loadAttachments();
         this.maybePoll();
+        // One call: the pointer and the top of the Recents ring are the same
+        // fact, so `openSession` does not remember the session twice.
         this.rememberSession();
         this.pickUpPendingDraft(this.state.session.id);
         return true;
@@ -302,40 +266,52 @@ export class TurnstoneChat extends Component {
      * Remember the open session, so reopening Agent Chat (a reload, or the
      * menu) lands on the same conversation instead of a blank screen.
      *
-     * The configured agent is stored next to the session because it is the
-     * fallback key: every session of one agent is filed under that agent's
+     * The pointer and the Recents ring are one write (see
+     * `rememberOpenSession`): the session being restored and the top of the
+     * Recents list are the same fact, and storing them separately is how they
+     * drift. The configured agent is stored next to the session because it is
+     * the fallback key: every session of one agent is filed under that agent's
      * name (see `session_new_from_agent`), so once the stored row is gone the
      * conversation the user meant is the newest session of that same agent.
+     *
+     * This runs on every `tick()` — that is, every 2 seconds — so the write has
+     * to be a no-op when nothing changed. `rememberOpenSession` answers
+     * `changed: false` for exactly that case and touches no storage; a ring
+     * that restamped itself every poll would also re-render the Recents section
+     * every two seconds, which is the thinking-panel bug again.
      */
     rememberSession() {
         const s = this.state.session;
         if (!s) {
             return;
         }
-        const stored = {
+        const { recents, changed } = rememberOpenSession(this.uid, this.storage, {
             sessionId: s.id,
             agentId: positiveInt(s.agent_id),
             agentName: s.agent_name || null,
             connectionId: positiveInt(s.connection_id),
-        };
-        const previous = this._stored;
-        if (
-            previous &&
-            previous.sessionId === stored.sessionId &&
-            previous.agentId === stored.agentId &&
-            previous.agentName === stored.agentName &&
-            previous.connectionId === stored.connectionId
-        ) {
+        });
+        if (!changed) {
             return; // polling this same session again: nothing to write
         }
-        this._stored = stored;
-        writeStoredSession(this.uid, this.storage, stored);
+        // The rail draws its Recents section from this, so it has to hear about
+        // the new entry. Assigned whole (not in place) so OWL sees the change;
+        // `rail.recents` is its own `useState`, apart from the polled state, so
+        // this write can never reset a field the 2s poll owns.
+        this.rail.recents = recents;
     }
 
-    /** Forget the remembered session — there is no longer one to reopen. */
+    /**
+     * Forget the remembered session — there is no longer one to reopen.
+     *
+     * The ring is kept: closing a conversation means "do not reopen this on the
+     * next load", not "pretend I never had it". A closed session keeps its
+     * transcript and is only hidden from the list, so Recents is still the
+     * right place to find it.
+     */
     forgetSession() {
-        this._stored = null;
-        writeStoredSession(this.uid, this.storage, null);
+        const { recents } = rememberOpenSession(this.uid, this.storage, null);
+        this.rail.recents = recents;
     }
 
     /**
@@ -364,8 +340,7 @@ export class TurnstoneChat extends Component {
         if (!stored) {
             return;
         }
-        this._stored = stored;
-        if (await this.openSession(stored.sessionId, { silent: true })) {
+        if (await this.openSession(stored.sessionId, { silent: true, show: false })) {
             return;
         }
         const fallback = this.fallbackSession(stored);
@@ -374,7 +349,7 @@ export class TurnstoneChat extends Component {
             return;
         }
         // Opening the fallback remembers it, replacing the pointer that failed.
-        if (!(await this.openSession(fallback.id, { silent: true }))) {
+        if (!(await this.openSession(fallback.id, { silent: true, show: false }))) {
             this.forgetSession();
         }
     }
@@ -514,6 +489,7 @@ export class TurnstoneChat extends Component {
         });
         if (!res.error) {
             this.state.sessions = res.sessions || [];
+            this.syncRailGroups(res);
         }
     }
 
@@ -554,6 +530,43 @@ export class TurnstoneChat extends Component {
     async pickSession(sessionId) {
         this.navStack = [];
         await this.openSession(sessionId);
+    }
+
+    // -- the phone's two panes -------------------------------------------
+
+    /**
+     * The phone's back control: from the conversation to the list.
+     *
+     * Deliberately NOT `goBack()`, which walks the subagent nav stack back to a
+     * parent conversation, and NOT `Close`, which ends the session on the
+     * server. A phone needs a way out of the thread that changes nothing about
+     * it: the session stays open, keeps polling, and is exactly where it was
+     * when the list is tapped back into it.
+     *
+     * Also not `openSession()` again: returning to the list must not re-fetch,
+     * re-sync or move the open session, or "back" would be a reload.
+     */
+    showList() {
+        this.state.phonePane = "list";
+    }
+
+    /**
+     * The class on the root that says which phone pane is showing.
+     *
+     * One class, not a class per pane: the stylesheet's phone block is the only
+     * place that decides what it means, so a wide screen and a phone share one
+     * DOM tree and one template. Above the breakpoint the class is inert —
+     * both panes are side by side there, as they always were.
+     *
+     * The conversation is only ever "showing" when there is one to show. That
+     * is what keeps a phone out of a dead end: the empty pane has no back
+     * control (it has no session header), so `phonePane` alone must never be
+     * able to hide the list behind nothing. A closed session, a failed open
+     * and the very first render all fall back to the list for free.
+     */
+    get phonePaneClass() {
+        const showing = this.state.phonePane === "conversation" && !!this.state.session;
+        return showing ? "o_ts_conv_open" : "o_ts_conv_list";
     }
 
     /** Back to the session we came from, or to this one's parent. */
@@ -693,6 +706,8 @@ export class TurnstoneChat extends Component {
         this.state.session = res.session;
         this.state.sessions = res.sessions || this.state.sessions;
         this.state.showNewForm = false;
+        // An agent was just launched on purpose, so a phone goes straight to it.
+        this.state.phonePane = "conversation";
         this.loadChildren();
         await this.loadAttachments();
         this.maybePoll();
@@ -776,6 +791,7 @@ export class TurnstoneChat extends Component {
         this.state.sessions = res.sessions || this.state.sessions;
         this.state.showNewForm = false;
         this.state.newSession.name = "";
+        this.state.phonePane = "conversation";
         this.rememberSession();
     }
 
@@ -917,6 +933,12 @@ export class TurnstoneChat extends Component {
                 return this.fail(res.error);
             }
             this.state.session = res.session;
+            // One decision is one cycle, and the surface always shows the cycle
+            // the server resolves next. Closing it here would hide a second
+            // pending request that just became the current one.
+            if (!(res.session?.pending_approvals || []).length) {
+                this.state.approvalOpen = false;
+            }
             this.maybePoll();
         });
     }
@@ -951,6 +973,9 @@ export class TurnstoneChat extends Component {
         this.state.sessions = res.sessions || [];
         this.stopPolling();
         this.forgetSession();
+        // There is no conversation left to show: a phone goes back to the list
+        // rather than to an empty pane with no way out of it.
+        this.state.phonePane = "list";
         });
     }
 
@@ -997,6 +1022,7 @@ export class TurnstoneChat extends Component {
         this.state.session = res.session;
         this.state.sessions = res.sessions || this.state.sessions;
         this.state.adoptWsId = "";
+        this.state.phonePane = "conversation";
         this.loadChildren();
         this.maybePoll();
         this.rememberSession();
@@ -1055,14 +1081,231 @@ export class TurnstoneChat extends Component {
         return this._mdCache.get(key);
     }
 
-    toggleTool(messageId) {
-        this.state.expandedTools[messageId] = !this.state.expandedTools[messageId];
+    // -- the conversation as blocks -----------------------------------------
+
+    /**
+     * The transcript, grouped for the prose column.
+     *
+     * Three kinds of block, and the grouping is the redesign:
+     *
+     * * `turn`    — one speaker's texto, rendered as markdown under a speaker
+     *               label. No bubble, no avatar, no alternating alignment: the
+     *               column reads like a transcript, not like a chat app.
+     * * `tools`   — ONE block for a whole run of tool activity, however many
+     *               rows it took. Collapsed by default, summarised by count.
+     * * `guard`   — a Turnstone output-guard notice, which is a warning rather
+     *               than a turn and stays its own line.
+     *
+     * A run opens at the first row that carries tool activity and closes at the
+     * next prose turn, so it sits BETWEEN two spoken turns — which is where the
+     * work happened, and what makes "You said X, it did Y, it answered Z"
+     * readable without the machinery in the middle.
+     *
+     * Every step is a stored row. Nothing here is inferred: `tool_names` holds
+     * the names (arguments are not in the mirror), a `tool` row holds the
+     * result body (truncated to 280 characters at sync, marker and all), and a
+     * run with no name for a result says "Result" rather than inventing one.
+     *
+     * Cached against a signature of the rows that can change a block, because
+     * `conversation` is read on every render and polling runs every 2s.
+     */
+    get conversation() {
+        const session = this.state.session;
+        const msgs = session?.messages ?? [];
+        const showTools = this.state.showTools;
+        const sig = `${showTools}:` + msgs.map((m) => `${m.id}:${m.body?.length ?? 0}:${m.tool_names || ""}`).join("|");
+        if (this._blocks && this._blocksSig === sig) {
+            return this._blocks;
+        }
+
+        const blocks = [];
+        let run = null;
+
+        const openRun = (message) => {
+            if (!run) {
+                run = { kind: "tools", key: "run-" + message.id, steps: [] };
+            }
+            return run;
+        };
+        const flush = () => {
+            if (run) {
+                blocks.push(run);
+                run = null;
+            }
+        };
+
+        for (const message of msgs) {
+            if (message.is_guard_notice) {
+                flush();
+                blocks.push({ kind: "guard", key: "guard-" + message.id, message });
+                continue;
+            }
+            if (message.role === "tool") {
+                if (!showTools) {
+                    continue;
+                }
+                // A result belongs to the call it answers. The mirror stores
+                // the assistant row that made the calls first, then one `tool`
+                // row per result in that order, so the open step is the one
+                // this result answers. When there is no open step (a window
+                // that starts mid-run, say) the result stands alone under
+                // "Result" — unnamed, because no name is stored for it.
+                const block = openRun(message);
+                const waiting = block.steps.find((step) => step.body === null);
+                if (waiting) {
+                    waiting.body = message.body || "";
+                } else {
+                    block.steps.push({ name: null, body: message.body || "" });
+                }
+                continue;
+            }
+            // A user or assistant turn. The prose closes any run in progress:
+            // the work came before the words that summarise it.
+            if (message.body) {
+                flush();
+                blocks.push({ kind: "turn", key: "turn-" + message.id, message });
+            }
+            if (message.tool_names && showTools) {
+                for (const name of String(message.tool_names).split(",")) {
+                    const trimmed = name.trim();
+                    if (trimmed) {
+                        openRun(message).steps.push({ name: trimmed, body: null });
+                    }
+                }
+            }
+        }
+        flush();
+        this._blocks = blocks;
+        this._blocksSig = sig;
+        return blocks;
     }
 
-    /** First line of a tool result, for the collapsed summary. */
-    toolSummary(body) {
-        const first = (body || "").split("\n").find((l) => l.trim()) || "";
-        return first.length > 110 ? first.slice(0, 110) + "\u2026" : first;
+    /**
+     * Who said this. "You" for the person, the agent's own name for the agent.
+     *
+     * `agent_name` is in the session payload; falling back to "Agent" describes
+     * the row's role rather than naming a particular agent, which is what an
+     * assistant row without a configured agent actually is.
+     */
+    speakerFor(message) {
+        if (message.role === "user") {
+            return _t("You");
+        }
+        return this.state.session?.agent_name || _t("Agent");
+    }
+
+    /**
+     * "2 tool calls" — counted from the stored rows, never estimated.
+     *
+     * A step with a name is a call the mirror recorded. A step without one is a
+     * result the mirror recorded but cannot name. Both are counted, and the two
+     * are said separately when both are present, because "3 tool calls" over a
+     * run of three orphan results would be a number nothing supports.
+     */
+    runSummary(block) {
+        const calls = block.steps.filter((step) => step.name).length;
+        const results = block.steps.length - calls;
+        const parts = [];
+        if (calls) {
+            parts.push(calls === 1 ? _t("1 tool call") : _t("%s tool calls", calls));
+        }
+        if (results) {
+            parts.push(results === 1 ? _t("1 result") : _t("%s results", results));
+        }
+        return parts.join(" · ");
+    }
+
+    /** The label on one expanded step: the stored tool name, or what it is. */
+    stepLabel(step) {
+        return step.name ? _t("Ran — %s", step.name) : _t("Result");
+    }
+
+    /**
+     * "1 tool call", "3 tool calls" — for the header's own count where the
+     * number is already on the session. Not used for the folded runs: those
+     * count their own stored steps (see runSummary).
+     */
+    toolCallLabel(count) {
+        return count === 1 ? _t("1 tool call") : _t("%s tool calls", count);
+    }
+
+    /**
+     * Open or close one folded run.
+     *
+     * Held in state rather than left to `<details>` so a re-render restores what
+     * the user chose: the transcript is re-rendered on every 2s poll, and an
+     * uncontrolled disclosure would be rebuilt shut under the reader's cursor.
+     */
+    toggleRun(key) {
+        this.state.openRuns[key] = !this.state.openRuns[key];
+    }
+
+    // -- approvals ----------------------------------------------------------
+
+    /**
+     * The approval the Decide buttons act on, or null.
+     *
+     * `POST /turnstone/session/approve` resolves the FIRST pending cycle, and
+     * `pending_approvals` is every cycle flattened. So the surface presents one
+     * decision — the one the server will actually resolve — and counts the rest
+     * instead of offering buttons that would act on a different cycle than the
+     * one they are drawn beside.
+     */
+    get pendingApproval() {
+        return (this.state.session?.pending_approvals || [])[0] || null;
+    }
+
+    get approvalCount() {
+        return (this.state.session?.pending_approvals || []).length;
+    }
+
+    /**
+     * What is true about the preview on the approval surface.
+     *
+     * Two separate facts, and both matter to someone deciding:
+     *
+     * * the preview is Turnstone's own text for the call, stored verbatim —
+     *   this is not a summary the client wrote;
+     * * tool OUTPUT is truncated to 280 characters when it is mirrored
+     *   (`turnstone_message._render`), so a long command or argument list can
+     *   be short of its end, and a truncated body carries a `…` marker.
+     *
+     * Saying the number is the point: a person approving a destructive command
+     * is entitled to know what they are not being shown.
+     */
+    get approvalTruncationNote() {
+        return _t(
+            "Tool output is stored truncated at 280 characters, so a long command may be cut off. " +
+                "The preview above is Turnstone's own text for this call, stored as it arrived."
+        );
+    }
+
+    openApproval() {
+        this.state.approvalOpen = true;
+    }
+
+    closeApproval() {
+        this.state.approvalOpen = false;
+    }
+
+    /**
+     * The line under the composer.
+     *
+     * The keyboard convention is worth stating once (Enter sends, which is not
+     * every app's choice) and so is the attach limit, because both are things a
+     * person otherwise discovers by losing a message or a file.
+     */
+    get composerNote() {
+        const keys = _t("Enter to send · Shift+Enter for a new line");
+        if (!this.state.session?.supports_attachments) {
+            return keys;
+        }
+        return _t("%(keys)s · attach images, PDF, text/CSV/JSON", { keys });
+    }
+
+    /** The header glyph: the same initial the rail's row draws for this session. */
+    get sessionGlyph() {
+        return glyphInitial(this.state.session?.name);
     }
 
     /**

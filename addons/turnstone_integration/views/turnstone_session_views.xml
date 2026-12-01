@@ -17,6 +17,12 @@
                 <field name="subagent_count" string="Subagents"/>
                 <field name="linked_record_count" string="Odoo records"/>
                 <field name="last_activity"/>
+                <!-- column_invisible, not absent: the web client enables its
+                     Archive/Unarchive action only when the `active` field is in
+                     the view (`archiveEnabled` in list_controller.js), and the
+                     field must be readable for that with no visible column of
+                     True on every row. -->
+                <field name="active" column_invisible="True"/>
                 <button name="action_open_chat" type="object" string="Open" icon="fa-comments"/>
             </list>
         </field>
@@ -38,6 +44,14 @@
                            statusbar_visible="draft,idle,thinking,attention"/>
                 </header>
                 <sheet>
+                    <!-- In the view so the web client's Actions menu offers
+                         Archive/Unarchive (`archiveEnabled` in
+                         form_controller.js), and so the ribbon below can read
+                         it. `invisible`, because a checkbox saying "Active"
+                         on the form of every live conversation is noise. -->
+                    <field name="active" invisible="1"/>
+                    <widget name="web_ribbon" title="Archived" bg_color="text-bg-danger"
+                            invisible="active"/>
                     <div class="oe_title">
                         <h1><field name="name" readonly="1"/></h1>
                     </div>
@@ -126,6 +140,19 @@
                         domain="[('state', '=', 'attention')]"/>
                 <filter name="open" string="Open"
                         domain="[('state', '!=', 'closed')]"/>
+                <!-- The ONLY way back from an archive. The chat sidebar lists
+                     sessions through `search()`, so an archived row leaves it
+                     with no controller change at all — and equally, the chat
+                     offers nothing that could bring one back. This filter is
+                     what makes archive a reversible tidying rather than a
+                     deletion the user cannot undo.
+
+                     Its domain names `active` itself, which is also what
+                     switches Odoo's implicit `active = True` off for this
+                     search (`_search`): without that the filter would be
+                     ANDed with "not archived" and always match nothing. -->
+                <filter name="archived" string="Archived"
+                        domain="[('active', '=', False)]"/>
                 <separator/>
                 <!-- linked_record_count is a non-stored compute and so unsearchable;
                      the one2many it counts is searchable. -->
@@ -145,7 +172,21 @@
         <field name="name">Sessions</field>
         <field name="res_model">turnstone.session</field>
         <field name="view_mode">list,form</field>
-        <field name="context">{'search_default_open': 1}</field>
+        <!-- No `search_default_open` here, and that is deliberate.
+
+             Filters in the search bar AND together, so a default "Open"
+             filter would be silently applied on top of the "Archived" one —
+             and a conversation that was closed and then archived (the common
+             order: finish the work, then tidy the row away) would be matched
+             by neither state: `state != 'closed'` excludes it, and the
+             Archived filter is the only thing on screen. "The only way back"
+             would then have a hole in it for exactly the rows a user is most
+             likely to have put away.
+
+             With no default the list opens on "everything not archived",
+             which is the honest meaning of Sessions now that it manages
+             archives too; the Open filter is one click away and closed rows
+             are already drawn muted by the list view. -->
         <field name="help" type="html">
             <p class="o_view_nocontent_smiling_face">No sessions yet</p>
             <p>Start one from Agent Chat.</p>

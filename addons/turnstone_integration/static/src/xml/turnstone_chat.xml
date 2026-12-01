@@ -2,271 +2,585 @@
 <templates xml:space="preserve">
 
 <t t-name="turnstone_integration.TurnstoneChat">
-    <div class="o_turnstone_chat d-flex h-100">
+    <!-- One root class says which of the two panes a phone is showing
+         (`o_ts_conv_open` / `o_ts_conv_list`, see `phonePaneClass`). Above the
+         phone breakpoint neither class does anything: both panes are side by
+         side there, exactly as they were. Component state rather than a
+         checkbox or `:target` because the session is polled every ~2s and a
+         pane the reader opened must survive every poll, not one. -->
+    <div class="o_turnstone_chat d-flex h-100"
+         t-att-class="this.phonePaneClass">
 
         <!-- Sessions -->
-        <aside class="o_ts_sidebar d-flex flex-column border-end">
-            <div class="o_ts_sidebar_head d-flex align-items-center justify-content-between p-2 border-bottom">
-                <span class="fw-bold">Sessions</span>
-                <button class="btn btn-sm btn-primary" t-on-click="() => this.toggleNewForm()"
-                        title="Start a new session">
-                    <i class="fa fa-plus"/>
-                </button>
+        <!-- ============================================================
+             The session rail — OTI-5873, built to artifact 226 v4.
+             Every element here is one `design/chat-inventory.md` classes
+             as exists or derivable; anything that needs a field the server
+             does not send yet is either absent (no placeholder) or visibly
+             disabled with the reason. No colour lives in this file.
+             ============================================================ -->
+        <aside class="o_ts_rail" aria-label="Your conversations">
+
+            <div class="o_ts_rail_head">
+                <div class="o_ts_rail_top">
+                    <h1 class="o_ts_rail_title">Your conversations</h1>
+                    <button type="button" class="o_ts_rail_new"
+                            t-att-class="{ 'o_ts_rail_new_open': state.showNewForm }"
+                            t-on-click="() => this.toggleNewForm()">
+                        <t t-if="state.showNewForm">Close</t>
+                        <t t-else="">+ New chat</t>
+                    </button>
+                </div>
+
+                <!-- The filter is honest about its reach: it matches the fields
+                     already on the row (title, agent, skill). Words *inside*
+                     a conversation need transcript search, which is backend
+                     work the inventory ranks last. -->
+                <div class="o_ts_rail_filter">
+                    <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                        <circle cx="11" cy="11" r="7"/>
+                        <path d="m20 20-3.5-3.5"/>
+                    </svg>
+                    <input type="search" t-model="rail.filter"
+                           placeholder="Filter by name, agent or skill"
+                           aria-label="Filter conversations by name, agent or skill"/>
+                </div>
+                <div class="o_ts_rail_filter_note">
+                    Titles only — it matches the title, agent and skill on each row,
+                    never words inside a conversation. Searching transcripts is
+                    separate backend work.
+                </div>
             </div>
 
-            <div t-if="state.showNewForm" class="o_ts_new_form p-2 border-bottom">
+            <!-- New session: the form the rail already had (saved agent, custom
+                 build, attach to work running outside Odoo). Restyled into the
+                 rail rather than removed: it is real, shipped capability. -->
+            <div t-if="state.showNewForm" class="o_ts_rail_newform">
 
-                <ul class="nav nav-pills nav-fill mb-2 small" t-if="state.agents.length">
-                    <li class="nav-item">
-                        <a class="nav-link py-1" href="#"
-                           t-att-class="{ active: state.mode === 'agent' }"
-                           t-on-click.prevent="() => state.mode = 'agent'">Agent</a>
+                <ul class="o_ts_rail_modes" t-if="state.agents.length">
+                    <li>
+                        <button type="button" class="o_ts_rail_mode"
+                                t-att-class="{ 'o_ts_rail_mode_on': state.mode === 'agent' }"
+                                t-on-click="() => state.mode = 'agent'">Agent</button>
                     </li>
-                    <li class="nav-item">
-                        <a class="nav-link py-1" href="#"
-                           t-att-class="{ active: state.mode === 'custom' }"
-                           t-on-click.prevent="() => state.mode = 'custom'">Custom</a>
+                    <li>
+                        <button type="button" class="o_ts_rail_mode"
+                                t-att-class="{ 'o_ts_rail_mode_on': state.mode === 'custom' }"
+                                t-on-click="() => state.mode = 'custom'">Custom</button>
                     </li>
                 </ul>
 
                 <!-- Saved configurations. One click, and the kind/skill pairing
                      is already known to be valid. -->
                 <div t-if="state.mode === 'agent'">
-                    <div t-if="!state.agents.length" class="text-muted small">
+                    <div t-if="!state.agents.length" class="o_ts_rail_muted">
                         No agents are configured for you yet.
                     </div>
                     <div t-foreach="state.agents" t-as="a" t-key="a.id"
-                         class="o_ts_agent_card p-2 mb-1"
-                         t-att-class="{ o_ts_disabled: state.busy }"
+                         class="o_ts_rail_agent"
+                         t-att-class="{ o_ts_rail_agent_busy: state.busy }"
                          t-on-click="() => this.startAgent(a)">
-                        <div class="d-flex align-items-center justify-content-between">
-                            <span class="fw-bold text-truncate">
+                        <div class="o_ts_rail_agent_top">
+                            <span class="o_ts_rail_agent_name">
                                 <i t-if="state.busy === 'agent:' + a.id"
-                                   class="fa fa-circle-o-notch fa-spin me-1"/>
+                                   class="fa fa-circle-o-notch fa-spin"/>
                                 <t t-out="a.name"/>
                             </span>
-                            <span t-if="a.kind === 'coordinator'"
-                                  class="badge text-bg-info ms-1">coord</span>
+                            <span t-if="a.kind === 'coordinator'" class="o_ts_rail_pill">coord</span>
                         </div>
-                        <div t-if="a.description" class="small text-muted" t-out="a.description"/>
-                        <div class="small text-muted d-flex flex-wrap gap-2 mt-1">
-                            <span t-if="a.skill"><i class="fa fa-wrench me-1"/><t t-out="a.skill"/></span>
-                            <span t-if="a.persona"><i class="fa fa-user me-1"/><t t-out="a.persona"/></span>
-                            <span t-if="a.model"><i class="fa fa-microchip me-1"/><t t-out="a.model"/></span>
-                            <span t-if="a.supports_attachments"><i class="fa fa-paperclip me-1"/>files</span>
+                        <div t-if="a.description" class="o_ts_rail_muted" t-out="a.description"/>
+                        <div class="o_ts_rail_agent_facts">
+                            <span t-if="a.skill"><i class="fa fa-wrench"/><t t-out="a.skill"/></span>
+                            <span t-if="a.persona"><i class="fa fa-user"/><t t-out="a.persona"/></span>
+                            <span t-if="a.model"><i class="fa fa-microchip"/><t t-out="a.model"/></span>
+                            <span t-if="a.supports_attachments"><i class="fa fa-paperclip"/>files</span>
                         </div>
                     </div>
                 </div>
 
                 <div t-if="state.mode === 'custom'">
-                <div class="mb-2" t-if="state.connections.length > 1">
-                    <label class="form-label small mb-1">Server</label>
-                    <select class="form-select form-select-sm"
-                            t-model.number="state.newSession.connection_id">
-                        <option t-foreach="state.connections" t-as="c" t-key="c.id"
-                                t-att-value="c.id" t-out="c.name"/>
-                    </select>
-                </div>
-                <div class="mb-2">
-                    <label class="form-label small mb-1">Name</label>
-                    <input type="text" class="form-control form-control-sm"
-                           placeholder="Optional" t-model="state.newSession.name"/>
-                </div>
-                <div class="mb-2" t-if="state.catalog.skills.length">
-                    <label class="form-label small mb-1">Skill</label>
-                    <select class="form-select form-select-sm" t-model="state.newSession.skill"
-                            t-on-change="() => this.onSkillChange()">
-                        <option value="">Server default</option>
-                        <option t-foreach="this.skillChoices" t-as="s" t-key="s.name"
-                                t-att-value="s.name" t-att-title="s.description"
-                                t-out="s.name"/>
-                    </select>
-                </div>
-
-                <!-- Choosing this wrong fails quietly: an interactive session
-                     asked to fan out has no spawn_* tools, so it explains that
-                     it cannot delegate and does the work itself instead. -->
-                <div class="mb-2">
-                    <label class="form-label small mb-1">Type</label>
-                    <select class="form-select form-select-sm" t-model="state.newSession.kind"
-                            t-on-change="() => this.onKindChange()">
-                        <option value="interactive">Interactive — one agent does the work</option>
-                        <option value="coordinator">Coordinator — delegates to subagents</option>
-                    </select>
-                    <div class="form-text small" t-if="state.newSession.kind === 'coordinator'">
-                        Spawns child sessions and synthesises their results. The
-                        coordinator itself has no cluster or Odoo tools — its children do.
+                    <div class="o_ts_rail_field" t-if="state.connections.length > 1">
+                        <label>Server</label>
+                        <select class="o_ts_rail_input" t-model.number="state.newSession.connection_id">
+                            <option t-foreach="state.connections" t-as="c" t-key="c.id"
+                                    t-att-value="c.id" t-out="c.name"/>
+                        </select>
                     </div>
-                    <div class="form-text small" t-else="">
-                        The usual choice. Pick Coordinator only for fan-out work.
+                    <div class="o_ts_rail_field">
+                        <label>Name</label>
+                        <input type="text" class="o_ts_rail_input" placeholder="Optional"
+                               t-model="state.newSession.name"/>
                     </div>
-                </div>
-                <div class="mb-2" t-if="state.catalog.personas.length">
-                    <label class="form-label small mb-1">Persona</label>
-                    <select class="form-select form-select-sm" t-model="state.newSession.persona">
-                        <option value="">Default</option>
-                        <option t-foreach="this.personaChoices" t-as="p" t-key="p.name"
-                                t-att-value="p.name" t-att-title="p.description"
-                                t-out="p.display_name"/>
-                    </select>
-                </div>
-                <div class="mb-2">
-                    <label class="form-label small mb-1">Model</label>
-                    <input type="text" class="form-control form-control-sm" list="o_ts_models"
-                           placeholder="node default" t-model="state.newSession.model"
-                           t-att-disabled="state.newSession.kind === 'coordinator'"/>
-                    <datalist id="o_ts_models">
-                        <option t-foreach="state.catalog.models" t-as="m" t-key="m" t-att-value="m"/>
-                    </datalist>
-                    <div class="form-text small" t-if="state.newSession.kind === 'coordinator'">
-                        Coordinators always run on the node default — the console create
-                        endpoint takes no model.
+                    <div class="o_ts_rail_field" t-if="state.catalog.skills.length">
+                        <label>Skill</label>
+                        <select class="o_ts_rail_input" t-model="state.newSession.skill"
+                                t-on-change="() => this.onSkillChange()">
+                            <option value="">Server default</option>
+                            <option t-foreach="this.skillChoices" t-as="s" t-key="s.name"
+                                    t-att-value="s.name" t-att-title="s.description"
+                                    t-out="s.name"/>
+                        </select>
                     </div>
-                </div>
-
-                <button class="btn btn-sm btn-primary w-100" t-on-click="() => this.createSession()">
-                    Start
-                </button>
+                    <!-- Choosing this wrong fails quietly: an interactive session
+                         asked to fan out has no spawn_* tools, so it explains
+                         that it cannot delegate and does the work itself. -->
+                    <div class="o_ts_rail_field">
+                        <label>Type</label>
+                        <select class="o_ts_rail_input" t-model="state.newSession.kind"
+                                t-on-change="() => this.onKindChange()">
+                            <option value="interactive">Interactive — one agent does the work</option>
+                            <option value="coordinator">Coordinator — delegates to subagents</option>
+                        </select>
+                        <div class="o_ts_rail_hint" t-if="state.newSession.kind === 'coordinator'">
+                            Spawns child sessions and synthesises their results. The
+                            coordinator has no cluster or Odoo tools — its children do.
+                        </div>
+                        <div class="o_ts_rail_hint" t-else="">
+                            The usual choice. Pick Coordinator only for fan-out work.
+                        </div>
+                    </div>
+                    <div class="o_ts_rail_field" t-if="state.catalog.personas.length">
+                        <label>Persona</label>
+                        <select class="o_ts_rail_input" t-model="state.newSession.persona">
+                            <option value="">Default</option>
+                            <option t-foreach="this.personaChoices" t-as="p" t-key="p.name"
+                                    t-att-value="p.name" t-att-title="p.description"
+                                    t-out="p.display_name"/>
+                        </select>
+                    </div>
+                    <div class="o_ts_rail_field">
+                        <label>Model</label>
+                        <input type="text" class="o_ts_rail_input" list="o_ts_models"
+                               placeholder="node default" t-model="state.newSession.model"
+                               t-att-disabled="state.newSession.kind === 'coordinator'"/>
+                        <datalist id="o_ts_models">
+                            <option t-foreach="state.catalog.models" t-as="m" t-key="m" t-att-value="m"/>
+                        </datalist>
+                        <div class="o_ts_rail_hint" t-if="state.newSession.kind === 'coordinator'">
+                            Coordinators always run on the node default — the console
+                            create endpoint takes no model.
+                        </div>
+                    </div>
+                    <button type="button" class="o_ts_rail_primary"
+                            t-on-click="() => this.createSession()">Start</button>
                 </div>
 
                 <!-- Joining work that already exists in Turnstone: a scheduled
                      run, or anything started outside Odoo. -->
-                <div class="mt-3 pt-2 border-top">
-                    <label class="form-label small mb-1">Attach to a running job</label>
-                    <div class="input-group input-group-sm">
-                        <input type="text" class="form-control" placeholder="workstream id"
+                <div class="o_ts_rail_adopt">
+                    <label>Attach to a running job</label>
+                    <div class="o_ts_rail_adoptrow">
+                        <input type="text" class="o_ts_rail_input" placeholder="workstream id"
                                t-model="state.adoptWsId"/>
-                        <button class="btn btn-outline-secondary"
+                        <button type="button" class="o_ts_rail_secondary"
                                 t-att-disabled="!state.adoptWsId.trim()"
                                 t-on-click="() => this.adopt()">Attach</button>
                     </div>
-                    <div t-if="state.isManager" class="form-text small">
+                    <div t-if="state.isManager" class="o_ts_rail_hint">
                         Find ids under Turnstone → Live Activity.
                     </div>
                 </div>
             </div>
 
-            <div class="o_ts_session_list flex-grow-1 overflow-auto">
-                <div t-if="!state.sessions.length" class="text-muted small p-3">
-                    No sessions yet.
+            <div class="o_ts_rail_body">
+
+                <div t-if="state.loading and !state.sessions.length" class="o_ts_rail_muted o_ts_rail_pad">
+                    Loading your conversations…
                 </div>
-                <div t-foreach="this.sessionTree" t-as="s" t-key="s.id"
-                     class="o_ts_session_item p-2 border-bottom"
-                     t-att-class="{ 'o_ts_active': state.session and state.session.id === s.id }"
-                     t-att-style="s.depth ? 'padding-left:' + (8 + s.depth * 14) + 'px' : ''"
-                     t-on-click="() => this.pickSession(s.id)">
-                    <div class="d-flex align-items-center justify-content-between">
-                        <span class="text-truncate">
-                            <i t-if="s.depth" class="fa fa-level-up fa-rotate-90 text-muted me-1"
-                               title="Subagent"/>
-                            <t t-out="s.name"/>
-                        </span>
-                        <span t-if="s.has_pending_approval" class="badge text-bg-warning ms-1"
-                              title="Waiting for your approval">!</span>
-                    </div>
-                    <div class="small text-muted d-flex gap-2">
-                        <span t-out="this.stateLabel(s.state)"/>
-                        <span t-if="s.kind === 'coordinator'" class="badge text-bg-light">coord</span>
-                        <span t-if="s.skill" class="text-truncate" t-out="s.skill"/>
-                        <!-- How much conversation the row holds. Two sessions of
-                             one agent share a name, so this is what tells a
-                             never-started draft (0) from a chat with a day of
-                             work in it. Omitted at 0 rather than shown as
-                             "0 messages": a draft's count is the absence of
-                             history, not a fact worth a badge. -->
-                        <span t-if="s.message_count" class="ms-auto text-nowrap"
-                              t-att-title="s.message_count + ' messages'">
-                            <t t-out="s.message_count"/> msg
-                        </span>
-                    </div>
+
+                <!-- Nothing matches the filter — different from having no
+                     conversations at all, and the way out is the field. -->
+                <div t-elif="this.railFilteredEmpty" class="o_ts_rail_empty">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <circle cx="11" cy="11" r="7"/>
+                        <path d="m20 20-3.5-3.5"/>
+                    </svg>
+                    <h2 t-out="this.railNoMatchLabel"/>
+                    <p>The filter looks at titles, agent names and skills of the
+                       conversations in this list — not inside them.</p>
                 </div>
+
+                <div t-elif="this.railEmpty" class="o_ts_rail_empty">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/>
+                        <path d="M9 11h.01M12.5 11h.01M16 11h.01"/>
+                    </svg>
+                    <h2>No conversations yet</h2>
+                    <p>Pick an agent and start a chat. Once you have a few, you can
+                       rename them, pin the important ones, and file them into groups.</p>
+                    <button type="button" class="o_ts_rail_primary"
+                            t-on-click="() => this.toggleNewForm()">New chat</button>
+                </div>
+
+                <t t-else="">
+                    <t t-foreach="this.railGroups" t-as="group" t-key="group.key">
+                        <div class="o_ts_rail_group">
+                            <div class="o_ts_rail_group_label">
+                                <span class="o_ts_rail_group_name" t-out="group.label"/>
+                                <span class="o_ts_rail_count" t-out="group.rows.length"/>
+                                <!-- The mockup's badge, and the whole point of it:
+                                     this list is a note this browser keeps, not a
+                                     server-side "where you were" that would follow
+                                     you to another machine. -->
+                                <span t-if="group.note" class="o_ts_rail_tag"
+                                      t-att-title="group.noteTitle || null"
+                                      t-out="group.note"/>
+                            </div>
+
+                            <t t-foreach="group.rows" t-as="row" t-key="row.id">
+                                <!-- The row is a list item, not a button: a
+                                     button cannot contain the kebab button, and
+                                     a control nested in a control is one of the
+                                     few ARIA mistakes with no workaround. The
+                                     action itself is the named button below. -->
+                                <div class="o_ts_rail_row"
+                                     t-att-class="{
+                                         'o_ts_rail_row_on': state.session and state.session.id === row.id,
+                                         'o_ts_rail_row_closed': row.state === 'closed',
+                                         'o_ts_rail_row_child': row.depth,
+                                     }"
+                                     t-att-data-session-id="row.id"
+                                     t-on-click="() => this.openRailRow(row)">
+
+                                    <!-- The letter, not an avatar: there is no
+                                         per-agent colour in the list payload,
+                                         and a fake one is decoration pretending
+                                         to be data. -->
+                                    <span class="o_ts_rail_glyph" aria-hidden="true">
+                                        <t t-out="this.glyphFor(row)"/>
+                                        <!-- Amber only for an approval that is
+                                             actually waiting; nothing is drawn
+                                             for "connected", because no field
+                                             backs it (inventory: do not fake). -->
+                                        <span t-if="row.has_pending_approval" class="o_ts_rail_dot"/>
+                                    </span>
+
+                                    <div class="o_ts_rail_mid">
+                                        <div class="o_ts_rail_l1">
+                                            <i t-if="row.depth" class="fa fa-level-up fa-rotate-90 o_ts_rail_sub"
+                                               title="Subagent"/>
+                                            <span class="o_ts_rail_name" t-out="row.name"/>
+                                            <span t-if="row.favourite" class="o_ts_rail_star"
+                                                  title="Favourite">★</span>
+                                        </div>
+
+                                        <!-- Absent until the preview field
+                                             exists. A stand-in would be a claim
+                                             about a conversation nothing read. -->
+                                        <div t-if="this.previewFor(row)" class="o_ts_rail_preview"
+                                             t-out="this.previewFor(row)"/>
+
+                                        <div class="o_ts_rail_meta">
+                                            <span t-if="row.state === 'closed'" class="o_ts_rail_pill">Closed</span>
+                                            <span t-if="row.agent_name" t-out="row.agent_name"/>
+                                            <span t-if="row.agent_name and row.message_count"
+                                                  class="o_ts_rail_sep" aria-hidden="true">·</span>
+                                            <span t-if="row.message_count" t-out="this.countLabel(row)"/>
+                                        </div>
+
+                                        <div t-if="row.has_pending_approval" class="o_ts_rail_waiting">
+                                            <span class="o_ts_rail_waitdot" aria-hidden="true"/>
+                                            <span>Waiting for your go-ahead</span>
+                                        </div>
+                                    </div>
+
+                                    <!-- Time and kebab share the right-hand
+                                         column, so the menu button never sits
+                                         on top of the timestamp. -->
+                                    <div class="o_ts_rail_end">
+                                        <!-- In Recents the useful time is when this
+                                             browser switched to the conversation, not
+                                             when a message last arrived (see
+                                             `timeFor`). The stamp rides on the row as
+                                             `openedAt`, resolved once per render — never
+                                             a storage read per row per poll. -->
+                                        <span class="o_ts_rail_time" t-out="this.timeFor(row)"/>
+                                        <button type="button" class="o_ts_rail_kebab"
+                                                t-att-aria-label="'Actions for ' + row.name"
+                                                t-att-aria-expanded="rail.sheetId === row.id ? 'true' : 'false'"
+                                                t-on-click.stop="() => this.openRowSheet(row)">···</button>
+                                    </div>
+
+                                    <!-- The whole row opens the chat, but the
+                                         keyboard control is one real button
+                                         without a nested one inside it. -->
+                                    <button type="button" class="o_ts_rail_open"
+                                            t-att-aria-current="state.session and state.session.id === row.id ? 'true' : null"
+                                            t-on-click.stop="() => this.openRailRow(row)">
+                                        <span class="o_ts_visually_hidden">
+                                            Open <t t-out="row.name"/>
+                                        </span>
+                                    </button>
+                                </div>
+                            </t>
+
+                            <!-- A section's own honest footnote, drawn inside
+                                 the section it qualifies. Only Recents has one
+                                 today: it is the section whose backing is this
+                                 browser rather than the server, and saying so
+                                 where the rows are beats a tooltip nobody
+                                 hovers. -->
+                            <div t-if="group.footer" class="o_ts_rail_footer"
+                                 t-out="group.footer"/>
+                        </div>
+                    </t>
+
+                    <!-- The listing is a window, not a corpus: the controller
+                         sends 60 open + 20 closed and has no offset. Saying so
+                         is cheaper than a scrollbar that quietly lies. -->
+                    <div class="o_ts_rail_window">
+                        <b>Showing your 60 most recent open conversations and 20 most recent closed ones</b>
+                        — that is all the server sends today.
+                        Older conversations live in
+                        <a href="#" role="button"
+                           t-on-click.prevent="() => this.openSessionsApp()">Turnstone → Sessions</a>,
+                        which already has filters (Waiting for approval, Open, Touched Odoo records)
+                        and group-bys (Owner, Agent, Skill, Status).
+                    </div>
+                </t>
             </div>
         </aside>
 
-        <!-- Conversation -->
-        <section class="o_ts_main d-flex flex-column flex-grow-1">
+        <!-- ============================================================
+             The row sheet: the kebab's menu. A bottom sheet on both phone
+             and desktop, as the mockup draws it, so the row's actions are
+             in one place rather than behind a hover-only desktop menu.
+             An action whose backing field is not in the payload yet is
+             disabled WITH its reason — never a button that does nothing.
+             ============================================================ -->
+        <t t-if="this.sheetRow">
+            <div class="o_ts_sheet_scrim" t-on-click="() => this.closeRowSheet()"/>
+            <div class="o_ts_sheet" role="dialog" aria-modal="true"
+                 aria-label="Conversation actions">
+                <div class="o_ts_sheet_grab" aria-hidden="true"/>
+                <h3 class="o_ts_sheet_title" t-out="this.sheetRow.name"/>
 
-            <div t-if="state.loading" class="p-4 text-muted">Loading…</div>
+                <!-- Rename: the one organising action that works today. The
+                     name is writable, and sync only overwrites it while it is
+                     still "New session", so a rename survives every poll. -->
+                <div t-if="!rail.renaming" class="o_ts_sheet_opt o_ts_sheet_rename"
+                     role="button" tabindex="0"
+                     t-on-click="() => this.startRename()">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M4 20h4l10-10a2.8 2.8 0 0 0-4-4L4 16z"/>
+                    </svg>
+                    <span class="o_ts_sheet_lbl">Rename — your title survives sync</span>
+                </div>
+                <div t-else="" class="o_ts_sheet_renamebox">
+                    <input type="text" class="o_ts_rail_input" t-model="rail.renameDraft"
+                           t-ref="renameInput"
+                           aria-label="New name for this conversation"
+                           t-on-keydown="(ev) => this.onRenameKeydown(ev)"/>
+                    <button type="button" class="o_ts_rail_primary"
+                            t-att-disabled="rail.busy or !rail.renameDraft.trim()"
+                            t-on-click="() => this.commitRename()">Save</button>
+                </div>
 
-            <div t-elif="state.error" class="alert alert-danger m-3">
+                <div class="o_ts_sheet_sep"/>
+
+                <button type="button" class="o_ts_sheet_opt"
+                        t-att-disabled="!this.railActionAvailable('pin', this.sheetRow) or rail.busy"
+                        t-att-title="this.railActionAvailable('pin', this.sheetRow) ? null : this.railUnavailable('pin')"
+                        t-on-click="() => this.togglePin()">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M12 17v5M8 3h8l-1 6 3 3H6l3-3z"/>
+                    </svg>
+                    <span class="o_ts_sheet_lbl">
+                        <t t-out="this.sheetRow.pinned ? 'Unpin' : 'Pin to top'"/>
+                    </span>
+                    <span t-if="!this.railActionAvailable('pin', this.sheetRow)"
+                          class="o_ts_sheet_needs" t-out="this.railUnavailable('pin')"/>
+                </button>
+
+                <button type="button" class="o_ts_sheet_opt"
+                        t-att-disabled="!this.railActionAvailable('favourite', this.sheetRow) or rail.busy"
+                        t-on-click="() => this.toggleFavourite()">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="m12 3 2.7 5.6 6.1.8-4.5 4.2 1.1 6L12 16.7 6.6 19.6l1.1-6L3.2 9.4l6.1-.8z"/>
+                    </svg>
+                    <span class="o_ts_sheet_lbl">
+                        <t t-out="this.sheetRow.favourite ? 'Remove from favourites' : 'Favourite'"/>
+                    </span>
+                    <span t-if="!this.railActionAvailable('favourite', this.sheetRow)"
+                          class="o_ts_sheet_needs" t-out="this.railUnavailable('favourite')"/>
+                </button>
+
+                <div class="o_ts_sheet_sub">File in a group</div>
+
+                <button t-foreach="rail.groups" t-as="g" t-key="g.id"
+                        type="button" class="o_ts_sheet_opt"
+                        t-att-disabled="rail.busy"
+                        t-on-click="() => this.fileInGroup(g)">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+                    </svg>
+                    <span class="o_ts_sheet_lbl" t-out="g.name"/>
+                </button>
+
+                <t t-if="!rail.newGroupPrompt">
+                    <button type="button" class="o_ts_sheet_opt"
+                            t-att-disabled="!this.railActionAvailable('newGroup', this.sheetRow) or rail.busy"
+                            t-on-click="() => this.startNewGroup()">
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <circle cx="12" cy="12" r="8"/>
+                            <path d="M12 8.5v7M8.5 12h7"/>
+                        </svg>
+                        <span class="o_ts_sheet_lbl">New group…</span>
+                        <span t-if="!this.railActionAvailable('newGroup', this.sheetRow)"
+                              class="o_ts_sheet_needs" t-out="this.railUnavailable('newGroup')"/>
+                    </button>
+                </t>
+                <!-- Naming the group in place: the group model is per-user, so
+                     this never asks for anything the rail cannot own. -->
+                <div t-else="" class="o_ts_sheet_renamebox">
+                    <input type="text" class="o_ts_rail_input" t-model="rail.newGroupDraft"
+                           placeholder="Group name"
+                           aria-label="Name for the new group"
+                           t-on-keydown="(ev) => this.onNewGroupKeydown(ev)"/>
+                    <button type="button" class="o_ts_rail_primary"
+                            t-att-disabled="rail.busy or !rail.newGroupDraft.trim()"
+                            t-on-click="() => this.commitNewGroup(rail.newGroupDraft)">Create</button>
+                </div>
+
+                <div class="o_ts_sheet_sep"/>
+
+                <button type="button" class="o_ts_sheet_opt"
+                        t-att-disabled="!this.railActionAvailable('archive', this.sheetRow) or rail.busy"
+                        t-on-click="() => this.archiveRow()">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <rect x="4" y="4" width="16" height="14" rx="2"/>
+                        <path d="M4 9h16"/>
+                    </svg>
+                    <span class="o_ts_sheet_lbl">
+                        <t t-out="this.sheetRow.active === false ? 'Unarchive — back into the list' : 'Archive — hides this row; the chat stays intact'"/>
+                    </span>
+                    <span t-if="!this.railActionAvailable('archive', this.sheetRow)"
+                          class="o_ts_sheet_needs" t-out="this.railUnavailable('archive')"/>
+                </button>
+            </div>
+        </t>
+
+        <!-- Conversation. No `d-flex`/`flex-column` utilities on this element:
+             the stylesheet's `.o_ts_main` already declares both, and Bootstrap's
+             `.d-flex` is `display: flex !important` — which would out-rank the
+             phone block's `display: none` and leave this pane laid out beside
+             the rail at width 0, which is exactly the bug OTI-5875 fixes. -->
+        <section class="o_ts_main">
+
+            <div t-if="state.loading" class="o_ts_loading">Loading…</div>
+
+            <div t-elif="state.error" class="o_ts_banner o_ts_banner_bad">
                 <strong>Turnstone is not reachable.</strong>
                 <div t-out="state.error"/>
             </div>
 
-            <div t-elif="!state.connections.length" class="alert alert-info m-3">
+            <div t-elif="!state.connections.length" class="o_ts_banner">
                 <strong>No Turnstone server configured.</strong>
                 <div>Ask a Turnstone Administrator to add one under Settings → Turnstone.</div>
             </div>
 
-            <div t-elif="!state.session"
-                 class="d-flex flex-column align-items-center justify-content-center h-100 text-muted">
-                <i class="fa fa-comments fa-2x mb-2"/>
-                <div>Pick a session, or start a new one.</div>
+            <!-- Nothing open. The rail beside this is the way in: an existing
+                 conversation, or a new one. -->
+            <div t-elif="!state.session" class="o_ts_empty">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M21 12a8 8 0 0 1-8 8H7l-4 3V12a8 8 0 0 1 8-8h2a8 8 0 0 1 8 8z"/>
+                </svg>
+                <div>Pick a conversation, or start a new one.</div>
             </div>
 
             <t t-else="">
-                <header class="o_ts_header d-flex align-items-center justify-content-between p-2 border-bottom">
-                    <div class="d-flex flex-column">
+                <!-- The session header. Today's header, restyled to the mockup's
+                     language: a glyph with the conversation's initial (the same
+                     glyph the rail draws for the same row), the name, and the
+                     facts that were already here on one meta line. Everything
+                     that acts on the session stays — Stop, Retry, Rewind, Close
+                     are real capabilities, not decoration. -->
+                <header class="o_ts_header">
+                    <!-- The phone's back control: from the conversation to the
+                         list. Not `o_ts_back` (that walks the subagent stack and
+                         sits above the name) and not `Close` (that ends the
+                         session on the server). This one only changes which
+                         pane is on screen, so the conversation stays open and
+                         keeps polling. Hidden above the breakpoint, where both
+                         panes are already visible and there is nothing to go
+                         back to. -->
+                    <button type="button" class="o_ts_phone_back"
+                            t-on-click="() => this.showList()">
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <path d="M15 5 8 12l7 7" fill="none" stroke-width="1.7"
+                                  stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                        <span>Chats</span>
+                    </button>
+                    <span class="o_ts_head_glyph" aria-hidden="true">
+                        <t t-out="this.sessionGlyph"/>
+                        <!-- The amber dot means the same thing here as on a rail
+                             row: this conversation is waiting for a decision. -->
+                        <span t-if="this.pendingApproval" class="o_ts_head_dot"/>
+                    </span>
+                    <div class="o_ts_head_id">
                         <!-- Where you came from. A subagent is usually CLOSED by the
                              time you open it, so without this you land on a
                              conversation with no obvious way back. -->
-                        <button t-if="this.backTarget" class="btn btn-link btn-sm p-0 text-start o_ts_back"
+                        <button t-if="this.backTarget" class="o_ts_back"
                                 t-on-click="() => this.goBack()">
-                            <i class="fa fa-angle-left me-1"/>
+                            <svg viewBox="0 0 24 24" aria-hidden="true">
+                                <path d="M15 5 8 12l7 7" fill="none" stroke-width="1.7"
+                                      stroke-linecap="round" stroke-linejoin="round"/>
+                            </svg>
                             <t t-out="this.backTarget.name"/>
                         </button>
-                        <span class="fw-bold" t-out="state.session.name"/>
-                        <span class="small text-muted">
-                            <t t-out="this.stateLabel(state.session.state)"/>
+                        <div class="o_ts_head_name" t-out="state.session.name"/>
+                        <div class="o_ts_head_meta">
+                            <span t-out="this.stateLabel(state.session.state)"/>
                             <t t-if="state.session.agent_name">
-                                · <i class="fa fa-id-badge"/> <t t-out="state.session.agent_name"/>
+                                · <t t-out="state.session.agent_name"/>
                             </t>
                             <t t-if="state.session.skill"> · <t t-out="state.session.skill"/></t>
                             <t t-if="state.session.persona"> · <t t-out="state.session.persona"/></t>
                             <t t-if="state.session.model"> · <t t-out="state.session.model"/></t>
                             <t t-if="state.session.tool_calls">
-                                · <t t-out="state.session.tool_calls"/> tool calls
+                                · <t t-out="this.toolCallLabel(state.session.tool_calls)"/>
                             </t>
                             <t t-if="state.session.context_ratio">
                                 · <t t-out="this.contextPercent"/>% context
                             </t>
-                        </span>
+                            <t t-if="state.session.kind === 'coordinator'"> · coordinator</t>
+                            <t t-if="state.session.adopted"> · attached</t>
+                        </div>
                     </div>
-                    <div class="d-flex gap-1 align-items-center">
-                        <span t-if="state.session.kind === 'coordinator'"
-                              class="badge text-bg-info" title="Delegates to spawned subagents">
-                            coordinator
-                        </span>
-                        <span t-if="state.session.adopted" class="badge text-bg-secondary"
-                              title="Started outside Odoo and attached here">attached</span>
+                    <div class="o_ts_head_acts">
                         <button t-if="state.session.state === 'thinking'"
-                                class="btn btn-sm btn-outline-secondary"
+                                class="o_ts_head_act o_ts_head_act_text"
                                 t-att-disabled="state.busy"
                                 t-on-click="() => this.cancelGeneration()"
                                 title="Stop the turn in flight">
-                            <i t-if="state.busy === 'stop'" class="fa fa-circle-o-notch fa-spin me-1"/>
+                            <i t-if="state.busy === 'stop'" class="fa fa-circle-o-notch fa-spin"/>
                             Stop
                         </button>
                         <button t-if="state.session.state === 'idle'"
-                                class="btn btn-sm btn-outline-secondary"
+                                class="o_ts_head_act"
                                 t-att-disabled="state.busy"
                                 t-on-click="() => this.retry()"
-                                title="Re-run the last message for a different answer">
+                                title="Re-run the last message for a different answer"
+                                aria-label="Retry the last turn">
                             <i class="fa"
                                t-att-class="state.busy === 'retry' ? 'fa-circle-o-notch fa-spin' : 'fa-repeat'"/>
                         </button>
                         <button t-if="state.session.state === 'idle'"
-                                class="btn btn-sm btn-outline-secondary"
+                                class="o_ts_head_act"
                                 t-att-disabled="state.busy"
                                 t-on-click="() => this.rewind(1)"
-                                title="Drop the last turn and take another route">
+                                title="Drop the last turn and take another route"
+                                aria-label="Rewind one turn">
                             <i class="fa"
                                t-att-class="state.busy === 'rewind' ? 'fa-circle-o-notch fa-spin' : 'fa-undo'"/>
                         </button>
-                        <button class="btn btn-sm btn-outline-secondary"
+                        <button class="o_ts_head_act o_ts_head_act_text"
                                 t-att-disabled="state.busy"
-                                t-on-click="() => this.closeSession()">
-                            <i t-if="state.busy === 'close'" class="fa fa-circle-o-notch fa-spin me-1"/>
+                                t-on-click="() => this.closeSession()"
+                                title="End this conversation on the server">
+                            <i t-if="state.busy === 'close'" class="fa fa-circle-o-notch fa-spin"/>
                             Close
                         </button>
                     </div>
@@ -297,116 +611,180 @@
                     <span t-out="notice.text"/>
                 </div>
 
-                <div class="o_ts_thread flex-grow-1 overflow-auto p-3" t-ref="thread">
-                    <div t-foreach="state.session.messages" t-as="m" t-key="m.id"
-                         class="o_ts_msg mb-3" t-att-class="'o_ts_' + m.role">
+                <!-- The conversation. ONE prose column: speaker label, then
+                     the turn's own words rendered as markdown with a reading
+                     measure. No bubbles, no alternating alignment — a bubble
+                     per turn is what made an agent's long answer read as a
+                     chat message. See artifact 227 v4.
 
-                        <div t-if="m.is_guard_notice" class="o_ts_guard small">
-                            <i class="fa fa-shield me-1"/><t t-out="m.body"/>
-                        </div>
+                     Tool activity does not get a row of its own here. A run of
+                     it collapses into one folded block by its call count, so
+                     the transcript says "you asked, it worked, here is the
+                     answer" and the machinery stays available behind one
+                     click. Every step inside is a stored row: `tool_names`
+                     for the names, a `tool` row for the result. Nothing is
+                     timed (there is no per-message timestamp in the mirror)
+                     and no reasoning is quoted (system rows are skipped at
+                     sync), so neither is drawn. -->
+                <div class="o_ts_thread" t-ref="thread">
+                    <div class="o_ts_measure">
 
-                        <!-- Tool results are raw JSON and can be enormous. Collapsed
-                             to one line by default: the agent's next turn is the
-                             readable version, and this is here for when you need to
-                             check what it actually saw. -->
-                        <t t-elif="m.role === 'tool'">
-                            <div t-if="state.showTools" class="o_ts_tool_result small">
-                                <div class="d-flex align-items-start gap-1 o_ts_tool_head"
-                                     t-on-click="() => this.toggleTool(m.id)">
-                                    <i class="fa"
-                                       t-att-class="state.expandedTools[m.id] ? 'fa-caret-down' : 'fa-caret-right'"/>
-                                    <i class="fa fa-terminal"/>
-                                    <span t-if="!state.expandedTools[m.id]" class="text-truncate flex-grow-1"
-                                          t-out="this.toolSummary(m.body)"/>
-                                    <span t-else="" class="flex-grow-1 text-muted">result</span>
-                                </div>
-                                <pre t-if="state.expandedTools[m.id]" class="o_ts_tool_body"
-                                     t-out="m.body"/>
+                        <t t-foreach="this.conversation" t-as="block" t-key="block.key">
+
+                            <!-- An output-guard warning is not a turn, so it does
+                                 not get a speaker. Its own line, above the reply
+                                 it belongs to. -->
+                            <div t-if="block.kind === 'guard'" class="o_ts_guard">
+                                <svg viewBox="0 0 24 24" aria-hidden="true">
+                                    <path d="M12 3 4 6v6c0 4.4 3.4 7.6 8 9 4.6-1.4 8-4.6 8-9V6z"/>
+                                </svg>
+                                <span t-out="block.message.body"/>
                             </div>
-                        </t>
 
-                        <t t-else="">
-                            <div t-if="m.tool_names and state.showTools"
-                                 class="o_ts_tool_calls small text-muted mb-1">
-                                <i class="fa fa-cog me-1"/><t t-out="m.tool_names"/>
-                            </div>
-                            <div t-if="m.body" class="o_ts_bubble">
-                                <div class="o_ts_role small text-muted mb-1">
-                                    <t t-out="m.role === 'user' ? 'You' : 'Agent'"/>
+                            <!-- ONE folded element per run of tool activity.
+                                 Collapsed by default. The summary is a count
+                                 of stored steps, never an estimate. -->
+                            <div t-elif="block.kind === 'tools'" class="o_ts_think">
+                                <button type="button" class="o_ts_think_sum"
+                                        t-att-class="{ 'o_ts_think_sum_open': state.openRuns[block.key] }"
+                                        t-att-aria-expanded="state.openRuns[block.key] ? 'true' : 'false'"
+                                        t-on-click="() => this.toggleRun(block.key)">
+                                    <span class="o_ts_think_dot" aria-hidden="true"/>
+                                    <span class="o_ts_think_sum_text" t-out="this.runSummary(block)"/>
+                                    <svg class="o_ts_think_chev" viewBox="0 0 10 10" aria-hidden="true">
+                                        <path d="M3 1.5 7 5 3 8.5" fill="none" stroke-width="1.5"
+                                              stroke-linecap="round"/>
+                                    </svg>
+                                </button>
+                                <div t-if="state.openRuns[block.key]" class="o_ts_think_inside">
+                                    <div t-foreach="block.steps" t-as="step" t-key="step_index"
+                                         class="o_ts_step">
+                                        <div class="o_ts_step_lbl" t-out="this.stepLabel(step)"/>
+                                        <!-- Stored verbatim. A tool result is cut to
+                                             280 characters when it is mirrored, with
+                                             a marker; the approval surface states the
+                                             limit where a decision depends on it. -->
+                                        <pre t-if="step.body" class="o_ts_step_body"
+                                             t-out="step.body"/>
+                                        <div t-else="" class="o_ts_step_none">
+                                            No output stored for this call.
+                                        </div>
+                                    </div>
                                 </div>
+                            </div>
+
+                            <!-- One spoken turn. -->
+                            <div t-else="" class="o_ts_turn"
+                                 t-att-class="'o_ts_turn_' + block.message.role">
+                                <div class="o_ts_who" t-out="this.speakerFor(block.message)"/>
                                 <!-- renderBody returns markup() built escape-first;
                                      see static/src/js/markdown.js -->
-                                <div class="o_ts_body o_ts_md" t-out="this.renderBody(m)"/>
+                                <div class="o_ts_said o_ts_md" t-out="this.renderBody(block.message)"/>
                             </div>
                         </t>
-                    </div>
 
-                    <div t-if="state.session.state === 'thinking'" class="text-muted small o_ts_activity">
-                        <i class="fa fa-circle-o-notch fa-spin me-1"/>
-                        <t t-if="state.session.activity">
-                            <t t-out="state.session.activity"/>
+                        <!-- Working, now. Same well as a folded run so the eye
+                             reads it as more of the same machinery — but with
+                             no disclosure, because there is nothing stored
+                             inside it to reveal yet. `activity` is the
+                             server's own description of what the agent is
+                             doing; with none, it says only that it is
+                             working. -->
+                        <div t-if="state.session.state === 'thinking'" class="o_ts_think o_ts_think_live">
+                            <div class="o_ts_think_sum o_ts_think_sum_static">
+                                <span class="o_ts_think_dot" aria-hidden="true"/>
+                                <span class="o_ts_think_sum_text">
+                                    <t t-if="state.session.activity">
+                                        <t t-out="state.session.activity"/>
+                                    </t>
+                                    <t t-else="">Working…</t>
+                                </span>
+                            </div>
+                        </div>
+
+                        <!-- Approval, in flow. The line is the alert; the
+                             surface under it is the decision, because a person
+                             approving a tool call needs the tool and its
+                             arguments on screen at the moment they choose, not
+                             one click away. -->
+                        <t t-if="this.pendingApproval">
+                            <t t-set="approval" t-value="this.pendingApproval"/>
+                            <div class="o_ts_apv">
+                                <div class="o_ts_apv_line">
+                                    <span class="o_ts_apv_dot" aria-hidden="true"/>
+                                    <span class="o_ts_apv_line_text">
+                                        Waiting for your go-ahead
+                                        <t t-if="this.approvalCount > 1">
+                                            · <t t-out="this.approvalCount"/> requests, one decision at a time
+                                        </t>
+                                    </span>
+                                </div>
+                                <div class="o_ts_apv_card">
+                                    <div class="o_ts_apv_head">
+                                        <span class="o_ts_apv_head_lbl">Tool</span>
+                                        <span class="o_ts_apv_tool" t-out="approval.tool"/>
+                                        <span t-if="approval.judge" class="o_ts_apv_judge"
+                                              t-out="approval.judge"/>
+                                    </div>
+                                    <pre t-if="approval.preview" class="o_ts_apv_preview"
+                                         t-out="approval.preview"/>
+                                    <div t-else="" class="o_ts_apv_preview o_ts_apv_preview_none">
+                                        Turnstone sent no argument preview for this call.
+                                    </div>
+                                    <div class="o_ts_apv_truth" t-out="this.approvalTruncationNote"/>
+                                    <div class="o_ts_apv_acts">
+                                        <button type="button" class="o_ts_apv_go"
+                                                t-att-disabled="state.busy"
+                                                t-on-click="() => this.resolveApproval(true)">
+                                            <i t-if="state.busy === 'approve'"
+                                               class="fa fa-circle-o-notch fa-spin"/>
+                                            Approve
+                                        </button>
+                                        <button type="button" class="o_ts_apv_no"
+                                                t-att-disabled="state.busy"
+                                                t-on-click="() => this.resolveApproval(false)">
+                                            <i t-if="state.busy === 'deny'"
+                                               class="fa fa-circle-o-notch fa-spin"/>
+                                            Deny
+                                        </button>
+                                        <span t-if="state.busy === 'approve' or state.busy === 'deny'"
+                                              class="o_ts_apv_sending">sending your decision…</span>
+                                    </div>
+                                </div>
+                            </div>
                         </t>
-                        <t t-else="">Working…</t>
-                    </div>
-                </div>
-
-                <!-- Approvals -->
-                <div t-foreach="state.session.pending_approvals" t-as="a" t-key="a.call_id"
-                     class="o_ts_approval alert alert-warning m-2">
-                    <div class="fw-bold">
-                        <i class="fa fa-hand-paper-o me-1"/>Approval needed
-                    </div>
-                    <div class="font-monospace small" t-out="a.tool"/>
-                    <pre t-if="a.preview" class="o_ts_preview small mb-2" t-out="a.preview"/>
-                    <div class="d-flex gap-2 align-items-center">
-                        <button class="btn btn-sm btn-success"
-                                t-att-disabled="state.busy"
-                                t-on-click="() => this.resolveApproval(true)">
-                            <i t-if="state.busy === 'approve'"
-                               class="fa fa-circle-o-notch fa-spin me-1"/>
-                            Approve
-                        </button>
-                        <button class="btn btn-sm btn-outline-danger"
-                                t-att-disabled="state.busy"
-                                t-on-click="() => this.resolveApproval(false)">
-                            <i t-if="state.busy === 'deny'"
-                               class="fa fa-circle-o-notch fa-spin me-1"/>
-                            Deny
-                        </button>
-                        <span t-if="state.busy === 'approve' or state.busy === 'deny'"
-                              class="small text-muted">sending your decision…</span>
                     </div>
                 </div>
 
                 <!-- Subagents. A coordinator delegates; this is where the work
-                     actually happens, so it needs to be visible and reachable. -->
-                <div t-if="state.children.length" class="o_ts_children border-top">
-                    <div class="d-flex align-items-center justify-content-between px-2 pt-2">
-                        <span class="small text-muted">
-                            <i class="fa fa-sitemap me-1"/>
+                     actually happens, so it needs to be visible and reachable.
+                     Kept as it was, restyled: this is real capability, and the
+                     mockup does not ask for it to go. -->
+                <div t-if="state.children.length" class="o_ts_children">
+                    <div class="o_ts_children_head">
+                        <span>
                             Subagents (<t t-out="state.children.length"/>)
                         </span>
-                        <button class="btn btn-sm btn-link py-0"
+                        <button type="button" class="o_ts_children_toggle"
                                 t-on-click="() => state.showChildren = !state.showChildren">
                             <t t-out="state.showChildren ? 'hide' : 'show'"/>
                         </button>
                     </div>
-                    <div t-if="state.showChildren" class="px-2 pb-2">
+                    <div t-if="state.showChildren">
                         <div t-foreach="state.children" t-as="c" t-key="c.ws_id"
-                             class="o_ts_child d-flex align-items-center gap-2 py-1"
+                             class="o_ts_child"
                              t-att-class="{ 'o_ts_child_done': c.gone }"
                              t-att-style="'margin-left:' + ((c.depth - 1) * 16) + 'px'">
-                            <span class="badge" t-att-class="this.stateBadge(c.state)"
-                                  t-out="c.state"/>
-                            <span class="text-truncate flex-grow-1" t-att-title="c.activity">
+                            <span class="o_ts_child_state" t-out="c.state"/>
+                            <span class="o_ts_child_name" t-att-title="c.activity">
                                 <t t-out="c.name"/>
-                                <span t-if="c.activity" class="text-muted small ms-1"
+                                <span t-if="c.activity" class="o_ts_child_activity"
                                       t-out="c.activity"/>
                             </span>
-                            <span class="small text-muted" t-if="c.tool_calls">
+                            <span t-if="c.tool_calls" class="o_ts_child_tools">
                                 <t t-out="c.tool_calls"/> tools
                             </span>
-                            <button class="btn btn-sm btn-outline-primary py-0"
+                            <button type="button" class="o_ts_child_open"
                                     t-on-click="() => this.openChild(c)"
                                     t-att-title="c.odoo_session_id ? 'Open this subagent' : 'Attach and open this subagent'">
                                 <t t-out="c.odoo_session_id ? 'open' : 'attach'"/>
@@ -416,27 +794,24 @@
                 </div>
 
                 <!-- What the agent touched in Odoo -->
-                <div t-if="state.session.linked_records.length"
-                     class="o_ts_links border-top p-2">
-                    <div class="small text-muted mb-1">Records this agent touched</div>
+                <div t-if="state.session.linked_records.length" class="o_ts_links">
+                    <div class="mb-1">Records this agent touched</div>
                     <div class="d-flex flex-wrap gap-1">
                         <button t-foreach="state.session.linked_records" t-as="l" t-key="l.id"
-                                class="btn btn-sm btn-outline-primary"
+                                type="button"
                                 t-on-click="() => this.openLinkedRecord(l)">
-                            <i class="fa fa-external-link me-1"/>
                             <t t-out="this.operationLabel(l.operation)"/>: <t t-out="l.name"/>
                         </button>
                     </div>
                 </div>
 
-                <div t-if="state.session.supports_attachments" class="o_ts_attachments border-top px-2 pt-2">
+                <!-- Files already picked. The picker itself is in the pill's
+                     `+` now, so this strip holds only what was chosen and what
+                     cannot be chosen: a dropped upload has to be visible
+                     before the message goes, and the accepted formats are a
+                     fact worth saying once rather than on failure. -->
+                <div t-if="state.session.supports_attachments" class="o_ts_attachments">
                     <div class="d-flex align-items-center gap-2 flex-wrap">
-                        <label class="btn btn-sm btn-outline-secondary mb-0">
-                            <i class="fa fa-paperclip me-1"/>Attach
-                            <input type="file" multiple="multiple" class="d-none"
-                                   accept="image/*,application/pdf,text/plain,text/csv,application/json"
-                                   t-on-change="(ev) => this.onFilesPicked(ev)"/>
-                        </label>
                         <span t-if="state.uploading" class="small text-muted">
                             <i class="fa fa-circle-o-notch fa-spin me-1"/>uploading…
                         </span>
@@ -454,17 +829,51 @@
                     </div>
                 </div>
 
-                <footer class="o_ts_composer border-top p-2">
-                    <textarea class="form-control" rows="2"
-                              placeholder="Ask the agent to do something…"
-                              t-model="state.draft"
-                              t-on-keydown="(ev) => this.onKeydown(ev)"
-                              t-att-disabled="state.session.state === 'closed'"/>
-                    <div class="d-flex justify-content-between align-items-center mt-1">
-                        <span class="small text-muted">Enter to send · Shift+Enter for a new line</span>
-                        <button class="btn btn-sm btn-primary"
+                <!-- The composer: the textarea and Send that were already here,
+                     and the attach control a coordinator session already had,
+                     restyled into one pill. No mic (no speech capture exists)
+                     and no suggestion chips (nothing produces them). The
+                     textarea stays a textarea: Shift+Enter must not send. -->
+                <footer class="o_ts_composer">
+                    <div class="o_ts_pill"
+                         t-att-class="{ 'o_ts_pill_off': state.session.state === 'closed' }">
+                        <label t-if="state.session.supports_attachments"
+                               class="o_ts_pill_plus"
+                               title="Attach a file — images, PDF, text/CSV/JSON">
+                            <svg viewBox="0 0 24 24" aria-hidden="true">
+                                <path d="M12 5v14M5 12h14" fill="none" stroke-width="1.7"
+                                      stroke-linecap="round"/>
+                            </svg>
+                            <span class="o_ts_sr">Attach a file</span>
+                            <input type="file" multiple="multiple"
+                                   accept="image/*,application/pdf,text/plain,text/csv,application/json"
+                                   t-on-change="(ev) => this.onFilesPicked(ev)"/>
+                        </label>
+                        <textarea class="o_ts_pill_input" rows="1"
+                                  placeholder="Ask the agent to do something…"
+                                  aria-label="Message this agent"
+                                  t-model="state.draft"
+                                  t-on-keydown="(ev) => this.onKeydown(ev)"
+                                  t-att-disabled="state.session.state === 'closed'"/>
+                        <button type="button" class="o_ts_pill_send"
+                                aria-label="Send" title="Send — Enter · Shift+Enter for a new line"
                                 t-att-disabled="state.sending or state.busy or !state.draft.trim()"
-                                t-on-click="() => this.send()">Send</button>
+                                t-on-click="() => this.send()">
+                            <i t-if="state.sending" class="fa fa-circle-o-notch fa-spin"/>
+                            <svg t-else="" viewBox="0 0 24 24" aria-hidden="true">
+                                <path d="M12 19V5m0 0-6 6m6-6 6 6" fill="none" stroke-width="1.8"
+                                      stroke-linecap="round" stroke-linejoin="round"/>
+                            </svg>
+                        </button>
+                    </div>
+                    <!-- What the composer will actually do, and the one thing an
+                         upload cannot take, said beside the button rather than
+                         discovered on failure. -->
+                    <div class="o_ts_composer_note">
+                        <span t-if="state.session.state === 'closed'">
+                            This conversation is closed — it cannot take a new message.
+                        </span>
+                        <span t-else="" t-out="this.composerNote"/>
                     </div>
                 </footer>
             </t>

@@ -29,6 +29,17 @@ from .turnstone_client import (
 
 _logger = logging.getLogger(__name__)
 
+#: "Not supplied" for `_as_list_item(preference=...)`. A sentinel rather than
+#: `None`, because `_list_payload()` passes an empty dict for a row that has no
+#: preference and must be able to say so without meaning "look it up".
+_UNRESOLVED = object()
+
+#: How long `turnstone.session.preview` may be. One line in a sidebar row, so the
+#: bound belongs to the field rather than to any one caller — a preview is a
+#: label, and a label that wraps stops being one. The elision ("…") is counted
+#: in the budget, so the stored value is always <= this.
+PREVIEW_LENGTH = 140
+
 # Odoo's HTTP layer wraps every JSON-RPC handler in `service.model.retrying()`,
 # which catches these and RE-RUNS THE WHOLE HANDLER BODY up to
 # MAX_TRIES_ON_CONCURRENCY_FAILURE (5) times (`odoo/service/model.py:30`, used
@@ -138,6 +149,19 @@ class TurnstoneSession(models.Model):
     )
     last_activity = fields.Datetime(default=fields.Datetime.now, readonly=True)
 
+    # The one field on this model that is NOT a mirror of Turnstone: nothing in
+    # `_detail_vals()` or any other sync path may ever write it, because a poll
+    # that restored an archived row would undo the user's tidying on a timer.
+    active = fields.Boolean(
+        default=True,
+        help="Put this conversation away. It leaves the chat sidebar; the "
+             "transcript, the workstream and the audit trail are untouched, "
+             "and Turnstone is not told — the agent keeps running. Use Close "
+             "to end the remote workstream instead.\n\n"
+             "Archived conversations are found again in Sessions › Archived. "
+             "Nothing is deleted, so bringing one back costs nothing.",
+    )
+
     message_ids = fields.One2many("turnstone.message", "session_id")
     subagent_ids = fields.One2many("turnstone.subagent", "session_id")
     subagent_count = fields.Integer(compute="_compute_subagent_count")
@@ -150,6 +174,17 @@ class TurnstoneSession(models.Model):
         compute="_compute_has_pending_approval", store=True,
     )
 
+    preview = fields.Char(
+        readonly=True,
+        help="The last thing the person said in this conversation, cut to one "
+             "line — what the sidebar row shows so a chat can be recognised "
+             "without opening it (OTI-5868).\n\n"
+             "Written by a sync from the most recent turn the USER sent, not the "
+             "agent's. It is never blanked by a sync that refused or could not "
+             "read the transcript: a stale preview still names the conversation, "
+             "while an emptied one makes the chat unrecognisable precisely when "
+             "something is already wrong with it.",
+    )
     remote_gone = fields.Boolean(
         readonly=True,
         help="Turnstone no longer has this workstream (HTTP 404 on the last sync). "
@@ -573,6 +608,106 @@ class TurnstoneSession(models.Model):
         self.env["turnstone.audit.log"].log("session_close", session=self)
         return True
 
+    def action_rename(self, name):
+        """Give this conversation a name of the user's own (OTI-5866).
+
+        Rename ONLY. It is deliberately not a general write route: the fields a
+        sync owns (state, counters, activity, the remote-gone note) are the
+        server's to say, and a route that let a client set them would be a
+        second writer of a mirror whose whole value is that it reflects what
+        Turnstone answered.
+
+        Local, not remote, and that is the right half to make so: Turnstone's
+        workstream title is derived from the first turn, and Odoo's `name` is
+        the one a person reads in the sidebar and the header. `_detail_vals`
+        adopts a remote title only while the name still reads as the
+        placeholder, so every later `sync_from_server()` poll leaves this name
+        alone instead of restoring "New session".
+
+        Returns the payload the client needs to update in place: the whole
+        session dict, so the row and the header cannot disagree about the title.
+        """
+        self.ensure_one()
+        # No sudo, here or around it. `self` is the caller's own recordset, so
+        # the ACL and `rule_session_own`/`rule_session_manager` decide whether
+        # this write happens at all — which is what "no widening" means. A
+        # sudo() would make the rule decorative and turn a scoping bug into a
+        # silent cross-owner rename.
+        self._check_owner()
+        cleaned = (name or "").strip()
+        if not cleaned:
+            # Refused rather than replaced with a default: a blank title is a
+            # row nobody can find, and a name is the only handle the sidebar
+            # offers. Saying so is better than silently keeping the old one.
+            raise UserError(_("A conversation needs a name."))
+        previous = self.name
+        self.write({"name": cleaned})
+        # Both names, because "renamed to X" does not answer "what was it" —
+        # the question somebody reading the trail a month later is asking.
+        self.env["turnstone.audit.log"].log(
+            "session_rename", session=self,
+            detail=_("%(old)s → %(new)s") % {"old": previous, "new": cleaned},
+        )
+        return self._as_dict()
+
+    def action_archive(self):
+        """Put these conversations away locally, telling Turnstone nothing.
+
+        **Archive is not Close, and the difference is the whole reason both
+        exist.** `action_close` is semantic: it tells Turnstone to close the
+        REMOTE workstream, which stops the agent and sets `state` to `closed`.
+        This sets one local Boolean and makes no request at all — the
+        workstream keeps running, a pending tool approval is still pending,
+        and the transcript is untouched. It is tidiness for the sidebar, not a
+        statement about the work.
+
+        What the Boolean buys, for free, is the row leaving the sidebar:
+        `_session_list()` reaches sessions with `search()`, and Odoo adds
+        `active = True` to every domain that does not mention the field itself
+        (`_search()`, `active_test` in the context — on by default). So the
+        listing needs no change here, and this deliberately does not make one:
+        a controller that filtered on `active` would be a second place that
+        decides what the sidebar shows.
+
+        `include_id` does not defeat it either, and must not: it exists so the
+        session you are standing on keeps its row, and an archived session is
+        one the user has just asked to stop being offered.
+
+        Nothing is sudo()'d, so `rule_session_own` and `rule_session_manager`
+        remain the access decision — the same rule that decides who may write
+        a name decides who may put a row away.
+        """
+        # No ensure_one(): the web client's list action passes a selection.
+        self._check_owner()
+        # Logged for the rows that actually change, not for the whole
+        # recordset: archiving an already-archived row is a no-op, and a trail
+        # that says otherwise is a trail nobody can trust.
+        changed = self.filtered("active")
+        super().action_archive()
+        for rec in changed:
+            self.env["turnstone.audit.log"].log("session_archive", session=rec)
+        return True
+
+    def action_unarchive(self):
+        """Bring these conversations back into the sidebar.
+
+        The only way back from `action_archive()`: an archived row is offered
+        nowhere in the chat client, so this is reachable from the Sessions
+        list's "Archived" filter (and from `adopt()`, which is how a user
+        re-attaching to a workstream they had put away gets their row back
+        rather than a second mirror of the same conversation).
+
+        Reading `active` is safe on an archived record — `active_test` filters
+        searches, not `browse()` — and the write is allowed by the same record
+        rules, which are evaluated with `active_test=False`.
+        """
+        self._check_owner()
+        changed = self.filtered(lambda rec: not rec.active)
+        super().action_unarchive()
+        for rec in changed:
+            self.env["turnstone.audit.log"].log("session_unarchive", session=rec)
+        return True
+
     # -- sync --------------------------------------------------------------
 
     def sync_from_server(self, authoritative=False):
@@ -691,6 +826,16 @@ class TurnstoneSession(models.Model):
         racing write is dropped, not raised, so `service.model.retrying()` has
         nothing to re-run and a request that had already POSTed to Turnstone is
         never replayed.
+
+        The **preview** is written here for the same reason the header is: it is
+        a derived statement about the same response, and it must not survive a
+        response that was refused. It is read back from the mirror *after*
+        `_replace_transcript` has run, so it can only ever describe turns that
+        are actually stored — a page the guards refused left the mirror exactly
+        as it was, so the preview that comes out is the one the stored turns
+        already support. The safety rule is this ordering, not a second guard
+        that would have to be kept in step with the first (see
+        `_preview_vals`).
         """
         self.ensure_one()
         if not self._session_write_lock():
@@ -706,10 +851,67 @@ class TurnstoneSession(models.Model):
                     # is the one caller that knows what it asked for.
                     fetch_limit=SESSION_DETAIL_MESSAGE_LIMIT,
                 ) or False
+                preview = self._preview_vals()
+                vals.update(preview)
             self.sudo().write(vals)
             self._sync_linked_records(messages or [])
             self._sync_subagents()
         return True
+
+    def _preview_vals(self):
+        """The `preview` key a sync may write, or nothing at all.
+
+        Read from the **mirror** — after `_replace_transcript` has run — rather
+        than from the response, because the mirror is what that call actually
+        accepted. Three outcomes, and the difference between the last two is the
+        whole safety rule of OTI-5868:
+
+        * ``{"preview": "…"}`` — the last thing the **user** said, bounded.
+        * ``{"preview": False}`` — the transcript is now genuinely EMPTY, so
+          there is nothing to preview and the old label would be a claim about
+          turns that no longer exist. A refused page cannot reach this branch:
+          the guard leaves the rows in place, so `search_count` is not zero.
+          The shape that does reach it is a complete answer that really emptied
+          the mirror — an authoritative rewind to nothing.
+        * ``{}`` — **say nothing.** The mirror holds turns but none of them are
+          the user's. The stored preview is left exactly as it was: a stale line
+          still names the conversation and points the user at it, while a
+          blanked one makes the row unrecognisable at the precise moment
+          something else has already gone wrong. Same rule as OTI-5744's
+          transcript guards — an uncertain reading never destroys what is
+          already known.
+        """
+        self.ensure_one()
+        Message = self.env["turnstone.message"].sudo()
+        row = Message.search(
+            [("session_id", "=", self.id), ("role", "=", "user")],
+            order="sequence desc, id desc", limit=1,
+        )
+        if row:
+            preview = self._bounded_preview(row.body)
+            if preview is not None:
+                return {"preview": preview}
+        if not Message.search_count([("session_id", "=", self.id)]):
+            return {"preview": False}
+        return {}
+
+    @staticmethod
+    def _bounded_preview(text):
+        """One line, at most `PREVIEW_LENGTH` characters, or `None`.
+
+        Whitespace is collapsed because Turnstone's bodies are markdown: a
+        message written over five lines would otherwise be stored with its
+        newlines and the sidebar would show the blank second line. The bound is
+        applied **after** collapsing, so a bound in characters means the same
+        thing however the text was laid out, and the ellipsis is counted inside
+        it — the column never holds more than `PREVIEW_LENGTH`.
+        """
+        cleaned = " ".join((text or "").split())
+        if not cleaned:
+            return None
+        if len(cleaned) <= PREVIEW_LENGTH:
+            return cleaned
+        return cleaned[:PREVIEW_LENGTH - 1].rstrip() + "…"
 
     # -- sync internals ----------------------------------------------------
 
@@ -866,6 +1068,13 @@ class TurnstoneSession(models.Model):
             vals["persona"] = persisted["persona"]
         # Turnstone titles a session from its first turn; adopt that once, so
         # the sidebar shows something better than "New session".
+        #
+        # This gate — the name still READING as the placeholder — is what makes a
+        # user's own title survive every poll: once they rename the conversation
+        # the comparison is false forever, so no sync can undo it (OTI-5866's
+        # rename route relies on exactly this). Do not widen it to "the server's
+        # title is authoritative": that silently renames every conversation a
+        # user organised, on the next poll. `test_session_rename` pins it.
         title = persisted.get("title") or live.get("title")
         if title and self.name in (_("New session"), "New session", False):
             vals["name"] = title
@@ -1183,9 +1392,20 @@ class TurnstoneSession(models.Model):
         conn._check_user_allowed()
         self._check_may_adopt(conn, ws_id)
 
-        existing = self.search([("ws_id", "=", ws_id), ("connection_id", "=", conn.id)], limit=1)
+        # `active_test=False`, because archiving must not turn one workstream
+        # into two Odoo records: a user who put a conversation away and later
+        # attaches to the same workstream (a scheduled run, a job started
+        # elsewhere) is re-joining their own conversation, so the row they
+        # already have is the answer — brought back rather than duplicated.
+        # Record rules still apply, so another user's archived row stays
+        # invisible, exactly as it was before.
+        existing = self.with_context(active_test=False).search(
+            [("ws_id", "=", ws_id), ("connection_id", "=", conn.id)], limit=1,
+        )
         if existing:
             existing._check_owner()
+            if not existing.active:
+                existing.action_unarchive()
             existing.sync_from_server()
             return existing
 
@@ -1270,6 +1490,61 @@ class TurnstoneSession(models.Model):
 
     # -- serialisation for the chat sidebar --------------------------------
 
+    @api.model
+    def _connection_health(self, connection_ids):
+        """The stored health of ``connection_ids``, in ONE query.
+
+        A truthful "Connected" (OTI-5869). `design/chat-inventory.md` item 4 is
+        explicit that `session.state` — `draft`/`idle`/`thinking`/`closed`, which
+        is Turnstone's **workstream** state — must never be read as connectivity:
+        an idle session on an unreachable server and an idle session on a healthy
+        one carry the same `state`. The only thing in this module that knows
+        whether a server answers is `turnstone.connection.status_ok`/`status`,
+        written by `action_test_connection()`.
+
+        So this reads those two columns and nothing else. It does not ping, probe
+        or call out: a per-session live check would be a network round trip per
+        row on a poll that runs every two seconds, and it would answer a question
+        nobody asked — whether *this workstream* is alive — rather than the one
+        the row draws, which is whether Odoo can reach the server it is on.
+
+        Batched the way the message count and the caller's preference are: one
+        `search_read` for the page's **distinct** connections, never one per row.
+        `active_test=False` because a session of an archived connection is still
+        listed (`_session_list()` has no active filter), and its row must report
+        what was last stored rather than "unknown" merely because the server was
+        taken out of the picker.
+
+        Returns ``{connection_id: {"status_ok": bool, "status": str}}``. An id
+        with no row is absent and the caller treats it as "nothing known".
+
+        **What the answer means, exactly.** `status_ok` is true only when the last
+        stored check succeeded, so it is false both for a server that failed and
+        for one never tested — the two are told apart by `status`, which is empty
+        in the second case. A client that must not fake "Connected" therefore has
+        three states to draw: `status_ok` → connected; not `status_ok` with a
+        message → not connected, and the message says why; not `status_ok` with
+        no message → nothing is known, so say nothing.
+        """
+        ids = [int(connection_id) for connection_id in connection_ids if connection_id]
+        if not ids:
+            return {}
+        rows = (
+            self.env["turnstone.connection"]
+            .sudo()
+            .with_context(active_test=False)
+            .search_read([("id", "in", ids)], ["status_ok", "status"])
+        )
+        return {
+            row["id"]: {
+                "status_ok": bool(row["status_ok"]),
+                # `status` is a translated message, `False` when nothing has been
+                # stored. Normalised to `""` so every caller has one absent case.
+                "status": row["status"] or "",
+            }
+            for row in rows
+        }
+
     def _list_payload(self):
         """Sidebar rows for every session in `self`, in recordset order.
 
@@ -1285,6 +1560,27 @@ class TurnstoneSession(models.Model):
         a 60-row sidebar into 60 queries on every poll. sudo() matches
         `_as_dict()` — the recordset is already filtered by the session record
         rules, and this only reads fields of rows the caller may open anyway.
+
+        The same rule governs the **organisation** columns (OTI-5872): the star,
+        the pin and the folder are one `_own_by_session()` call for the page,
+        never a lookup per row. And they are the *caller's* opinions, not the
+        session's: on a manager's sidebar a chat somebody else started is
+        unstarred and unfiled unless the manager arranged it themselves. Read
+        that method's docstring for why the record rules alone would get this
+        wrong.
+
+        The **preview** line (OTI-5868) costs nothing at all here: it is a
+        column on the session row this method is already reading, written by
+        sync, so it rides along with `name` and `state` instead of being
+        derived per row. Deriving it — "the latest user turn of this session" —
+        would be one query per row on every two-second poll, which is the exact
+        N+1 the count above exists to avoid.
+
+        The **connection's** health (OTI-5869) is the one thing on a row that does
+        not live on the session, so it is resolved by `_connection_health()` for
+        the page's distinct connections in a single `search_read` — a page of 60
+        rows on three servers costs three connection rows read once, not 60
+        lookups. It is a *stored* value, never a probe: see that method.
         """
         if not self:
             return []
@@ -1292,13 +1588,78 @@ class TurnstoneSession(models.Model):
             [("session_id", "in", self.ids)], ["session_id"], ["__count"]
         )
         counts = {session.id: count for session, count in data}
-        return [rec._as_list_item(counts.get(rec.id, 0)) for rec in self]
+        prefs = self.env["turnstone.session.preference"]._own_by_session(self.ids)
+        # One many2one read for the whole page (the ORM prefetches the column),
+        # so this is the page's distinct set of servers, not a read per row.
+        # `sudo()` matches `_as_list_item()`, which already reads
+        # `connection_name` through the sudo recordset: the sessions here are
+        # already filtered by the session record rules, and what is read is a
+        # status flag, never the token.
+        healths = self._connection_health(self.sudo().connection_id.ids)
+        return [
+            # An explicit `{}` for a row that has no preference, not `None`:
+            # only `_UNRESOLVED` means "look this one up yourself". That is what
+            # keeps an unarranged row from costing its own query — measured,
+            # passing `None` here made a page of eight plain rows issue 12
+            # queries against 5 for eight arranged ones, which is the N+1 this
+            # method exists to avoid, hiding on the rows with nothing to say.
+            rec._as_list_item(
+                counts.get(rec.id, 0),
+                prefs.get(rec.id) or {},
+                healths.get(rec.connection_id.id) or {},
+            )
+            for rec in self
+        ]
 
-    def _as_list_item(self, message_count=0):
+    def _as_list_item(self, message_count=0, preference=_UNRESOLVED, health=None):
         """One sidebar row. Deliberately cheaper than `_as_dict()`: no
-        transcript, no subagents, no linked records."""
+        transcript, no subagents, no linked records.
+
+        `preference` is the **caller's** opinion of this session — the shape
+        `turnstone.session.preference._own_by_session()` returns for one id.
+        `_list_payload()` resolves it for the whole page in one query and hands
+        it down, which is why the row can carry these four keys without an N+1.
+
+        `health` is this session's **connection's** stored health — the shape
+        `_connection_health()` returns for one connection id — and it is what
+        `connection_status_ok`/`connection_status` are read from. Batched by
+        `_list_payload()` for the page's distinct connections; left as `None`
+        (a direct call, a test) it is looked up for this one session, the same
+        bargain `preference` makes and for the same reason: a caller outside the
+        page path gets the truth rather than a plausible-looking "not
+        connected". `{}` means "nothing is known about this connection", which
+        is a real answer and must not send this method looking.
+
+        The health is NOT `state`. `state` is Turnstone's workstream state and
+        the inventory forbids reading it as connectivity (`session.state` is
+        `idle` both when the server is up and when it is unreachable); the two
+        are deliberately separate keys so a client cannot conflate them.
+
+        Left as `_UNRESOLVED` (a direct call, a test), it is looked up for this
+        one session so a caller outside the page path still gets the truth
+        rather than a plausible-looking "unstarred". Anything a caller supplies
+        is taken at its word — including `{}`, which means "this row has no
+        preference" and must not send this method looking. "No row yet" and "a
+        row that says false" both render as a plain row, which is why the four
+        keys are always present: the client uses their presence to decide
+        whether the sheet may offer the action at all (see `hasField` in
+        `static/src/js/turnstone_rail.js`).
+        """
         self.ensure_one()
         rec = self.sudo()
+        if preference is _UNRESOLVED:
+            preference = (
+                self.env["turnstone.session.preference"]
+                ._own_by_session([self.id])
+                .get(self.id)
+            )
+        # Anything explicitly supplied is taken at its word, including `None`
+        # and `{}` from a caller that means "this row has no preference".
+        preference = preference or {}
+        if health is None:
+            health = self._connection_health([rec.connection_id.id]).get(
+                rec.connection_id.id
+            ) or {}
         return {
             "id": rec.id,
             # `name` is the title: Turnstone's own title once it has one, the
@@ -1314,11 +1675,43 @@ class TurnstoneSession(models.Model):
             "adopted": rec.adopted,
             "has_pending_approval": rec.has_pending_approval,
             "last_activity": rec.last_activity and rec.last_activity.isoformat(),
+            # Whether this conversation is archived, i.e. put away rather than
+            # closed (OTI-5867, and OTI-5892 for this key). The rail does not
+            # infer it: `railActionAvailable("archive", row)` keys on the
+            # PRESENCE of the key, so a row without it draws the action
+            # disabled with "needs server support" and the button is dead. A
+            # row is drawn only while it is active — the listing's implicit
+            # `active = True` is what removes an archived one — so this reads
+            # `True` here in practice; the sheet still needs the value to say
+            # "Archive" or "Unarchive", and `active: False` must arrive as a
+            # boolean rather than as a missing key, because `hasField` is a
+            # presence test and not a truthiness test.
+            "active": rec.active,
             # 0 means nothing has been said yet, which is the only reliable way
             # to tell a draft from a conversation with the same name.
             "message_count": message_count,
+            # The last thing the user said, one bounded line, written by sync
+            # (OTI-5868). `None` when nothing has been said yet; the client
+            # draws no line for it rather than inventing one.
+            "preview": rec.preview or None,
             "connection_id": rec.connection_id.id or None,
             "connection_name": rec.connection_id.name,
+            # Whether Odoo can reach the server this chat lives on, from the
+            # connection row the last test wrote (OTI-5869) — never from
+            # `state`, which says what the workstream is doing, not whether
+            # anything answers. `False` covers both "the last test failed" and
+            # "no test yet"; `connection_status` is the sentence that tells them
+            # apart, and it is empty in the second case so a client can say
+            # nothing rather than invent a state.
+            "connection_status_ok": bool(health.get("status_ok")),
+            "connection_status": health.get("status") or "",
+            # The caller's own arrangement of this chat. Never the owner's, and
+            # never a shared value: see `_list_payload()` and
+            # `turnstone.session.preference._own_by_session()`.
+            "favourite": bool(preference.get("favourite")),
+            "pinned": bool(preference.get("pinned")),
+            "group_id": preference.get("group_id"),
+            "group_name": preference.get("group_name"),
         }
 
     def _as_dict(self):
@@ -1346,6 +1739,11 @@ class TurnstoneSession(models.Model):
             pending = json.loads(rec.pending_approval_json or "[]")
         except ValueError:
             pending = []
+        # One session, so one connection: no page to batch here, which is why
+        # `_as_dict()` takes no `health` argument — it asks for its own.
+        health = self._connection_health([rec.connection_id.id]).get(
+            rec.connection_id.id
+        ) or {}
         return {
             "id": rec.id,
             "ws_id": rec.ws_id or None,
@@ -1356,6 +1754,11 @@ class TurnstoneSession(models.Model):
             "model": rec.model_alias or None,
             "connection_id": rec.connection_id.id,
             "connection_name": rec.connection_id.name,
+            # The connection's stored health, resolved for this one session. The
+            # conversation header draws the same three states the row does, and
+            # from the same columns: see `_connection_health()`. Never `state`.
+            "connection_status_ok": bool(health.get("status_ok")),
+            "connection_status": health.get("status") or "",
             "node_id": rec.node_id or None,
             "kind": rec.kind,
             "parent_ws_id": rec.parent_ws_id or None,
@@ -1364,6 +1767,14 @@ class TurnstoneSession(models.Model):
             "parent_session_id": parent.id if parent else None,
             "parent_name": parent.name if parent else None,
             "adopted": rec.adopted,
+            # The same fact as the row's `active`, and the sheet needs it on
+            # this payload too: `sheetRow` falls back to the OPEN conversation
+            # when the row is not in the sidebar, which is exactly the state an
+            # archived conversation is in when it is opened by id from
+            # Sessions › Archived. Without the key that sheet offers "Archive"
+            # for a row that is already archived, and the way back is a dead
+            # button (OTI-5892).
+            "active": rec.active,
             "agent_id": rec.agent_id.id or None,
             "agent_name": rec.agent_id.name or None,
             # Why the transcript is empty, when it is empty for a reason the
