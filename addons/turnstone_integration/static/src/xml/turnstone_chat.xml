@@ -245,7 +245,18 @@
                 <t t-else="">
                     <t t-foreach="this.railGroups" t-as="group" t-key="group.key">
                         <div class="o_ts_rail_group">
-                            <div class="o_ts_rail_group_label">
+                            <!-- The label is the section's control, so it is a
+                                 real button: focusable and Enter/Space operable
+                                 from the browser, not from added key handlers.
+                                 `aria-expanded` carries the state the rows are
+                                 drawn from, so what a screen reader announces
+                                 and what is on screen cannot disagree. The
+                                 fold lives in `rail.collapsedGroups` (component
+                                 state) because the list is re-rendered from a
+                                 2s poll — see `toggleRailGroup`. -->
+                            <button type="button" class="o_ts_rail_group_label"
+                                    t-att-aria-expanded="this.railGroupCollapsed(group.key) ? 'false' : 'true'"
+                                    t-on-click="() => this.toggleRailGroup(group.key)">
                                 <span class="o_ts_rail_group_name" t-out="group.label"/>
                                 <span class="o_ts_rail_count" t-out="group.rows.length"/>
                                 <!-- The mockup's badge, and the whole point of it:
@@ -255,119 +266,123 @@
                                 <span t-if="group.note" class="o_ts_rail_tag"
                                       t-att-title="group.noteTitle || null"
                                       t-out="group.note"/>
-                            </div>
+                            </button>
 
-                            <t t-foreach="group.rows" t-as="row" t-key="row.id">
-                                <!-- The row is a list item, not a button: a
-                                     button cannot contain the kebab button, and
-                                     a control nested in a control is one of the
-                                     few ARIA mistakes with no workaround. The
-                                     action itself is the named button below. -->
-                                <div class="o_ts_rail_row"
-                                     t-att-class="{
-                                         'o_ts_rail_row_on': state.session and state.session.id === row.id,
-                                         'o_ts_rail_row_closed': row.state === 'closed',
-                                         'o_ts_rail_row_child': row.depth,
-                                     }"
-                                     t-att-data-session-id="row.id"
-                                     t-on-click="() => this.openRailRow(row)">
+                            <t t-if="!this.railGroupCollapsed(group.key)">
+                                <t t-foreach="group.rows" t-as="row" t-key="row.id">
+                                    <!-- The row is a list item, not a button: a
+                                         button cannot contain the kebab button, and
+                                         a control nested in a control is one of the
+                                         few ARIA mistakes with no workaround. The
+                                         action itself is the named button below. -->
+                                    <div class="o_ts_rail_row"
+                                         t-att-class="{
+                                             'o_ts_rail_row_on': state.session and state.session.id === row.id,
+                                             'o_ts_rail_row_closed': row.state === 'closed',
+                                             'o_ts_rail_row_child': row.depth,
+                                         }"
+                                         t-att-data-session-id="row.id"
+                                         t-on-click="() => this.openRailRow(row)">
 
-                                    <!-- The letter, not an avatar: there is no
-                                         per-agent colour in the list payload,
-                                         and a fake one is decoration pretending
-                                         to be data. -->
-                                    <span class="o_ts_rail_glyph" aria-hidden="true">
-                                        <t t-out="this.glyphFor(row)"/>
-                                        <!-- Amber only for an approval that is
-                                             actually waiting; nothing is drawn
-                                             for "connected", because no field
-                                             backs it (inventory: do not fake). -->
-                                        <span t-if="row.has_pending_approval" class="o_ts_rail_dot"/>
-                                    </span>
-
-                                    <div class="o_ts_rail_mid">
-                                        <div class="o_ts_rail_l1">
-                                            <i t-if="row.depth" class="fa fa-level-up fa-rotate-90 o_ts_rail_sub"
-                                               title="Subagent"/>
-                                            <!-- The title slot, by precedence
-                                                 (OTI-5902): the row's own name
-                                                 (a user rename or Turnstone's
-                                                 adopted title) → the derived
-                                                 first-message label while the
-                                                 name is still the placeholder
-                                                 → the placeholder itself. See
-                                                 `railRowLabel`, which decides
-                                                 it in code and is driven by
-                                                 `tests/test_session_title`.
-                                                 Display only: the rename box
-                                                 edits `row.name`. -->
-                                            <span class="o_ts_rail_name" t-out="this.railLabel(row)"/>
-                                            <span t-if="row.favourite" class="o_ts_rail_star"
-                                                  title="Favourite">★</span>
-                                        </div>
-
-                                        <!-- Absent until the preview field
-                                             exists. A stand-in would be a claim
-                                             about a conversation nothing read.
-                                             Also absent when the title slot is
-                                             already showing this label, so an
-                                             untitled row does not print its one
-                                             message twice. -->
-                                        <div t-if="this.previewFor(row)" class="o_ts_rail_preview"
-                                             t-out="this.previewFor(row)"/>
-
-                                        <div class="o_ts_rail_meta">
-                                            <span t-if="row.state === 'closed'" class="o_ts_rail_pill">Closed</span>
-                                            <span t-if="row.agent_name" t-out="row.agent_name"/>
-                                            <span t-if="row.agent_name and row.message_count"
-                                                  class="o_ts_rail_sep" aria-hidden="true">·</span>
-                                            <span t-if="row.message_count" t-out="this.countLabel(row)"/>
-                                        </div>
-
-                                        <div t-if="row.has_pending_approval" class="o_ts_rail_waiting">
-                                            <span class="o_ts_rail_waitdot" aria-hidden="true"/>
-                                            <span>Waiting for your go-ahead</span>
-                                        </div>
-                                    </div>
-
-                                    <!-- Time and kebab share the right-hand
-                                         column, so the menu button never sits
-                                         on top of the timestamp. -->
-                                    <div class="o_ts_rail_end">
-                                        <!-- In Recents the useful time is when this
-                                             browser switched to the conversation, not
-                                             when a message last arrived (see
-                                             `timeFor`). The stamp rides on the row as
-                                             `openedAt`, resolved once per render — never
-                                             a storage read per row per poll. -->
-                                        <span class="o_ts_rail_time" t-out="this.timeFor(row)"/>
-                                        <button type="button" class="o_ts_rail_kebab"
-                                                t-att-aria-label="'Actions for ' + this.railLabel(row)"
-                                                t-att-aria-expanded="rail.sheetId === row.id ? 'true' : 'false'"
-                                                t-on-click.stop="() => this.openRowSheet(row)">···</button>
-                                    </div>
-
-                                    <!-- The whole row opens the chat, but the
-                                         keyboard control is one real button
-                                         without a nested one inside it. -->
-                                    <button type="button" class="o_ts_rail_open"
-                                            t-att-aria-current="state.session and state.session.id === row.id ? 'true' : null"
-                                            t-on-click.stop="() => this.openRailRow(row)">
-                                        <span class="o_ts_visually_hidden">
-                                            Open <t t-out="this.railLabel(row)"/>
+                                        <!-- The letter, not an avatar: there is no
+                                             per-agent colour in the list payload,
+                                             and a fake one is decoration pretending
+                                             to be data. -->
+                                        <span class="o_ts_rail_glyph" aria-hidden="true">
+                                            <t t-out="this.glyphFor(row)"/>
+                                            <!-- Amber only for an approval that is
+                                                 actually waiting; nothing is drawn
+                                                 for "connected", because no field
+                                                 backs it (inventory: do not fake). -->
+                                            <span t-if="row.has_pending_approval" class="o_ts_rail_dot"/>
                                         </span>
-                                    </button>
-                                </div>
-                            </t>
 
-                            <!-- A section's own honest footnote, drawn inside
-                                 the section it qualifies. Only Recents has one
-                                 today: it is the section whose backing is this
-                                 browser rather than the server, and saying so
-                                 where the rows are beats a tooltip nobody
-                                 hovers. -->
-                            <div t-if="group.footer" class="o_ts_rail_footer"
-                                 t-out="group.footer"/>
+                                        <div class="o_ts_rail_mid">
+                                            <div class="o_ts_rail_l1">
+                                                <i t-if="row.depth" class="fa fa-level-up fa-rotate-90 o_ts_rail_sub"
+                                                   title="Subagent"/>
+                                                <!-- The title slot, by precedence
+                                                     (OTI-5902): the row's own name
+                                                     (a user rename or Turnstone's
+                                                     adopted title) → the derived
+                                                     first-message label while the
+                                                     name is still the placeholder
+                                                     → the placeholder itself. See
+                                                     `railRowLabel`, which decides
+                                                     it in code and is driven by
+                                                     `tests/test_session_title`.
+                                                     Display only: the rename box
+                                                     edits `row.name`. -->
+                                                <span class="o_ts_rail_name" t-out="this.railLabel(row)"/>
+                                                <span t-if="row.favourite" class="o_ts_rail_star"
+                                                      title="Favourite">★</span>
+                                            </div>
+
+                                            <!-- Absent until the preview field
+                                                 exists. A stand-in would be a claim
+                                                 about a conversation nothing read.
+                                                 Also absent when the title slot is
+                                                 already showing this label, so an
+                                                 untitled row does not print its one
+                                                 message twice. -->
+                                            <div t-if="this.previewFor(row)" class="o_ts_rail_preview"
+                                                 t-out="this.previewFor(row)"/>
+
+                                            <div class="o_ts_rail_meta">
+                                                <span t-if="row.state === 'closed'" class="o_ts_rail_pill">Closed</span>
+                                                <span t-if="row.agent_name" t-out="row.agent_name"/>
+                                                <span t-if="row.agent_name and row.message_count"
+                                                      class="o_ts_rail_sep" aria-hidden="true">·</span>
+                                                <span t-if="row.message_count" t-out="this.countLabel(row)"/>
+                                            </div>
+
+                                            <div t-if="row.has_pending_approval" class="o_ts_rail_waiting">
+                                                <span class="o_ts_rail_waitdot" aria-hidden="true"/>
+                                                <span>Waiting for your go-ahead</span>
+                                            </div>
+                                        </div>
+
+                                        <!-- Time and kebab share the right-hand
+                                             column, so the menu button never sits
+                                             on top of the timestamp. -->
+                                        <div class="o_ts_rail_end">
+                                            <!-- In Recents the useful time is when this
+                                                 browser switched to the conversation, not
+                                                 when a message last arrived (see
+                                                 `timeFor`). The stamp rides on the row as
+                                                 `openedAt`, resolved once per render — never
+                                                 a storage read per row per poll. -->
+                                            <span class="o_ts_rail_time" t-out="this.timeFor(row)"/>
+                                            <button type="button" class="o_ts_rail_kebab"
+                                                    t-att-aria-label="'Actions for ' + this.railLabel(row)"
+                                                    t-att-aria-expanded="rail.sheetId === row.id ? 'true' : 'false'"
+                                                    t-on-click.stop="() => this.openRowSheet(row)">···</button>
+                                        </div>
+
+                                        <!-- The whole row opens the chat, but the
+                                             keyboard control is one real button
+                                             without a nested one inside it. -->
+                                        <button type="button" class="o_ts_rail_open"
+                                                t-att-aria-current="state.session and state.session.id === row.id ? 'true' : null"
+                                                t-on-click.stop="() => this.openRailRow(row)">
+                                            <span class="o_ts_visually_hidden">
+                                                Open <t t-out="this.railLabel(row)"/>
+                                            </span>
+                                        </button>
+                                    </div>
+                                </t>
+
+                                <!-- A section's own honest footnote, drawn inside
+                                     the section it qualifies. Only Recents has one
+                                     today: it is the section whose backing is this
+                                     browser rather than the server, and saying so
+                                     where the rows are beats a tooltip nobody
+                                     hovers. It folds with the rows above it, because
+                                     a footnote about rows that are not on screen is
+                                     a paragraph about nothing. -->
+                                <div t-if="group.footer" class="o_ts_rail_footer"
+                                     t-out="group.footer"/>
+                            </t>
                         </div>
                     </t>
 
