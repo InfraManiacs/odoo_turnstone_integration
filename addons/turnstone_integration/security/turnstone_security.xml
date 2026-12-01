@@ -138,6 +138,64 @@
             <field name="groups" eval="[(4, ref('group_turnstone_manager'))]"/>
         </record>
 
+        <!--
+            The observed history of a conversation (OTI-5916). Same shape as the
+            audit trail above, for the same reason: it is a record of what
+            happened, not a working copy, so there is nothing to write.
+
+            A session's turns are private to whoever owns the session, and the
+            owner is reached through `session_id.user_id` — the turns carry no
+            user of their own, deliberately (Decision 001 §2's field list),
+            because the session is the thing that has an owner.
+        -->
+        <record id="rule_turn_own" model="ir.rule">
+            <field name="name">Turnstone: own observed turns</field>
+            <field name="model_id" ref="model_turnstone_turn"/>
+            <field name="domain_force">[('session_id.user_id', '=', user.id)]</field>
+            <field name="groups" eval="[(4, ref('group_turnstone_user'))]"/>
+        </record>
+
+        <record id="rule_turn_manager" model="ir.rule">
+            <field name="name">Turnstone: managers see every observed turn</field>
+            <field name="model_id" ref="model_turnstone_turn"/>
+            <field name="domain_force">[(1, '=', 1)]</field>
+            <field name="groups" eval="[(4, ref('group_turnstone_manager'))]"/>
+        </record>
+
+        <!--
+            The fallback Decision 001 §2 asks for by name: `session_id` is
+            `ondelete="set null"`, so when a session is deleted its turns stay
+            but stop being reachable through `session_id.user_id`, and the
+            own-only domain silently excludes them (NULL = user.id is not true).
+            An orphaned turn nobody can read is an archive nobody can defend,
+            which is exactly the state this rule prevents.
+
+            It is scoped to managers, and that is a deliberate refusal rather
+            than an oversight. A turn carries no owner column, so once the
+            session is gone there is nothing on the row that says whose
+            conversation it was — and a `session_id IS NULL` rule handed to
+            ordinary users would let every Turnstone User read every deleted
+            session's transcript. That is a privacy regression, not a durability
+            feature, and "own turns only" is the requirement being kept here.
+
+            So why does it exist at all when the manager rule above is already
+            `(1, '=', 1)`? Because it is the statement of the requirement, and
+            it keeps orphans readable if the manager rule is ever narrowed to
+            something narrower than "everything". It is a guard on the one case
+            where a future edit would quietly lose the archive, not a second
+            way to say the same thing.
+
+            If owners must later read their OWN orphaned turns, that needs a
+            column to attribute them by (the design does not have one) — a field
+            addition for a later ticket, never a loosening of this rule.
+        -->
+        <record id="rule_turn_orphan" model="ir.rule">
+            <field name="name">Turnstone: orphaned turns stay readable</field>
+            <field name="model_id" ref="model_turnstone_turn"/>
+            <field name="domain_force">[('session_id', '=', False)]</field>
+            <field name="groups" eval="[(4, ref('group_turnstone_manager'))]"/>
+        </record>
+
         <record id="rule_connection_company" model="ir.rule">
             <field name="name">Turnstone: connections per company</field>
             <field name="model_id" ref="model_turnstone_connection"/>

@@ -30,3 +30,4 @@ from . import test_trigger_record
 from . import test_trigger_schedule
 from . import test_trigger_webhook
 from . import test_trigger_website
+from . import test_turn_model
