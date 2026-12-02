@@ -1102,6 +1102,54 @@ class MockState:
             self.workstreams[ws_id] = record
             return copy.deepcopy(row)
 
+    def fork_workstream(self, source_ws_id, **overrides):
+        """Fork an existing workstream: a NEW record carrying the source's history.
+
+        OTI-5939. `POST /route/workstreams/new` with `resume_ws` is the one
+        lossless replay Turnstone offers, and on a real 1.8.3 it works on a
+        `state=closed` source as well as a live one (OTI-5937's probe:
+        `resumed: true`, `message_count` equal to the source's whole transcript,
+        persona and skill carried).
+
+        What is copied is what the probe observed arriving in the fork: the
+        transcript, the persona, the skill and the model alias. What is NOT:
+
+        * `state` — a fork starts `idle` whatever the source was; a fork of a
+          closed workstream that started `closed` would be unusable, which is
+          the opposite of the point;
+        * `tokens` — copied from the source rather than estimated, because the
+          fork really does carry that context (the transcript arrived as real
+          history, not as a seed message);
+        * `parent_ws_id` — **null on the real server even when the source was
+          never closed**, so reproducing a back-pointer here would be inventing
+          a link no client can rely on;
+        * `closed` / `meta` / approvals / activity — the source's live state is
+          not the fork's, and a fork that inherited `force_approval` would gate
+          a turn the test never arranged.
+
+        The SOURCE is not touched at all: a real fork is a new workstream and
+        the closed source stays closed (OTI-5937). `ws_id` may be pinned by the
+        caller, which is what makes a repeat 409 instead of a second workstream
+        — the idempotency the routing proxy offers (`create_session(ws_id=…)`).
+
+        Raises KeyError for a source the store does not hold, which the HTTP layer
+        turns into the 404 a gone workstream answers.
+        """
+        with self.lock:
+            source = self.workstreams.get(source_ws_id)
+            if source is None:
+                raise KeyError("no such workstream: %s" % source_ws_id)
+            source = copy.deepcopy(source)
+        overrides.setdefault("kind", source["kind"])
+        overrides.setdefault("persona", source.get("persona"))
+        overrides.setdefault("skill", source.get("skill"))
+        overrides.setdefault("model_alias", source.get("model_alias"))
+        overrides.setdefault("messages", source.get("messages") or [])
+        overrides.setdefault("tokens", source.get("tokens") or 0)
+        # Title is derived from the carried transcript exactly as a create's
+        # `initial_message` derives one, unless the caller named the fork.
+        return self.create_workstream(**overrides)
+
     def rewind(self, ws_id, turns=1):
         """Drop the last `turns` user turns and everything after them.
 
