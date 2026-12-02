@@ -76,6 +76,27 @@ export class TurnstoneChat extends RailMixin(Component) {
             showTools: true,
             children: [],
             showChildren: false,
+            // The last send this component made itself, for as long as nothing
+            // has replaced it: `{ id, text, deferred, delivered, at }`.
+            //
+            // Why here and not from the payload: a send that is REFUSED
+            // (`queue_full`, `attachments_busy`) raises on the server and comes
+            // back as an error, so the refreshing session says
+            // `has_queued_message: false` and "nothing waiting behind the turn"
+            // reads as "my message went through". What actually happened is
+            // "the server would not take it and the text is back in your box"
+            // (`failedSend`). This record is the one fact the server cannot
+            // give the browser here: WHICH message this browser just sent, and
+            // whether the server took it. It is only ever drawn while
+            // `has_queued_message` is true and in memory only, i.e. only while
+            // it can be true — see `queuedMessage`.
+            lastSend: null,
+            // A drain this component witnessed: `{ sessionId, deferred, text,
+            // seen }`. Drawn for one moment instead of the strip, so the wait
+            // ends in a sentence ("delivered") rather than by the strip silently
+            // vanishing. In memory on purpose: a reload that never saw the drain
+            // says nothing.
+            lastQueueDrain: null,
             // Which folded tool runs are open, by run key. Collapsed by default:
             // the whole point of the redesign is that a conversation reads as
             // prose, and the machinery is available rather than in the way.
@@ -184,6 +205,10 @@ export class TurnstoneChat extends RailMixin(Component) {
         onWillUnmount(() => {
             this.stopPolling();
             document.removeEventListener("visibilitychange", this.onVisibility);
+            if (this._drainTimer) {
+                clearTimeout(this._drainTimer);
+                this._drainTimer = null;
+            }
         });
 
         // Keep the newest turn in view, but only when the transcript actually
@@ -273,6 +298,12 @@ export class TurnstoneChat extends RailMixin(Component) {
         // fact, so `openSession` does not remember the session twice.
         this.rememberSession();
         this.pickUpPendingDraft(this.state.session.id);
+        // A send made in another tab (or a drain that happened while this one
+        // was away) is not this component's to narrate: drop the record so the
+        // strip cannot claim text that was never typed here.
+        if (this.state.lastSend && this.state.lastSend.sessionId !== this.state.session.id) {
+            this.state.lastSend = null;
+        }
         return true;
     }
 
@@ -482,6 +513,7 @@ export class TurnstoneChat extends RailMixin(Component) {
                 return;
             }
             this.consecutiveFailures = 0;
+            this.observeQueue(this.state.session, res.session);
             this.state.session = res.session;
             this.loadChildren();
             this.rememberSession();
@@ -489,6 +521,65 @@ export class TurnstoneChat extends RailMixin(Component) {
         } finally {
             this.inFlight = false;
             this.maybePoll();
+        }
+    }
+
+    /**
+     * Notice that the queue drained, so the wait can end in a sentence.
+     *
+     * Called with the payload the poll just replaced, and the one that replaced
+     * it, for the SAME conversation. The flag is the drain: the sync clears it
+     * only on positive evidence that no turn is in flight
+     * (`_queue_vals` / `_state_in_flight` — `idle`, `error`, `closed`, `draft`,
+     * or an `ok` send). Nothing here decides that; it only observes it, so a
+     * stuck badge is still impossible — the strip is drawn from the flag, and
+     * this note is drawn instead of it.
+     *
+     * "Did the message arrive?" cannot be answered by the API (§4 of
+     * `architecture/queued-message-state.md`), so the one check that IS
+     * possible is made: is the text in the transcript now? When it is, say so —
+     * that is real evidence the merge happened. When it is not, say that it is
+     * not, rather than claiming delivery. A merged interjection is found by its
+     * words being a substring of the merged row, not by an id, because the
+     * merged row's id is not the one the sender holds.
+     */
+    observeQueue(before, after) {
+        if (!before || !after || before.id !== after.id) {
+            return;
+        }
+        if (!before.has_queued_message || after.has_queued_message) {
+            return;
+        }
+        const last = this.state.lastSend;
+        const own =
+            last && last.sessionId === after.id && last.queued ? last.text : "";
+        const needle = (own || "").slice(0, 64).trim();
+        const seen = !!needle &&
+            (after.messages || []).some(
+                (m) => m.role === "user" && (m.body || "").includes(needle)
+            );
+        this.state.lastQueueDrain = {
+            sessionId: after.id,
+            deferred: !!before.queued_deferred,
+            text: own,
+            seen,
+        };
+        // A confirmation is worth a moment, not a permanent line: left alone it
+        // would be the stuck badge this ticket exists to avoid, one slot over,
+        // and it would hide the composer's own hints forever. Cleared on a
+        // timer, on the next send (`send()`), and on unmount.
+        if (this._drainTimer) {
+            clearTimeout(this._drainTimer);
+        }
+        this._drainTimer = setTimeout(() => {
+            this._drainTimer = null;
+            this.state.lastQueueDrain = null;
+        }, 20000);
+        // The strip and the note are two halves of one answer; keeping the send
+        // record after the drain is how a REFUSED follow-up's text gets redrawn
+        // under a new queue (see `queuedMessage`).
+        if (last && last.sessionId === after.id) {
+            this.state.lastSend = null;
         }
     }
 
@@ -965,6 +1056,8 @@ export class TurnstoneChat extends RailMixin(Component) {
         const sessionId = this.state.session.id;
         this.state.sending = true;
         this.state.draft = "";
+        this.state.lastSend = null;
+        this.state.lastQueueDrain = null;
         let res;
         try {
             res = await rpc("/turnstone/session/send", {
@@ -986,6 +1079,17 @@ export class TurnstoneChat extends RailMixin(Component) {
             // Give the text back rather than losing it.
             return this.failedSend(sessionId, body, res.error);
         }
+        // What the server did with this message, as the response announced it.
+        // Nothing is recorded for `ok` (the agent has the message; a record
+        // would have nothing to say) — only for a queue, where the promise to
+        // explain is the whole point. A refusal never reaches here: the server
+        // raised and the branch above took the text back.
+        this.state.lastSend = {
+            sessionId,
+            text: body,
+            queued: !!res.session?.has_queued_message,
+            deferred: !!res.session?.queued_deferred,
+        };
         this.state.session = res.session;
         this.state.sessions = res.sessions || this.state.sessions;
         this.rememberSession();
@@ -1369,18 +1473,202 @@ export class TurnstoneChat extends RailMixin(Component) {
     }
 
     /**
-     * The line under the composer.
+     * What is waiting behind the running turn, or null when nothing is.
+     *
+     * Everything here comes from the SESSION payload (#5948 made the three
+     * fields real): the send response is the only thing that announces a queue,
+     * and nothing in a poll can say a message is still held — only that no turn
+     * is in flight. So `has_queued_message` is the single switch, and when it is
+     * false this returns null and every queued surface disappears. That is the
+     * drain, and there is no second place that could keep a badge alive.
+     *
+     * `queued_deferred` is a DIFFERENT promise, not a flavour of the first one
+     * (see `architecture/queued-message-state.md` §2): an interjection is folded
+     * into the live turn, may be merged with anything else queued there, and is
+     * cut at 2,000 characters; a deferred send is parked on its own list and
+     * goes out afterwards as an ordinary full-fidelity send. Mixing the two up
+     * would tell someone their message rides along with this turn when it will
+     * arrive on its own — so the copy below is chosen by the flag, never
+     * guessed.
+     *
+     * The TEXT is only known when this browser made the send: the payload
+     * carries no queued body. A message queued from another tab, or before a
+     * reload, is still shown (the server says it is there) but without its text,
+     * rather than with a guess at what it said.
+     */
+    get queuedMessage() {
+        const session = this.state.session;
+        if (!session || !session.has_queued_message) {
+            return null;
+        }
+        const deferred = !!session.queued_deferred;
+        const last = this.state.lastSend;
+        // Only this browser's own, delivered send, and only in the conversation
+        // it was typed in. A send that FAILED is deliberately never written
+        // here (`send()` does not record one), so a refused message can never be
+        // drawn as waiting.
+            const own =
+                last && last.sessionId === session.id && last.queued ? last : null;
+        const full = (own && own.text) || "";
+        // A queued INTERJECTION is cut at exactly 2,000 characters, silently
+        // (measured, OTI-5828). Show the cut where the promise is made, so the
+        // person sees what will actually be sent rather than what they typed.
+        const chars = full ? Array.from(full) : [];
+        const limit = 2000;
+        const cut = !deferred && chars.length > limit;
+        const shown = cut ? chars.slice(0, limit).join("") : full;
+        return {
+            deferred,
+            text: shown,
+            fullLength: chars.length,
+            cut,
+            limit,
+            // Two promises, two headlines. Both begin "Queued", because both are
+            // facts about the same thing: the agent has not seen this yet.
+            title: deferred
+                ? _t("Queued — held until the running turn finishes, then sent on its own")
+                : _t("Queued — handed to the agent when the current step finishes"),
+            promise: deferred
+                ? _t(
+                      "Held on the deferred-send list, not in the turn: it goes out afterwards as an " +
+                          "ordinary message of its own, with its full text."
+                  )
+                : _t(
+                      "In the running turn's interjection queue: it does not arrive as a message of " +
+                          "its own, and it is not acknowledged separately."
+                  ),
+            merge: deferred
+                ? null
+                : _t(
+                      "If another follow-up is sent before this one lands, the two arrive as ONE " +
+                          "message, joined together — not as two."
+                  ),
+            // What the composer strip adds beyond the promise line. Nothing for
+            // an interjection: the composer's own note, a few pixels below the
+            // strip, already states the coalescing and the 2,000-character cut,
+            // and saying it twice in two adjacent boxes reads as noise rather
+            // than as care.
+            stripNote: deferred
+                ? _t(
+                      "Deferred sends keep their full text. They are held in the server's memory " +
+                          "though: a restart before dispatch loses them."
+                  )
+                : null,
+            truncation: deferred
+                ? _t(
+                      "Deferred sends keep their full text. They are held in the server's memory " +
+                          "though: a restart before dispatch loses them."
+                  )
+                : _t(
+                      "A queued message is cut at 2,000 characters, silently — no warning, no marker."
+                  ),
+        };
+    }
+
+    /**
+     * The line under the composer when the next send would be QUEUED.
+     *
+     * Stated before the send, because the coalescing and the 2,000-character cut
+     * are facts about what the message becomes, and a disclosure that arrives
+     * with the receipt is a disclosure after the loss. Only two states can queue
+     * a send — `thinking` (a turn is running) and `attention` (a tool call is
+     * parked and the turn is not finished) — which is the same pair the server's
+     * own `_state_in_flight` uses to keep the flag; anything else dispatches a
+     * fresh turn and needs no warning.
+     */
+    get queueDisclosure() {
+        const state = this.state.session?.state;
+        if (state !== "thinking" && state !== "attention") {
+            return null;
+        }
+        const typed = Array.from(this.state.draft || "").length;
+        if (typed > 2000) {
+            // The exact number, when the draft is already over the line: a
+            // general warning beside a 2,400-character message understates it.
+            // Formatted with the reader's own separators, because the limit
+            // beside it is written "2,000" and two spellings of a number in one
+            // sentence is how a person starts doubting both.
+            //
+            // "If it is folded", not "it is": which of the two promises this
+            // send gets is the SERVER's decision, made from the state it holds
+            // when the request lands — the browser only knows a queue is
+            // possible. A deferred send keeps its full text, so claiming the
+            // cut would be a promise broken in the user's favour and a warning
+            // they would learn to ignore.
+            return _t(
+                "The agent is working, so sending this queues it: %(count)s characters, cut to 2,000 " +
+                    "if it is folded into the turn — and merged with any other follow-up into one " +
+                    "message.",
+                { count: typed.toLocaleString() }
+            );
+        }
+        return _t(
+            "The agent is working — a message sent now is queued: it may be merged with another " +
+                "follow-up into one message, and is cut at 2,000 characters."
+        );
+    }
+
+    /**
+     * The line under the composer, once.
      *
      * The keyboard convention is worth stating once (Enter sends, which is not
      * every app's choice) and so is the attach limit, because both are things a
      * person otherwise discovers by losing a message or a file.
+     *
+     * Two other sentences take this slot, both about the queue and both true for
+     * a moment: the warning that the next send will be queued (`queueDisclosure`,
+     * before the send) and the end of a wait this browser watched
+     * (`lastQueueDrain`, after it). They replace the hints rather than stacking
+     * under them: the slot is where someone looks after typing, and three lines
+     * of small print there is a wall.
      */
     get composerNote() {
+        const drain = this.drainNote;
+        if (drain) {
+            return drain;
+        }
+        const queued = this.queueDisclosure;
+        if (queued) {
+            return queued;
+        }
         const keys = _t("Enter to send · Shift+Enter for a new line");
         if (!this.state.session?.supports_attachments) {
             return keys;
         }
         return _t("%(keys)s · attach images, PDF, text/CSV/JSON", { keys });
+    }
+
+    /**
+     * "Waiting is over" — for the conversation it happened in, until the next
+     * send.
+     *
+     * The drain is a transition this component can SEE (the flag went from true
+     * to false while the same conversation was open), so the wait ends with a
+     * sentence instead of the strip silently vanishing. It is deliberately not a
+     * claim that the message arrived: the API does not report what happened to a
+     * held message, only that no turn is in flight any more, so the one thing
+     * that can be checked is the transcript — and when the text is there, it is
+     * said as evidence rather than as a promise kept.
+     */
+    get drainNote() {
+        const drain = this.state.lastQueueDrain;
+        if (!drain || !this.state.session || drain.sessionId !== this.state.session.id) {
+            return null;
+        }
+        if (drain.seen) {
+            return _t("Your queued message is no longer waiting — it is in the thread above.");
+        }
+        if (drain.text) {
+            return _t(
+                "Your queued message is no longer waiting: the turn finished, but its text is not in " +
+                    "the thread — Turnstone does not report whether a held message was handed over or " +
+                    "dropped with the turn."
+            );
+        }
+        return _t(
+            "The message that was waiting is no longer waiting: the turn finished. Turnstone does not " +
+                "report whether it was handed over or dropped with the turn."
+        );
     }
 
     /**
