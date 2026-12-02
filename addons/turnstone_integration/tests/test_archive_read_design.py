@@ -18,8 +18,9 @@ The three things asserted, each of which has a way of silently regressing:
    archived transcript is on screen under it;
 2. the thread renders from one accessor (`threadMessages`), so the two readers
    that must agree about what is on screen cannot drift;
-3. the composer is locked with a reason for an archived session, because the
-   server's honest `UserError` on send arrives *after* the mistake.
+3. the composer INVITES CONTINUATION on an archived session rather than
+   refusing it (OTI-5942) — the old lock said "it cannot take a new message",
+   and the whole point of an archive is that it can be continued.
 """
 
 import os
@@ -32,6 +33,7 @@ from odoo.tests.common import TransactionCase
 CHAT_JS = "static/src/js/turnstone_chat.js"
 CHAT_XML = "static/src/xml/turnstone_chat.xml"
 CHAT_SCSS = "static/src/scss/turnstone_chat.scss"
+CONTROLLERS = "controllers/main.py"
 
 
 def _read(relative_path):
@@ -55,6 +57,15 @@ def _getter(source, name):
     object literal contains braces and a naive match stops at the first one.
     """
     marker = "get %s()" % name
+    return _block_body(source, marker)
+
+
+def _block_body(source, marker):
+    """The `{...}` body of the member whose declaration starts at `marker`.
+
+    Same brace count as `_getter`, but for a method: `async send()` is not a
+    getter and reading it with `get` would find nothing.
+    """
     start = source.index(marker)
     brace = source.index("{", start)
     depth = 0
@@ -65,7 +76,7 @@ def _getter(source, name):
             depth -= 1
             if depth == 0:
                 return source[brace + 1:index]
-    raise AssertionError("unterminated getter %s" % name)
+    raise AssertionError("unterminated member %s" % marker)
 
 
 @tagged("post_install", "-at_install")
@@ -200,26 +211,123 @@ class TestArchiveReadDesign(TransactionCase):
 
     # -- the composer -----------------------------------------------------
 
-    def test_the_composer_is_locked_with_a_reason_for_an_archived_session(self):
-        """Say it before the mistake, not after it.
+    def test_the_composer_invites_continuation_on_an_archived_session(self):
+        """The refusal is gone; the composer is the way back in (OTI-5942).
 
-        The server keeps its honest `UserError` on send (that is `test_durability`'s
-        case and it stays), but a live-looking composer over a record of a dead
-        conversation invites the person to type into it first.
+        The archived lock was written when a send to a forgotten workstream was
+        a dead end. The server's honest `UserError` is still there and still
+        right for a caller that bypasses the continuation, but the archive is
+        now exactly what makes the conversation continuable — so a composer
+        that refuses, is `disabled`, or keeps the refusing sentence anywhere is
+        the one thing between the user and the feature this epic exists for.
+
+        Asserted on the source because it is a rule about what the shipped
+        component does, and it has a way of creeping back: one `t-att-disabled`
+        on the textarea silently turns the whole feature off again.
         """
-        body = _getter(self.js, "composerLocked")
-        self.assertIn("archivedTranscript", body)
+        # The signal still knows about the archive — that is the branch that
+        # routes an archived session to the continuation instead of a send.
+        body = _getter(self.js, "continuesOnSend")
         self.assertIn(
-            "no longer has this workstream",
-            body,
-            "the lock must say why the conversation cannot take a message",
+            "archivedTranscript", body,
+            "an archived transcript no longer routes to the continuation, so the "
+            "user's message goes to a workstream Turnstone does not have",
         )
-        # The template must use it for both the pill's dimmed state and the
-        # textarea's disabled attribute, or a phone/desktop fork has one of them
-        # still open.
-        self.assertIn("this.composerLocked", self.xml)
-        self.assertGreaterEqual(
-            self.xml.count("this.composerLocked"), 2,
-            "the composer lock is applied in only one place; the textarea and the "
-            "pill must both read it",
+        self.assertIn("closed", body, "a closed conversation must continue too")
+
+        # The refusal itself is gone, in every spelling it had: the getter, the
+        # template's dimmed pill, the disabled textarea, the note under it.
+        self.assertNotIn("composerLocked", self.js)
+        self.assertNotIn("composerLocked", self.xml)
+        self.assertNotIn("cannot take a new message", self.js)
+        self.assertNotIn("o_ts_pill_off", self.xml)
+        textarea = self.xml[self.xml.index('class="o_ts_pill_input"'):]
+        textarea = textarea[:textarea.index("/>" )]
+        self.assertNotIn(
+            "t-att-disabled", textarea,
+            "the composer's textarea is gated by a component signal again; the only "
+            "thing that may disable it is the send in flight",
         )
+
+        # And the copy in the slot a person reads before typing invites it.
+        placeholder = _getter(self.js, "composerPlaceholder")
+        self.assertIn("Continue this conversation", placeholder)
+
+    # -- Send on such a conversation goes to the continuation -------------
+
+    def test_send_continues_a_closed_or_archived_conversation(self):
+        """Criterion 2: Send on such a session is the continuation, not a send.
+
+        A send posted straight to `/turnstone/session/send` for a closed session
+        is refused server-side (`action_send` raises) and for an archived one it
+        is refused by Turnstone's own 404 — either way the user's message comes
+        back as a toast. The dispatch is one branch on one signal, and this is
+        what pins it: `continuesOnSend` true → `sendContinuing`, which calls the
+        continuation route and THEN delivers to the row that route named.
+        """
+        send = _block_body(self.js, "async send()")
+        self.assertIn(
+            "this.continuesOnSend", send,
+            "send() no longer asks whether the conversation has to be carried on",
+        )
+        self.assertIn("this.sendContinuing(", send)
+        self.assertIn("this.deliver(", send)
+        # ...and nothing else: a `rpc("/turnstone/session/send")` in `send()`
+        # itself would bypass the continuation for one of the states.
+        self.assertNotIn("/turnstone/session/send", send)
+
+        continuing = _block_body(self.js, "async sendContinuing(")
+        self.assertIn(
+            "/turnstone/session/continue", continuing,
+            "the continuation path does not call the continuation route",
+        )
+        self.assertIn(
+            "continuation.session_id", continuing,
+            "the send is not routed to the row the continuation named, so a revive "
+            "would deliver the message to the old, forgotten session",
+        )
+        self.assertIn(
+            "this.deliver(landedId, body)", continuing,
+            "the typed message is never delivered to the session it was continued "
+            "into",
+        )
+
+    def test_a_live_conversation_takes_the_unchanged_send_path(self):
+        """Criterion 4: guarding on state, asserted as the absence of a change.
+
+        The live send is `deliver()` — the one `rpc("/turnstone/session/send")`,
+        the draft given back on failure, the queued record. Everything this
+        ticket added lives behind `continuesOnSend`, which is false for a live
+        session, so a live conversation reaches the shipped code and nothing
+        else.
+        """
+        deliver = _block_body(self.js, "async deliver(")
+        self.assertIn("/turnstone/session/send", deliver)
+        self.assertNotIn("/turnstone/session/continue", deliver)
+        self.assertEqual(
+            self.js.count('rpc("/turnstone/session/send"'), 1,
+            "the ordinary send is made from more than one place, so the "
+            "continuation guard can be bypassed",
+        )
+        self.assertEqual(
+            self.js.count('rpc("/turnstone/session/continue"'), 1,
+            "the continuation is called from more than one place; #5944 owns the "
+            "single, idempotent trigger",
+        )
+
+    def test_the_continuation_route_calls_the_chooser(self):
+        """The client's route exists, and it only choosing (OTI-5941 does the rest).
+
+        `continue_conversation()` shipped with no route at all, so this ticket
+        had to add one. It must stay a thin caller: the decision, the two paths
+        and the result shape are the chooser's, and a second implementation here
+        would be a second answer to the same question.
+        """
+        routes = _read(CONTROLLERS)
+        self.assertIn('@http.route("/turnstone/session/continue"', routes)
+        block = routes[routes.index('def session_continue('):]
+        block = block[: block.index("@http.route")]
+        self.assertIn("continue_conversation()", block)
+        self.assertIn("check_access", block)
+        # Answers with the row the continuation named, not the row it started on.
+        self.assertIn('continuation["session_id"]', block)

@@ -1046,6 +1046,15 @@ export class TurnstoneChat extends RailMixin(Component) {
         this.maybePoll();
     }
 
+    /**
+     * Send, or carry the conversation on first when it is closed or archived.
+     *
+     * The dispatch is one branch on `continuesOnSend`, which is true only for a
+     * session whose remote was closed or whose transcript is the archive. A
+     * LIVE session's send path is `deliver()` verbatim — the code that shipped
+     * — so nothing about picking a conversation back up can reach the ordinary
+     * conversation (this ticket's rule: guard on state).
+     */
     async send() {
         const body = this.state.draft.trim();
         if (!body || this.state.sending || !this.state.session) {
@@ -1054,6 +1063,111 @@ export class TurnstoneChat extends RailMixin(Component) {
         // Remember which conversation the text belongs to: everything below
         // can find a different session in state.session.
         const sessionId = this.state.session.id;
+        if (this.continuesOnSend) {
+            return this.sendContinuing(sessionId, body);
+        }
+        return this.deliver(sessionId, body);
+    }
+
+    /**
+     * Pick the conversation back up, then send what was typed.
+     *
+     * Two calls, in this order and never the other way round: the continuation
+     * decides WHICH session the message belongs in (the same row when Turnstone
+     * still has the workstream, a brand-new row when the archive had to be
+     * re-seeded), and the send then goes to that row through the ordinary send
+     * route. The alternative — one call that continues and delivers — would put
+     * a message on a path that has not been proven yet, and #5944 owns making
+     * the two atomic and idempotent.
+     *
+     * What it deliberately does NOT do: narrate the continuation. No status
+     * line, no "restoring…", no disclosure of whether the seed was condensed.
+     * Those are #5943's, and inventing a half of them here would give the user
+     * two different accounts of the same event.
+     *
+     * What it does do, because losing the typed message is never acceptable:
+     * a failure anywhere on this path — the RPC, the server's own refusal, or
+     * the honest `impossible` — goes through `failedSend()`, which is the send
+     * failure path that already shipped. It says the server's sentence and puts
+     * the text back in the box.
+     */
+    async sendContinuing(sessionId, body) {
+        this.state.sending = true;
+        this.state.draft = "";
+        this.state.lastSend = null;
+        this.state.lastQueueDrain = null;
+        let res;
+        try {
+            res = await rpc("/turnstone/session/continue", { session_id: sessionId });
+        } catch (error) {
+            // `failedSend` calls `fail()`, which clears `sending` — the same
+            // path an ordinary failed send takes.
+            return this.failedSend(sessionId, body, sendFailureMessage(error));
+        }
+        if (res.error) {
+            return this.failedSend(sessionId, body, res.error);
+        }
+        const continuation = res.continuation || {};
+        // `session_id` is never null on any branch of the chooser (a resume
+        // answers this row, a revive the new one, and `impossible` this row
+        // again), so there is nothing to fall back to but a missing key.
+        const landedId = continuation.session_id || sessionId;
+        // The rail changes shape when a revive made a row, and the header may
+        // belong to a different session, so both come from the server's answer
+        // rather than from a guess.
+        this.state.sessions = res.sessions || this.state.sessions;
+        if (landedId !== sessionId) {
+            // A revive: the user is in a NEW conversation. Navigate the way
+            // opening one does (so "back" returns to the conversation they came
+            // from), but from the payload the route already sent rather than a
+            // second round trip — this is the request that had to say which row
+            // it was.
+            if (this.state.session) {
+                this.navStack.push({
+                    id: this.state.session.id,
+                    name: this.state.session.name,
+                });
+            }
+            this.stopPolling();
+            if (res.session) {
+                this.state.session = res.session;
+            } else {
+                await this.openSession(landedId, { push: true });
+            }
+            this.loadChildren();
+            await this.loadAttachments();
+            this.rememberSession();
+            this.state.phonePane = "conversation";
+        } else if (res.session) {
+            // Same row (a resume, or nothing changed): the fresh payload is the
+            // truth about it, exactly as every other action here replaces the
+            // session with what the server returned.
+            this.state.session = res.session;
+        }
+        if (continuation.path === "impossible") {
+            // Turnstone does not have the workstream and Odoo has no archive to
+            // rebuild it from. Nothing was changed, and the reason is the
+            // server's own sentence. #5943 owns the designed explanation for
+            // this state; the text still comes back rather than being eaten.
+            return this.failedSend(
+                landedId,
+                body,
+                continuation.reason || _t("This conversation cannot be continued.")
+            );
+        }
+        this.maybePoll();
+        return this.deliver(landedId, body);
+    }
+
+    /**
+     * Deliver one message, the way the composer always has.
+     *
+     * Unchanged from the shipped send: `/turnstone/session/send`, the draft given
+     * back on any failure, the queue record only for a send the server said it
+     * queued. Named so the continuation path can call it after choosing the
+     * session, and so the ordinary path is a function whose body did not change.
+     */
+    async deliver(sessionId, body) {
         this.state.sending = true;
         this.state.draft = "";
         this.state.lastSend = null;
@@ -1672,24 +1786,57 @@ export class TurnstoneChat extends RailMixin(Component) {
     }
 
     /**
-     * Whether the composer must not accept a message, and why.
+     * Does this conversation need carrying on before it can take a message?
      *
-     * A closed session already had its own line; this adds the archived one.
-     * The server refuses a send to a forgotten workstream with a `UserError`
-     * (the honest error, kept), but offering a live-looking composer over a
-     * record of a dead conversation is exactly "presenting history as live" —
-     * the person types, presses send, and learns from a toast that the session
-     * they thought they were in does not exist. Saying it up front is the same
-     * fact, told before the mistake instead of after it.
+     * Two states, and they are different questions with the same answer:
+     *
+     * * **`closed`** — the remote workstream was closed. Turnstone may still
+     *   have it (resume, perfect and free) or not (revive from the archive);
+     *   which one applies is decided server-side, not here.
+     * * **an archived transcript** (`archive.available`) — Turnstone answered
+     *   404 for the workstream and what is on screen is Odoo's own copy. The
+     *   only way forward is the archive path.
+     *
+     * The `state === 'closed'` arm used to LOCK the composer with a refusal
+     * ("This conversation is closed — it cannot take a new message"), and the
+     * archived arm did the same. Both were true about the send path they were
+     * written against and both were the wrong answer to the owner's actual
+     * request — pick the conversation back up — so they became a signal to
+     * CONTINUE instead (`design/resurrection-ux.md` §2: typing the reply IS
+     * the continue affordance, so there is no second button).
+     *
+     * Deliberately not `active === false`. Archiving a row is the user's own
+     * tidying of the sidebar (`action_archive`): the remote workstream keeps
+     * running and a message sent to it arrives normally. It never locked the
+     * composer and it does not start now.
      */
-    get composerLocked() {
-        if (this.state.session?.state === "closed") {
-            return _t("This conversation is closed — it cannot take a new message.");
+    get continuesOnSend() {
+        const session = this.state.session;
+        if (!session) {
+            return false;
         }
-        if (this.archivedTranscript) {
-            return _t("This is an archived conversation — Turnstone no longer has this workstream, so it cannot take a new message.");
-        }
-        return null;
+        return session.state === "closed" || !!this.archivedTranscript;
+    }
+
+    /**
+     * What the composer promises, in the words of the thing it will do.
+     *
+     * A live conversation still asks for a task ("Ask the agent to do
+     * something…") — that is what it is for. A closed or archived one is being
+     * picked back up, so the copy says so plainly rather than in the language
+     * of refusal; the one sentence the old lock said is gone everywhere, and
+     * this is its replacement in the only slot a person reads before typing.
+     *
+     * It does not promise HOW the continuation will happen (resume or revive,
+     * condensed or whole). That is the server's decision, it is not known until
+     * Send is pressed, and describing it here would be a promise made on the
+     * client's guess — #5943 owns the disclosure that says what actually
+     * happened.
+     */
+    get composerPlaceholder() {
+        return this.continuesOnSend
+            ? _t("Continue this conversation…")
+            : _t("Ask the agent to do something…");
     }
 
     /** The header glyph: the same initial the rail's row draws for this session. */

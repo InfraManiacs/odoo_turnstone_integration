@@ -776,6 +776,53 @@ class TurnstoneController(http.Controller):
         except (UserError, AccessError) as exc:
             return self._error(exc)
 
+    @http.route("/turnstone/session/continue", type="jsonrpc", auth="user")
+    def session_continue(self, session_id):
+        """Carry a closed or forgotten conversation on, and say where it landed.
+
+        `turnstone.session.continue_conversation()` (#5941) is the decision
+        layer — resume the workstream, revive from the archive, or answer that
+        neither applies — and it had no route. The chat needed one: a closed
+        session's composer used to be locked with a refusal, and the lock was
+        the only thing standing between the user and this behaviour (#5942).
+
+        **This route decides nothing and sends nothing.** It answers with the
+        chooser's own result plus the session payload for the row it names, so
+        a caller can act on it without re-reading the row:
+
+            {"continuation": {path, session_id, condensed, reason, ...},
+             "session":      {...},   # `session_id`, already synced
+             "sessions":     [...]}   # the caller's rail
+
+        `session_id` is the row the caller is now in — the SAME one for a
+        resume, a NEW one for a revive — and it is never null, so the client
+        routes to it without a null check.
+
+        Separate from `/turnstone/session/send` on purpose: this is one
+        question ("can this carry on, and as what?") with an answer a person
+        may need to read, and folding a message into it would make a revive
+        deliver something on a path that has not been proven yet. Whatever
+        sends the first message afterwards is the send path that already
+        exists. #5944 owns making the two atomic and idempotent.
+
+        Access is `_session()` plus `check_access("write")`: this creates
+        remote objects (a fork, or a whole new workstream), so it may not be a
+        way to continue somebody else's conversation. `continue_conversation()`
+        checks ownership again on the recordset itself.
+        """
+        try:
+            session = self._session(session_id)
+            session.check_access("write")
+            continuation = session.continue_conversation()
+            landed = self._session(continuation["session_id"])
+            return {
+                "continuation": continuation,
+                "session": landed._as_dict(),
+                "sessions": self._session_list(include_id=landed.id),
+            }
+        except (UserError, AccessError) as exc:
+            return self._error(exc)
+
     @http.route("/turnstone/session/approve", type="jsonrpc", auth="user")
     def session_approve(self, session_id, approved, feedback=None):
         try:

@@ -1150,6 +1150,25 @@ class TurnstoneSession(models.Model):
                          "to resume."),
             )
             return result
+        if self.remote_gone:
+            # Checked BEFORE the state, because it is a fact about whether the
+            # workstream exists and `state` is only a mirror of what it was
+            # doing. An archived conversation is exactly the case where the two
+            # disagree: `_record_remote_gone(keep_transcript=False)` writes
+            # `state='error'`, so the state test below would call it "already
+            # open" and the caller would send a message to a workstream
+            # Turnstone has deleted — the archive path, the one thing that can
+            # carry that conversation on, would never be reached (OTI-5942).
+            #
+            # Inert for every other state: a live session has `remote_gone`
+            # False by construction (a sync clears it), and a closed one
+            # answered "gone" from here before this moved and still does.
+            result.update(
+                reason="gone",
+                detail=_("Turnstone no longer has this conversation's workstream; "
+                         "it can only be continued from the saved transcript."),
+            )
+            return result
         if self.state != "closed":
             # Already back in use, or open all along. Either way it is usable
             # and needs nothing. No remote call: a caller that repeats itself
@@ -1159,15 +1178,6 @@ class TurnstoneSession(models.Model):
                 method="reused" if self.continuation_path == "resumed" else None,
                 reason="already_open",
                 detail=_("This conversation is already open."),
-            )
-            return result
-        if self.remote_gone:
-            # An earlier probe already learned Turnstone answered 404 for this
-            # workstream, and the local transcript is then the only copy left.
-            result.update(
-                reason="gone",
-                detail=_("Turnstone no longer has this conversation's workstream; "
-                         "it can only be continued from the saved transcript."),
             )
             return result
 

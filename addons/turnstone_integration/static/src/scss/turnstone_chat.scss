@@ -1945,9 +1945,11 @@
         background-color: var(--ts-surface);
     }
 
-    .o_ts_pill_off {
-        opacity: 0.6;
-    }
+    // A dimming rule for the composer pill used to live here: it faded the whole
+    // pill while the composer was LOCKED on a closed or archived conversation.
+    // The lock is gone (OTI-5942), so nothing reads that class any more and a
+    // rule that dims a composer nobody can disable would be a trap for the next
+    // edit. Both the selector and the template's reference to it are gone.
 
     // A FIXED 34px control, not a box sized by what is inside it. This is a
     // `<label>` wrapping an svg, an `<input type=file>` and the label's own
