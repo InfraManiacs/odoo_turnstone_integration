@@ -43,6 +43,130 @@ function sendFailureMessage(error) {
 }
 
 /**
+ * What to tell the user when Stop does not go through.
+ *
+ * Stop's failure used to be the one place the product printed a machine's
+ * answer verbatim: `HTTP 501 … {"owner":"unclaimed","detail":"Route is
+ * declared so the path shape is fixed; unclaimed implements it."}` (measured
+ * in OTI-5947 §3.7), and on a real server `Turnstone returned HTTP <code> for
+ * <path>: <body>`. That is the server's account of a request, not an answer to
+ * the person who pressed Stop — and `web.NotificationWowl` renders exactly one
+ * string with no detail region to fold it behind, so the raw text is kept out
+ * of the toast entirely.
+ *
+ * What stays is the one part a person can usefully repeat — the HTTP status —
+ * and the admission that matters: a request that failed, or whose answer was
+ * lost, says nothing about whether Turnstone acted on it. So the sentence must
+ * not claim the agent stopped; it says it may still be working and what to do.
+ * The full raw text goes to the console instead (`failedStop`).
+ */
+function stopFailureMessage(raw) {
+    const text = typeof raw === "string" ? raw : "";
+    const status = /\bHTTP (\d{3})\b/.exec(text);
+    return status
+        ? _t(
+              "The agent could not be stopped (HTTP %(status)s). It may still be working — try again.",
+              { status: status[1] }
+          )
+        : _t("The agent could not be stopped. It may still be working — try again.");
+}
+
+/**
+ * The most specific text a rejected `rpc()` call can offer, or "".
+ *
+ * A call that never finished does not return a body — it rejects — with a
+ * `ConnectionLostError` (no response at all) or an `RPCError` (a JSON-RPC
+ * error body). Only the second has anything to say, and its `data.debug` is a
+ * full traceback that must never reach a user.
+ */
+function rpcFailureDetail(error) {
+    if (error && error.url) {
+        return "";
+    }
+    return (error && error.data && error.data.message) || (error && error.message) || "";
+}
+
+/**
+ * The states in which a turn can be in flight — THE list, in one place.
+ *
+ * Stop used to hang off one string: `state.session.state === 'thinking'` in
+ * the template. That made the one control a person needs on a runaway agent
+ * vanish in every state that was not exactly that label — a session parked on
+ * an approval, and any state the server grew that `_map_state` had not learned
+ * yet (OTI-5947 §3.6). This set plus `SETTLED_STATES` below is the single
+ * answer; `agentIsWorking` is its only reader.
+ *
+ * It is deliberately a superset of what Odoo's selection can carry today:
+ * `running` currently collapses to `thinking` server-side (`_map_state`), so
+ * listing it here costs nothing and means the day that map learns to say
+ * `running`, the client already draws Stop for it rather than waiting for a
+ * second UI ticket.
+ */
+const WORKING_STATES = new Set(["thinking", "running", "attention", "busy", "working"]);
+
+/**
+ * The states in which no turn can be in flight, whatever else the payload says.
+ *
+ * These outrank every other signal, and the reason is measured rather than
+ * assumed: `activity` is not cleared by every writer. The mock leaves
+ * `"Reading invoice lines"` on a session whose state it has just flipped to
+ * `idle` after a send (`state.send_turn`), and Odoo's own sync only writes
+ * `activity` when a response carries the key (`_detail_vals`). So an `idle`
+ * session holding an activity string left over from its last turn is a real
+ * shape — and a Stop button beside a header reading "Ready" would be the
+ * mirror image of the bug this ticket fixes: an affordance that is not true.
+ * `draft` has no workstream yet, `closed` is terminal, and `error` means the
+ * last turn has already ended (Retry is the action there).
+ */
+const SETTLED_STATES = new Set([
+    "draft",
+    "idle",
+    "error",
+    "closed",
+    "complete",
+    "completed",
+]);
+
+/**
+ * Is the agent working right now? THE predicate — one place, every reader.
+ *
+ * Both Stop buttons (header and composer), the transcript's in-flow working
+ * line and every acknowledgement ask this and nothing else, so the controls and
+ * the words cannot disagree about whether a turn is in flight. It takes the
+ * session rather than reading `this`, so it can be driven directly by a test
+ * (`tests/test_stop_availability.py` extracts and runs this exact function).
+ *
+ * The order is the whole argument:
+ *
+ * 1. **a settled state means nothing is in flight**, whatever else the payload
+ *    carries — see `SETTLED_STATES` for the measured reason;
+ * 2. **a known working state means something is** (`thinking`, `running`,
+ *    `attention` for a turn parked on an approval, and the spellings a future
+ *    server may use);
+ * 3. **anything left is a state this client has not learned**, and there the
+ *    server's own `activity` text ("Reading invoice lines") is the evidence
+ *    that something is happening now. `activity_state` is an opaque hint —
+ *    Odoo's schema declares it as a bare string with no enum (OTI-5947 §1.1) —
+ *    so it may add Stop but never remove it. An unfamiliar state carrying
+ *    neither is treated as settled: a Stop button over nothing is worse than
+ *    none, because it invites a click that cannot do what it says.
+ */
+function agentIsWorking(session) {
+    if (!session) {
+        return false;
+    }
+    const state = String(session.state || "").trim().toLowerCase();
+    if (SETTLED_STATES.has(state)) {
+        return false;
+    }
+    if (WORKING_STATES.has(state)) {
+        return true;
+    }
+    const hint = String(session.activity_state || "").trim().toLowerCase();
+    return Boolean(String(session.activity || "").trim()) || WORKING_STATES.has(hint);
+}
+
+/**
  * Turnstone chat client.
  *
  * Talks only to this module's Odoo controllers, never to Turnstone directly —
@@ -762,6 +886,79 @@ export class TurnstoneChat extends RailMixin(Component) {
     }
 
     /**
+     * Is the agent working right now? THE predicate — one place, every reader.
+     *
+     * Both Stop buttons (header and composer) and the in-flow "working" line
+     * ask this and nothing else, so the controls and the transcript cannot
+     * disagree about whether a turn is in flight.
+     *
+     * The order is the whole argument, and it is the same wherever it is
+     * quoted:
+     *
+     * 1. **a settled state means nothing is in flight**, whatever else the
+     *    payload carries — see `SETTLED_STATES` for the measured reason;
+     * 2. **a known working state means something is** (`thinking`, `running`,
+     *    `attention` for a turn parked on an approval, and the two spellings a
+     *    future server may use);
+     * 3. **anything left is a state this client has not learned**, and there the
+     *    server's own `activity` text ("Reading invoice lines") is the evidence
+     *    that something is happening now. `activity_state` is an opaque hint
+     *    (OTI-5947 §1.1), so it may add Stop but never remove it. An unfamiliar
+     *    state carrying neither is treated as settled: a Stop button over
+     *    nothing is worse than none, because it invites a click that cannot do
+     *    what it says.
+     */
+    get agentIsWorking() {
+        return agentIsWorking(this.state.session);
+    }
+
+    /**
+     * Does the transcript draw its in-flow "working now" line?
+     *
+     * Narrower than `agentIsWorking` on purpose, and the difference is the
+     * approval: a session parked on a pending tool call already has a card in
+     * the thread saying "Waiting for your go-ahead" with the tool and its
+     * arguments. A breathing dot above it saying "Working…" would describe a
+     * turn that is not running — it is waiting for the reader. So the line is
+     * for work that has no surface of its own: `thinking`/`running`, and an
+     * unfamiliar state the server is currently describing.
+     */
+    get showLiveWell() {
+        const s = this.state.session;
+        if (!s || !this.agentIsWorking || this.pendingApproval) {
+            return false;
+        }
+        const state = String(s.state || "").trim().toLowerCase();
+        if (WORKING_STATES.has(state) && state !== "attention") {
+            return true;
+        }
+        // Unfamiliar state: the server's own `activity` is the only evidence
+        // that anything is happening, and it is exactly what the line shows.
+        return Boolean(String(s.activity || "").trim());
+    }
+
+    /**
+     * What the working bar says, in one sentence.
+     *
+     * `activity` first: the server's own words are the only text that says
+     * *what* is happening. With none, the state's own label rather than a
+     * generic "Working…", because the header above the thread uses that label
+     * and two words for one condition is how a person starts wondering whether
+     * they are describing the same thing. An approval-parked session therefore
+     * reads "Waiting for you" in both places, with Stop beside it, instead of
+     * claiming it is working while it is in fact waiting for the reader.
+     */
+    get workingLine() {
+        const s = this.state.session;
+        const activity = String(s?.activity || "").trim();
+        if (activity) {
+            return activity;
+        }
+        const state = String(s?.state || "").trim().toLowerCase();
+        return WORKING_STATES.has(state) ? this.stateLabel(state) : _t("Working…");
+    }
+
+    /**
      * Run an action with its button locked.
      *
      * Every one of these round-trips to Turnstone and can take seconds. A
@@ -1127,17 +1324,101 @@ export class TurnstoneChat extends RailMixin(Component) {
         });
     }
 
+    /**
+     * Stop the turn in flight.
+     *
+     * Reachable from the header AND from the composer while `agentIsWorking`
+     * is true. Two buttons, one action: `withBusy` is what makes it impossible
+     * to fire twice — it takes the lock synchronously before the first `await`,
+     * so a second click (on either button, or from the keyboard) returns before
+     * a second request is built. The buttons also disable themselves from the
+     * same `state.busy`, which is what the person sees; the lock is what holds.
+     */
     async cancelGeneration() {
+        if (!this.state.session) {
+            return;
+        }
+        // The answer replaces `state.session`, so hold on to the conversation
+        // this click was about: an acknowledgement must describe the session
+        // that was stopped, not whichever one happens to be open when it lands.
+        const sessionId = this.state.session.id;
         await this.withBusy("stop", async () => {
-            const res = await rpc("/turnstone/session/cancel", {
-                session_id: this.state.session.id,
-            });
-            if (res.error) {
-                return this.fail(res.error);
+            let res;
+            try {
+                res = await rpc("/turnstone/session/cancel", { session_id: sessionId });
+            } catch (error) {
+                // The call never completed: no `res.error` exists on this path.
+                return this.failedStop(stopFailureMessage(rpcFailureDetail(error)), error);
             }
-            this.state.session = res.session;
-            this.stopPolling();
+            if (res.error) {
+                return this.failedStop(stopFailureMessage(res.error), res.error);
+            }
+            // The round trip takes time and the rail is live: by the time this
+            // lands the person may have opened another conversation. Writing the
+            // answer into `state.session` regardless would replace the session
+            // they are now reading with the one they stopped — so the assignment,
+            // and the poll that follows it, only happen while this click's
+            // conversation is still the open one. The acknowledgement names the
+            // answered session either way, so it cannot describe the wrong one.
+            const stillOpen = Boolean(this.state.session) && this.state.session.id === sessionId;
+            if (stillOpen) {
+                this.state.session = res.session;
+            }
+            this.acknowledgeStop(res.session);
+            if (stillOpen) {
+                // Keep watching. A cancel can be answered before the turn has
+                // actually unwound (the mock's 501 used to make this moot), and
+                // `stopPolling()` here left the pane frozen on a "working" screen
+                // until the user happened to click something else.
+                this.maybePoll();
+            }
         });
+    }
+
+    /**
+     * Say what actually happened, from the answer rather than from the click.
+     *
+     * A cancel is a request: the server may have finished the turn, may be
+     * still unwinding it, or may have declined. Reading the predicate off the
+     * session that came back is the only honest source, and it is the same
+     * predicate the buttons read — so the toast and the controls cannot
+     * contradict each other. It is asked about the ANSWERED session rather than
+     * `this.state.session`, because the person may have opened another
+     * conversation during the round trip.
+     */
+    acknowledgeStop(answered) {
+        this.notification.add(
+            agentIsWorking(answered)
+                ? _t(
+                      "Stop sent. The agent is still winding down — Stop stays available until the turn ends."
+                  )
+                : _t("Stopped. The agent is no longer working on that turn."),
+            { title: _t("Turnstone"), type: "info" }
+        );
+    }
+
+    /**
+     * Stop did not go through: say so like a person would, and keep watching.
+     *
+     * Two departures from `fail()`, both deliberate. **The sentence is ours,
+     * not the server's** — see `stopFailureMessage`; the whole raw text goes to
+     * the console instead, which is where somebody debugging the connection
+     * will look. And **the poll loop keeps running**: a stop that failed leaves
+     * an agent working, and `fail()` stops polling, which is exactly how the
+     * user ends up staring at a stale view of a run they were trying to kill.
+     */
+    failedStop(message, detail) {
+        if (detail) {
+            console.warn("Turnstone: could not stop the agent.", detail);
+        }
+        // Sticky: this is the failure of an action taken on a running agent,
+        // and a four-second toast that scrolls away is how it gets missed.
+        this.notification.add(message, {
+            type: "danger",
+            title: _t("Turnstone"),
+            sticky: true,
+        });
+        this.maybePoll();
     }
 
     /**
@@ -1620,9 +1901,18 @@ export class TurnstoneChat extends RailMixin(Component) {
      * before the send) and the end of a wait this browser watched
      * (`lastQueueDrain`, after it). They replace the hints rather than stacking
      * under them: the slot is where someone looks after typing, and three lines
-     * of small print there is a wall.
+     * of small print there is a wall. Stop's own acknowledgement (OTI-5949) is
+     * the fourth, and it outranks all of them: it answers a click that just
+     * happened, and `state.busy` carries it for the half-second it is true, so
+     * the queue's sentence is back before anyone could read both.
      */
     get composerNote() {
+        // An acknowledgement at the point of the click, from the same state the
+        // button spins on: the person who pressed Stop reads the answer under
+        // the control they pressed, not in a corner of the screen.
+        if (this.state.busy === "stop") {
+            return _t("Stopping — cancelling the turn now.");
+        }
         const drain = this.drainNote;
         if (drain) {
             return drain;
@@ -1855,6 +2145,12 @@ export class TurnstoneChat extends RailMixin(Component) {
             draft: _t("Not started"),
             idle: _t("Ready"),
             thinking: _t("Working…"),
+            // Present for completeness rather than for today: `_map_state`
+            // currently folds `running` into `thinking`, so the header only
+            // shows this the day that map learns the distinction. Without it,
+            // a `running` session would print its own raw state word in the
+            // header — which is how "running" ends up on screen as "running".
+            running: _t("Running a tool…"),
             attention: _t("Waiting for you"),
             error: _t("Error"),
             closed: _t("Closed"),

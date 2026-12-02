@@ -1945,6 +1945,90 @@
         background-color: var(--ts-surface);
     }
 
+    // The working bar, immediately above the pill (OTI-5949).
+    //
+    // It answers two questions in the one place a hand already is while reading
+    // or typing: is the agent still going, and how do I stop it. The header
+    // keeps its Stop too — a wide screen has room and a shortcut is not a cost
+    // — but the header is a row of glyphs at the top of the pane, and the thing
+    // a person reaches for mid-run should not be the smallest target furthest
+    // from what they are reading.
+    //
+    // Same measure and centring as the pill, so it reads as part of the
+    // composer rather than as a banner over the conversation. The dot is the
+    // transcript's own live dot (same token, same breath, and the same
+    // `prefers-reduced-motion` opt-out at the foot of the file): one motion in
+    // the product, one meaning.
+    .o_ts_working {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        max-width: 700px;
+        margin: 0 auto 6px;
+        padding: 4px 6px 4px 10px;
+        border: 1px solid var(--ts-rule);
+        border-radius: 999px;
+        background-color: var(--ts-surface);
+        color: var(--ts-prose-dim);
+        font-size: 12.5px;
+        line-height: 1.4;
+    }
+
+    .o_ts_working_dot {
+        flex: none;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background-color: var(--ts-green);
+        animation: o_ts_breath 2.2s ease-in-out infinite;
+    }
+
+    // The server's own words, so a long activity string ellipsises instead of
+    // pushing Stop off the edge of the bar.
+    .o_ts_working_text {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+    }
+
+    .o_ts_working_stop {
+        display: flex;
+        flex: none;
+        gap: 5px;
+        align-items: center;
+        padding: 4px 12px;
+        border: 1px solid var(--ts-rule-dash);
+        border-radius: 999px;
+        background: transparent;
+        color: var(--ts-prose);
+        font: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+
+        &:hover:not(:disabled) {
+            background-color: var(--ts-surface-2);
+        }
+
+        // Disabled while the request is in flight, which is the visible half
+        // of "cannot be fired twice" — `withBusy` is the half that holds.
+        &:disabled {
+            opacity: 0.55;
+            cursor: default;
+        }
+
+        svg {
+            width: 12px;
+            height: 12px;
+        }
+
+        i {
+            font-size: 11px;
+        }
+    }
+
     .o_ts_pill_off {
         opacity: 0.6;
     }
@@ -2412,6 +2496,7 @@
 
 @media (prefers-reduced-motion: reduce) {
     .o_turnstone_chat .o_ts_apv_dot,
+    .o_turnstone_chat .o_ts_working_dot,
     .o_turnstone_chat .o_ts_think_live .o_ts_think_dot {
         animation: none;
         opacity: 1;
@@ -2498,6 +2583,19 @@
         // same rule on both and never hides the composer behind a home bar.
         .o_ts_composer {
             padding: 8px 0 calc(8px + env(safe-area-inset-bottom));
+        }
+
+        // Full-bleed with the pill's squared-off edges below it, for the same
+        // reason the pill is: a rounded bar at the screen edge reads as a card
+        // that got cut off, and a phone is where the stop matters most — the
+        // header's 34px row is the furthest thing from the thumb.
+        .o_ts_working {
+            max-width: 100%;
+            margin: 0 0 4px;
+            border-right: none;
+            border-left: none;
+            border-radius: 0;
+            padding: 6px 12px 6px 14px;
         }
 
         .o_ts_pill {

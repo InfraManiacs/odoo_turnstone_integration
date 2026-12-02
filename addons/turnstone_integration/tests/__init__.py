@@ -35,6 +35,7 @@ from . import test_session_resume
 from . import test_session_revive
 from . import test_session_title
 from . import test_session_visibility
+from . import test_stop_availability
 from . import test_transcript_fetch_limit
 from . import test_trigger_chatter
 from . import test_trigger_record

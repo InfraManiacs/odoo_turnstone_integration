@@ -653,13 +653,22 @@
                         </div>
                     </div>
                     <div class="o_ts_head_acts">
-                        <button t-if="state.session.state === 'thinking'"
+                        <!-- Stop is drawn from `agentIsWorking`, never from a
+                             state string. It used to be `t-if="state.session.state
+                             === 'thinking'"`, which hid the one control a person
+                             needs on a runaway agent in every other working state
+                             — a session parked on an approval, or any state the
+                             server reports that Odoo's map has not learned yet
+                             (OTI-5947 §3.6). The composer has a second Stop from
+                             the same predicate; see `o_ts_working` below for why
+                             it lives there too. -->
+                        <button t-if="this.agentIsWorking"
                                 class="o_ts_head_act o_ts_head_act_text"
                                 t-att-disabled="state.busy"
                                 t-on-click="() => this.cancelGeneration()"
-                                title="Stop the turn in flight">
+                                title="Stop this turn">
                             <i t-if="state.busy === 'stop'" class="fa fa-circle-o-notch fa-spin"/>
-                            Stop
+                            <t t-out="state.busy === 'stop' ? 'Stopping…' : 'Stop'"/>
                         </button>
                         <button t-if="state.session.state === 'idle'"
                                 class="o_ts_head_act"
@@ -803,14 +812,19 @@
                             </div>
                         </t>
 
-                        <!-- Working, now. Same well as a folded run so the eye
-                             reads it as more of the same machinery — but with
-                             no disclosure, because there is nothing stored
-                             inside it to reveal yet. `activity` is the
-                             server's own description of what the agent is
-                             doing; with none, it says only that it is
-                             working. -->
-                        <div t-if="state.session.state === 'thinking'" class="o_ts_think o_ts_think_live">
+                        <!-- Working, now. The same well as a folded run so the
+                             eye reads it as more of the same machinery — but
+                             with no disclosure, because there is nothing stored
+                             inside it to reveal yet. `activity` is the server's
+                             own description of what the agent is doing; with
+                             none, it says only that it is working.
+
+                             Keyed to `showLiveWell` rather than to one state
+                             string: the transcript's working line and the Stop
+                             button then agree, and the approval case is left to
+                             the card below it, which already says what is being
+                             waited on. -->
+                        <div t-if="this.showLiveWell" class="o_ts_think o_ts_think_live">
                             <div class="o_ts_think_sum o_ts_think_sum_static">
                                 <span class="o_ts_think_dot" aria-hidden="true"/>
                                 <span class="o_ts_think_sum_text">
@@ -1034,6 +1048,43 @@
                 </t>
 
                 <footer class="o_ts_composer">
+                    <!-- The working bar: what the agent is doing, and the
+                         control that stops it, immediately above the input.
+
+                         WHY HERE, and not only in the header. The header's
+                         actions are a row of small controls competing with
+                         Retry, Rewind and Close, and reaching them means aiming
+                         at a 34px target at the top of a pane that is read from
+                         the bottom. The composer footer is `flex: 0 0 auto` —
+                         it never scrolls away with the thread — and it is where
+                         the hand already is while reading and typing. So the
+                         stop that a person reaches for mid-run is under the
+                         text they are reading, beside the input they were about
+                         to use, and it is a labelled control rather than a
+                         glyph in a row of glyphs.
+
+                         Drawn from `agentIsWorking` — ONE predicate, the same
+                         one the header, the transcript's live line and the
+                         acknowledgement toast read. While `state.busy` is
+                         `stop` it disables and says "Stopping…", which is the
+                         immediate acknowledgement; `withBusy` is what actually
+                         guarantees it cannot fire twice. -->
+                    <div t-if="this.agentIsWorking" class="o_ts_working">
+                        <span class="o_ts_working_dot" aria-hidden="true"/>
+                        <span class="o_ts_working_text" t-out="this.workingLine"/>
+                        <button type="button" class="o_ts_working_stop"
+                                t-att-disabled="state.busy"
+                                t-on-click="() => this.cancelGeneration()"
+                                title="Stop this turn">
+                            <i t-if="state.busy === 'stop'"
+                               class="fa fa-circle-o-notch fa-spin" aria-hidden="true"/>
+                            <svg t-else="" viewBox="0 0 24 24" aria-hidden="true">
+                                <rect x="7" y="7" width="10" height="10" rx="1.5"
+                                      fill="currentColor"/>
+                            </svg>
+                            <t t-out="state.busy === 'stop' ? 'Stopping…' : 'Stop'"/>
+                        </button>
+                    </div>
                     <div class="o_ts_pill"
                          t-att-class="{ 'o_ts_pill_off': this.composerLocked }">
                         <label t-if="state.session.supports_attachments"
