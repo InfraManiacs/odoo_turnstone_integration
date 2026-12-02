@@ -53,7 +53,10 @@ OTI-5736 adds the transcript, OTI-5738 appends turns and moves the counters):
     tokens, tool_calls   counters mirrored into the session header
     context_ratio        float 0..1
     activity, activity_state  short human strings for Live Activity
-    pending_approval_details  list of approval payloads (empty unless forced)
+    pending_approval_details  list of approval payloads (empty unless forced, or
+                         unless a test seeded one). `resolve_approval` removes
+                         the cycle a decision named; nothing else writes it
+                         except a seed/`force_approval`
     attachments          list of attachment dicts
     closed               bool, mirrors state == "closed"
     meta                 free-form dict; later tickets stash test-only knobs
@@ -192,6 +195,18 @@ REQUEST_LOG_LIMIT = 500
 # the request log: a suite that runs for an hour must not grow this without
 # limit, and the newest entries are the ones a failing test asks about.
 EXPIRED_LOG_LIMIT = 200
+
+
+class StaleApproval(Exception):
+    """An approval was sent for a cycle that is no longer pending.
+
+    The real server answers this with HTTP 409 and a message naming a *stale
+    cycle_id* — `turnstone_client.approve` looks for exactly that wording and
+    reports the click as an ``already_resolved`` no-op instead of an error, so
+    the mock raises this and the handler maps it to the same 409. Returning a
+    200-with-nothing-done instead would leave the client's no-op path untested
+    and make a double click look like a decision that counted.
+    """
 
 
 class _Unset:
@@ -349,6 +364,31 @@ DEFAULT_REPLY = (
 def estimate_tokens(text):
     """A deterministic token estimate for one side of a turn. Never 0."""
     return max(1, (len(text) + 3) // 4)
+
+
+def _find_cycle(pending, cycle_id=None, call_id=None):
+    """Index of the pending envelope a caller named, or None.
+
+    `cycle_id` is the envelope's own id; `call_id` may appear on the envelope or
+    on one of its `items[]` (a call is inside a cycle, so naming it identifies
+    the cycle — that is what `ApproveRequest.call_id` is for). Both are matched
+    as strings, because the ids are opaque and a caller that sends a number for
+    an id the server spelled as text should get "stale", not "int has no
+    attribute get".
+    """
+    for position, envelope in enumerate(pending):
+        if not isinstance(envelope, dict):
+            continue
+        if cycle_id and str(envelope.get("cycle_id")) == str(cycle_id):
+            return position
+        if call_id:
+            wanted = str(call_id)
+            if str(envelope.get("call_id")) == wanted:
+                return position
+            for item in envelope.get("items") or []:
+                if isinstance(item, dict) and str(item.get("call_id")) == wanted:
+                    return position
+    return None
 
 
 # One forced approval cycle, shaped like the real `PendingApprovalDetail` from
@@ -1228,9 +1268,11 @@ class MockState:
     def clear_approval(self, ws_id):
         """Drop any pending approval and return the session to `idle`.
 
-        The other half of `force_approval`: a test that has resolved an approval
-        needs the state to go back, and no endpoint here does that yet
-        (`POST .../approve` is still an unclaimed stub).
+        The unconditional half of `resolve_approval`: no decision is recorded and
+        nothing is validated, which is what a fixture wants ("put this session
+        back to idle") and what `POST .../approve` must NOT do, since it has a
+        body saying which way a person decided. Kept separate so a test can reset
+        a session without pretending somebody approved something.
         """
         with self.lock:
             record = self.workstreams.get(ws_id)
@@ -1243,6 +1285,114 @@ class MockState:
             record["updated_at"] = time.time()
             self.workstreams[ws_id] = record
             return copy.deepcopy(record)
+
+    def resolve_approval(self, ws_id, approved, feedback=None, cycle_id=None,
+                         call_id=None):
+        """Resolve one pending approval cycle, as `POST .../approve` does.
+
+        Approve and deny are the same operation here, because they are the same
+        operation on a real server: a decision is recorded and the cycle stops
+        being pending. What differs is only which way the agent was told to go,
+        and the mock has no agent to tell — so the decision is echoed back and
+        the *state* change is identical. Reproducing a difference in state
+        between approve and deny would be inventing behaviour.
+
+        The write is one locked operation (transcript untouched, counters
+        untouched, `tool_calls` deliberately not moved — no tool ran) for the
+        same reason `send_turn` is: a chat polling detail mid-resolution must
+        see the session either waiting for a person or finished with that
+        question, never a cleared approval list reported alongside `attention`.
+
+        Which cycle:
+
+        * `cycle_id` or `call_id` given -> that exact cycle, or `StaleApproval`
+          when it is not pending (the 409 "stale cycle_id" a second click on
+          an old prompt gets);
+        * neither given -> the first pending cycle, which is what
+          `turnstone_session.action_approve` relies on (it always sends the
+          cycle id it recorded, but a hand-rolled curl may not);
+        * nothing pending -> `resolved: False` and no change, which the handler
+          answers as 200 `{"status": "ok", "cycle_id": null}` exactly as
+          `ApproveResponse` documents ("or null when none was pending").
+
+        Returns a dict rather than a record: a handler needs the cycle that was
+        resolved and whether there was one, and the record only to answer the
+        post-resolution state.
+        """
+        if not isinstance(approved, bool):
+            raise ValueError("approved must be true or false")
+        with self.lock:
+            record = self.workstreams.get(ws_id)
+            if record is None:
+                raise KeyError("no such workstream: %s" % ws_id)
+            record = copy.deepcopy(record)
+            pending = list(record.get("pending_approval_details") or [])
+
+            if cycle_id or call_id:
+                match = _find_cycle(pending, cycle_id=cycle_id, call_id=call_id)
+                if match is None:
+                    raise StaleApproval(
+                        "stale cycle_id: %s is not pending on %s"
+                        % (cycle_id or call_id, ws_id)
+                    )
+            elif pending:
+                # The first live cycle: the addon resolves one prompt per click
+                # (`action_approve` sends pending[0]'s cycle_id), so a caller
+                # that names nothing means that one.
+                match = 0
+            else:
+                # Nothing to resolve. Not an error: the caller's decision may
+                # simply have landed a moment before this request (two chats on
+                # one session), and the honest answer is "no cycle was pending
+                # when you clicked", which is `ApproveResponse`'s null.
+                return {
+                    "resolved": False,
+                    "cycle_id": None,
+                    "ws_id": ws_id,
+                    "record": copy.deepcopy(record),
+                }
+
+            envelope = pending[match]
+            resolved_cycle = envelope.get("cycle_id")
+            record["pending_approval_details"] = pending[:match] + pending[match + 1:]
+            if not record["pending_approval_details"]:
+                # attention -> idle is the whole visible effect of a decision: the
+                # prompt is gone and nothing is running. `thinking` would be the
+                # mock claiming a resumed turn it will never run, and it is not
+                # hypothetical — `scripts/dev-seed.py` seeds ws-dev-3 as
+                # `thinking` with a pending cycle (a coordinator whose children
+                # are still out), so a rule that only moved `attention` left the
+                # dev fixture reading "Waiting for approval" on a session with
+                # nothing left to approve.
+                #
+                # Gated on nothing being LEFT: a session with two cycles that
+                # resolved one is still waiting for a person, and reporting it
+                # idle would take the second prompt off a screen that should
+                # still be showing it. The addon maps a non-empty pending list
+                # to attention anyway, so an idle state there would be the same
+                # contradiction `send_turn` avoids.
+                #
+                # `error` and `closed` are left alone: neither becomes idle just
+                # because a question about a tool call was answered.
+                if record["state"] not in ("error", "closed"):
+                    record["state"] = "idle"
+                # The activity strings are what the rail renders under the name.
+                # Leaving "Waiting for approval" on an idle session is the exact
+                # contradiction `send_turn` avoids by clearing them on a reply.
+                record["activity"] = ""
+                record["activity_state"] = ""
+            record["updated_at"] = time.time()
+            self.workstreams[ws_id] = record
+            return {
+                "resolved": True,
+                "cycle_id": resolved_cycle,
+                "ws_id": ws_id,
+                # Echoed so a handler can answer what was decided without
+                # re-reading the request body it already validated.
+                "approved": approved,
+                "feedback": feedback,
+                "record": copy.deepcopy(record),
+            }
 
     # -- catalogue ---------------------------------------------------------
 

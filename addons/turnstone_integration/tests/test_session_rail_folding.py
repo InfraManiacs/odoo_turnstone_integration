@@ -288,8 +288,10 @@ function row(slot, extra) {
 /**
  * A rail with the given number of rows in each section.
  *
- * Recents rows are the ones in the ring: `railSectionOf` checks the ring
- * first, so a row can only be a Recents row by being in it.
+ * Recents rows are the ones in the ring, and nothing else: since OTI-5955 a row
+ * in the ring reaches Recents only if it is not pinned, favourited or filed
+ * into a group, so the rows this function mints for `recents` carry no other
+ * claim. `recentAnd` below is what a case uses when it wants both.
  */
 function fixture({ recents = 0, pinned = 0, favourites = 0, group7 = 0, group9 = 0, rest = 0 } = {}) {
     const sessions = [];
@@ -533,7 +535,111 @@ test("railVisibleGroups drops an empty section even if one is handed to it", () 
     );
 });
 
-// -- 5. the default state, per section -------------------------------------
+// -- 5. the precedence: an explicit filing beats an implicit record ---------
+//
+// OTI-5955. `railSectionOf` used to check Recents first, and `railRecents`
+// puts the currently-open session at the head of the ring — so filing a chat
+// into a group left it in Recents, opening it to check moved it to the *top*
+// of Recents, and the group drew no header at all (an empty section is not
+// rendered). The owner reported exactly that: the groups were made and never
+// showed up with the chats in them.
+//
+// Order: pinned, favourite, group:<id>, recents, rest.
+
+/** The one section a row is drawn in — the classification, not a copy of it. */
+function sectionOfRow(component, id) {
+    const holders = component.railVisibleGroups.filter((group) =>
+        group.rows.some((candidate) => candidate.id === id)
+    );
+    assert.equal(
+        holders.length,
+        1,
+        `row ${id} is drawn in ${holders.length} sections (${holders.map((g) => g.key).join(", ") || "none"})` +
+            " — a session is in exactly one section"
+    );
+    return holders[0].key;
+}
+
+/**
+ * A component holding one row that is recent *and* carries `extra`.
+ *
+ * `session` is that row, so it is first in `railRecents` — the case the bug was
+ * made of: open a filed conversation to check it and Recents claims it at the
+ * strongest possible position.
+ */
+function recentAnd(extra) {
+    const subject = row(`both:${JSON.stringify(extra)}`, extra);
+    const control = row("both:control");
+    const component = mount({
+        sessions: [subject, control],
+        ring: [subject.id, control.id],
+        groups: GROUPS,
+        session: { id: subject.id },
+    });
+    assert.ok(
+        component.railRecents.includes(subject.id),
+        "the subject is not recent — this case is not exercising the precedence"
+    );
+    assert.equal(component.railRecents[0], subject.id, "the open session is not first in Recents");
+    return { component, subject, control };
+}
+
+test("recent + group: the conversation shows under its group, not under Recents", () => {
+    // The owner's path: file a chat into `Patch window`, then open it to look.
+    // The group section must exist and hold it.
+    const { component, subject } = recentAnd({ group_id: 7 });
+
+    assert.equal(sectionOfRow(component, subject.id), "group:7", "a filed chat stayed in Recents");
+    assert.ok(
+        component.railVisibleGroups.some((group) => group.key === "group:7"),
+        "the group drew no header at all — the filed chat is nowhere the reader filed it"
+    );
+
+    // And on the next poll, which is when a reader comes back to it.
+    poll(component, { sessions: component.state.sessions.slice() });
+    assert.equal(sectionOfRow(component, subject.id), "group:7", "the group lost it on the poll");
+});
+
+test("recent + favourite: the conversation shows under Favourites", () => {
+    const { component, subject } = recentAnd({ favourite: true });
+    assert.equal(sectionOfRow(component, subject.id), "favourites", "a recent favourite is in Recents");
+});
+
+test("recent + pinned: the conversation shows under Pinned", () => {
+    const { component, subject } = recentAnd({ pinned: true });
+    assert.equal(sectionOfRow(component, subject.id), "pinned", "a recent pin is in Recents");
+});
+
+test("recent only: the conversation shows under Recents", () => {
+    // The control. Without it the three cases above would also pass on a rail
+    // that simply never drew Recents.
+    const { component, control } = recentAnd({ group_id: 7 });
+    assert.equal(sectionOfRow(component, control.id), "recents", "an unfiled recent left Recents");
+    assert.ok(component.railVisibleGroups.some((group) => group.key === "recents"));
+});
+
+test("every overlap resolves highest claim first: pinned > favourite > group > recents", () => {
+    // The order stated in the code, as the answer it gives for each overlap. A
+    // reorder that only lifted group above Recents would fail one of these.
+    const expectations = [
+        [{ pinned: true, favourite: true, group_id: 9 }, "pinned"],
+        [{ pinned: true, group_id: 9 }, "pinned"],
+        [{ favourite: true, group_id: 9 }, "favourites"],
+        [{ favourite: true, pinned: true }, "pinned"],
+        [{ group_id: 9 }, "group:9"],
+        [{}, "recents"],
+    ];
+    for (const [extra, key] of expectations) {
+        const { component, subject } = recentAnd(extra);
+        assert.equal(
+            sectionOfRow(component, subject.id),
+            key,
+            `a recent conversation carrying ${JSON.stringify(extra)} should be in \`${key}\``
+        );
+    }
+});
+
+// -- 6. the default state, per section -------------------------------------
 
 test("a section over four rows starts folded, four or fewer starts open", () => {
     const over = mount(fixture({ recents: 8, group7: 5, rest: 0 }));

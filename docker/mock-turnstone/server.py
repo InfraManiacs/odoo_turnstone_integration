@@ -1029,6 +1029,141 @@ def handle_session_rewind(ctx):
 
 
 # ---------------------------------------------------------------------------
+# handlers: approval resolution (OTI-5934)
+# ---------------------------------------------------------------------------
+
+def _approval_bool(body, name, default=None):
+    """A required/optional boolean request field.
+
+    `isinstance(x, bool)` rather than truthiness: `"approved": "false"` is a
+    string, and a mock that read it as True would record the opposite of what
+    was sent. The real schema types this field `boolean`, and FastAPI answers
+    422/400 for a string, so refusing here is the faithful behaviour rather
+    than a strictness the mock invented.
+    """
+    value = body.get(name, default)
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise bad_request("%s must be true or false" % name, **{name: value})
+    return value
+
+
+def handle_approve(ctx):
+    """POST .../workstreams/{ws_id}/approve — resolve the pending tool approval.
+
+    The real endpoint (1.8.3 `CoordinatorApproveRequest` on the console,
+    `ApproveRequest` on the route proxy — the same five fields) takes
+    `approved` (required), `feedback`, `always`, `cycle_id` and `call_id`, and
+    answers `ApproveResponse`: `{"status": "ok", "cycle_id": <str|null>}`. That
+    is the whole published response; there is no per-item body to reproduce.
+
+    Why this exists at all (OTI-5934): it was a 501 stub, so every approval run
+    stopped at "the click reached the server". The chat could not be shown to
+    clear a prompt, and the addon's `already_resolved` handling could not be
+    exercised at all, because a mock that never resolves anything never has a
+    second click land on a stale cycle.
+
+    What a decision does to the record is `state.resolve_approval`'s contract:
+    the named cycle leaves `pending_approval_details`, `attention` goes to
+    `idle`, and the activity strings stop saying "waiting for approval".
+    Approve and deny are the same state change — the difference is only what
+    the agent is told, and this server has no agent to tell. Inventing a
+    difference (e.g. leaving a denied session in `attention`) would make the
+    mock disagree with the only thing a client can observe.
+
+    Statuses, from the spec's own list for this path:
+
+    * **200** a cycle was resolved (`cycle_id` echoed).
+    * **200, `cycle_id: null`** nothing was pending. `ApproveResponse`
+      documents the null for exactly this, so it is not an error.
+    * **409** the named cycle is not pending — the real server's "stale
+      cycle_id". `TurnstoneClient.approve` turns that into
+      `{"already_resolved": True}` rather than raising, so a double click in
+      the chat is a no-op; the mock has to answer 409 with that wording or
+      that path can never be tested.
+    * **400** `approved` missing or not a boolean, or `feedback`/`cycle_id` of
+      the wrong type.
+    * **404** unknown ws_id, or the wrong surface for its kind (both decided in
+      `resolve_session`).
+
+    `always` is accepted and only recorded in the response's request log: it
+    adds the tool to an execution principal's auto-approve set, and this server
+    has no principals and no tool execution, so granting it would be a promise
+    it cannot keep. It is validated as a boolean all the same, so a caller that
+    sends nonsense is told.
+    """
+    record = ctx.resolve_session()
+    body = ctx.json_body()
+    if not isinstance(body, dict):
+        raise bad_request("approve body must be a JSON object")
+
+    approved = _approval_bool(body, "approved")
+    if approved is None:
+        raise bad_request(
+            "approved is required and must be true or false",
+            detail='{"approved": true} approves, {"approved": false} denies',
+        )
+    always = _approval_bool(body, "always", default=False)
+    feedback = body.get("feedback")
+    if feedback is not None and not isinstance(feedback, str):
+        raise bad_request("feedback must be a string", feedback=feedback)
+    cycle_id = body.get("cycle_id")
+    if cycle_id is not None and not isinstance(cycle_id, (str, int)):
+        raise bad_request("cycle_id must be a string", cycle_id=cycle_id)
+    call_id = body.get("call_id")
+    if call_id is not None and not isinstance(call_id, (str, int)):
+        raise bad_request("call_id must be a string", call_id=call_id)
+
+    if record.get("closed") or record.get("state") == "closed":
+        # A closed workstream has no live cycle to resolve. 409 is the status
+        # the spec declares here (it is the one it uses for a decision that
+        # does not apply to the session as it stands), and it keeps the "not
+        # found" 404 meaning "this ws_id is not mine to serve".
+        raise conflict(
+            "workstream is closed",
+            ws_id=record["id"],
+            detail="a closed session has no pending approval to resolve",
+        )
+
+    try:
+        result = ctx.store.resolve_approval(
+            record["id"], bool(approved),
+            feedback=feedback, cycle_id=cycle_id, call_id=call_id,
+        )
+    except state.StaleApproval as exc:
+        # The real server's wording, because the client keys on it: see
+        # `TurnstoneClient.approve`, which reports this as already_resolved.
+        raise conflict(str(exc), ws_id=record["id"], approved=approved,
+                       cycle_id=cycle_id, call_id=call_id) from exc
+    except KeyError as exc:  # deleted between resolve_session and the write
+        raise not_found("workstream not found", ws_id=record["id"]) from exc
+
+    payload = {
+        # ApproveResponse's required key, and its documented null for "none was
+        # pending". Echoing the resolved cycle is what lets a caller match the
+        # answer to the prompt it clicked without a second read.
+        "status": "ok",
+        "cycle_id": result["cycle_id"],
+        "ws_id": record["id"],
+        # Additive extras on a body nothing parses strictly: an assertion can
+        # then say "that cycle resolved, the session is idle, nothing is left
+        # pending" without a follow-up detail call — the same reason `send`
+        # returns its turns and counters.
+        "approved": approved,
+        "always": bool(always),
+        "resolved": result["resolved"],
+        "state": result["record"]["state"],
+        "pending_approval_details": result["record"]["pending_approval_details"],
+    }
+    if feedback is not None:
+        # Echoed only when sent, so an assertion can tell "no feedback" from
+        # "feedback that happened to match the default".
+        payload["feedback"] = feedback
+    return 200, payload
+
+
+# ---------------------------------------------------------------------------
 # handlers: prompt submission (OTI-5738)
 #
 # One handler for both surfaces, because the console's `CoordinatorSendRequest`
@@ -1508,8 +1643,9 @@ ROUTES = [
                    reserved("", "cancel a queued message"), owner="",
                    note="client has the method; no ticket claims it yet"),
     *both_surfaces("POST", "/v1/api/workstreams/{ws_id}/approve",
-                   reserved("", "approval resolution"), owner="",
-                   note="needed by approval-path tests; no ticket claims it yet"),
+                   handle_approve,
+                   note="resolves the pending cycle: approve and deny both clear "
+                        "pending_approval_details and take attention to idle"),
     *both_surfaces("POST", "/v1/api/workstreams/{ws_id}/cancel",
                    reserved("", "cancel the running turn"), owner=""),
     *both_surfaces("POST", "/v1/api/workstreams/{ws_id}/retry",
