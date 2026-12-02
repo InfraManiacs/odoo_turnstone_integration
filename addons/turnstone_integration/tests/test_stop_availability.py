@@ -364,7 +364,10 @@ class TestStopAvailability(TransactionCase):
         self.assertIn(".activity", line)
         self.assertIn("this.stateLabel(state)", line)
         # ...and the label it borrows knows what `running` and `attention` are.
-        labels = _block_at(self.js, "stateLabel(state)")
+        # `stateLabel(state) {` — with the brace — so the search anchors on the
+        # method's own definition rather than on `this.stateLabel(state)` inside
+        # `workingLine` above it.
+        labels = _block_at(self.js, "stateLabel(state) {")
         self.assertIn("attention: _t(\"Waiting for you\")", labels)
         self.assertIn("running:", labels)
 
