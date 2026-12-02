@@ -581,14 +581,16 @@ class _ServerError:
 class _ChooserFixture(TurnstoneTransactionCase):
     """A closed conversation, plus the arranging helpers every branch needs."""
 
-    def _archive(self, turns, session=None):
+    def _archive(self, turns, session):
         """Plant archived turns. `sudo()` because nobody may write there.
 
         The same path the sync uses and the only path there is: `turnstone.turn`
         refuses `write()` and `unlink()` for everyone, so the archive is
-        append-only by construction.
+        append-only by construction. `session` is required rather than defaulted
+        to `self.session`: not every chooser class builds its fixture in `setUp`,
+        and a default here would turn a forgotten fixture into an
+        `AttributeError` instead of a case that reads as the arrangement it is.
         """
-        session = session or self.session
         Turn = self.env["turnstone.turn"].sudo()
         for turn in turns:
             Turn.create({
@@ -750,7 +752,7 @@ class TestChooserRevives(_ChooserFixture):
         created the right workstream, and one that created no row would still
         report a plausible id if it made one up.
         """
-        self._archive(_archived_chat(6))
+        self._archive(_archived_chat(6), self.session)
         before = self._session_count()
 
         result = self.session.continue_conversation()
@@ -773,8 +775,8 @@ class TestChooserRevives(_ChooserFixture):
         ladder had quietly fallen to a briefing, `condensed` would be True and
         the UI would disclose a summary the user never got.
         """
-        self._archive(_archived_chat(6))
-        self.session.write({"token_count": 200_000, "context_ratio": 0.1})
+        self._archive(_archived_chat(6), self.session)
+        self.session.write({"token_count": 20_000, "context_ratio": 0.1})
         self.assertEqual(
             self.session._plan_revive_seed()["tier"], "replay",
             "the fixture must genuinely fit, or this case asserts nothing about "
@@ -797,8 +799,14 @@ class TestChooserRevives(_ChooserFixture):
         owed that fact before they type: the agent may not remember something,
         and the notice (#5943) is the only place they can learn it.
         """
-        self._archive(_archived_tool_heavy(60, size=4000))
-        self.session.write({"token_count": 200_000, "context_ratio": 0.1})
+        self._archive(_archived_tool_heavy(60, size=4000), self.session)
+        # A 200k window: `tokens / ratio` = 200,000, which is the size `decisions/
+        # 002` §3.2 demonstrates the ladder on — and 60 tool rows of 4,000
+        # characters cost ~96,000 tokens against an 80,000-token budget, so this
+        # fixture genuinely does not fit. Setting it to 2M instead (ratio 0.05)
+        # would make the same transcript replay, and the case would silently
+        # assert nothing about the briefing tier.
+        self.session.write({"token_count": 20_000, "context_ratio": 0.1})
         self.assertIn(
             self.session._plan_revive_seed()["tier"],
             self.env[SESSION].CONDENSED_TIERS,
@@ -838,7 +846,7 @@ class TestChooserRevives(_ChooserFixture):
         row graph plus the audit log, and a `continuation_path` stamped on the
         original would be a false act.
         """
-        self._archive(_archived_chat(6))
+        self._archive(_archived_chat(6), self.session)
         self.session.invalidate_recordset()
         before = (
             self.session.state, self.session.continuation_path,
@@ -928,7 +936,7 @@ class TestChooserImpossible(_ChooserFixture):
             name="Coordinator chat", ws_id=CHOOSER_CLOSED_WS, kind="coordinator",
         )
         session.sudo().write({"state": "closed"})
-        self._archive(_archived_chat(4))
+        self._archive(_archived_chat(4), session)
 
         result = session.continue_conversation()
 
@@ -959,7 +967,7 @@ class TestChooserDoesNotSwallowFailures(_ChooserFixture):
         # The archive is deliberately NOT empty: if the chooser swallowed the
         # failure, the revive WOULD succeed and make a row. An empty archive would
         # let a broken chooser pass by failing to revive for the wrong reason.
-        self._archive(_archived_chat(6))
+        self._archive(_archived_chat(6), self.session)
 
     def _assert_nothing_happened(self, before_sessions, before_ws):
         """Every side effect a fall-through would have left, asserted absent."""
@@ -1074,7 +1082,7 @@ class TestChooserAccess(_ChooserFixture):
         """
         self.mock.seed_transcript(CHOOSER_CLOSED_WS, CHOOSER_TRANSCRIPT, state="closed")
         session = self._closed_session(CHOOSER_CLOSED_WS)
-        self._archive(_archived_chat(4))
+        self._archive(_archived_chat(4), session)
         other = new_test_user(
             self.env, login="chooser-other", name="Other",
             groups="base.group_user,turnstone_integration.group_turnstone_user",
