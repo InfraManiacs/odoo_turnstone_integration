@@ -14,6 +14,7 @@ from . import test_message_render
 from . import test_mock_queue
 from . import test_phone_layout
 from . import test_queue_drain
+from . import test_queued_message_surface
 from . import test_queued_state
 from . import test_send_idempotency
 from . import test_session_archive
