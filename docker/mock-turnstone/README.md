@@ -144,6 +144,7 @@ curl -H 'Authorization: Bearer mock-token' http://localhost:8099/v1/api/admin/mo
 | POST | `/v1/api/workstreams/{ws_id}/send` (+ `/route/` twin) | **A prompt, and its canned reply.** Body `{"message": …}` (required; optional `client_send_id`, `attachment_ids`). Appends **exactly two** rows — the user turn and one assistant turn from `MOCK_TURNSTONE_REPLY` — moves the token counter, and leaves the session `idle`. No model is called and nothing is timed. Answers 1.8.3's `SendResponse` (`status: "ok"`), plus the two appended rows and the post-send counters. A closed session is `409`; a session seeded with `force_approval` parks in `attention` instead of returning to idle; a session armed with `meta.force_queued`/`meta.queue_status` **holds** the message and answers `queued`/`queue_full`/`attachments_busy` with a real `msg_id` (see "Queueing a send") |
 | DELETE | `/v1/api/workstreams/{ws_id}/send` (+ `/route/` twin) | **Retract a queued message.** Body is 1.8.3's `DequeueRequest`, `{"msg_id": …}` — required, and the id a `queued` send answered with. Answers 200 `{"status":"removed"}` when the queue had it and 200 `{"status":"not_found"}` when it did not (already dequeued, another workstream's id, never existed). **400** for a missing/blank/non-string `msg_id`. The session's `state` is untouched: removing a message does not stop the turn it was queued behind |
 | POST | `/v1/api/workstreams/{ws_id}/approve` (+ `/route/` twin) | **Resolve the pending approval.** Body is 1.8.3's `CoordinatorApproveRequest` / `ApproveRequest`: `approved` (required bool), `feedback`, `always`, `cycle_id`, `call_id`. Answers `ApproveResponse` — `{"status":"ok","cycle_id":<str|null>}` — plus `state`, `resolved`, `approved` and the post-decision pending list, so an assertion needs no second read. The named (or first) cycle leaves `pending_approval_details`; a session with nothing left pending goes `idle` (**including one seeded `thinking`**, which is how `scripts/dev-seed.py` seeds `ws-dev-3`), keeps its departure from `error`/`closed`, and has its activity strings cleared. Approve and deny do the same thing to the record — the verb is only what the agent is told, and there is no agent here. **409 "stale cycle_id"** for a cycle that is not pending (the wording `TurnstoneClient.approve` reads as `already_resolved`), **200 + `cycle_id: null`** when none was pending, 400 for a bad body, 409 on a closed session |
+| POST | `/v1/api/workstreams/{ws_id}/cancel` (+ `/route/` twin) | **End the running turn.** Body is 1.8.3's `CancelRequest`, `{"force": <bool>}` — nothing required, and a wholly absent body is accepted. Answers 1.8.3's `CancelResponse` — `{"status":"ok","dropped":{...}}` — plus `ws_id`, `state`, `activity`, `activity_state`, `pending_approval_details`, `queued`, `changed`, `previous_state` and `force` so an assertion needs no second read. State goes `idle`, activity strings are cleared, **every** pending approval cycle is resolved, and a held queue is dropped (reported in `dropped.queued`). The transcript is untouched. A second click on an idle session is a 200 no-op that writes nothing; `error`/`closed` are left in their state. **400** for a non-boolean `force` or malformed JSON. See "Stopping the running turn" above |
 | POST | `/v1/api/admin/mock/reset` | **mock only.** Back to the post-startup shape: no workstreams, ids restart at `ws-000001`, catalogue re-seeded, request log cleared |
 | GET | `/v1/api/admin/mock/state` | **mock only.** Full state snapshot for assertions |
 | POST | `/v1/api/admin/mock/seed` | **mock only.** Create a workstream directly, with any state, transcript, counters and a pinned `ws_id`. `append: true` instead plants `messages` onto an existing `ws_id` |
@@ -162,7 +163,6 @@ reshaping URLs. The `owner` in the 501 body is the ticket.
 |---|---|---|
 | GET | `/v1/api/admin/schedules` | unclaimed — Schedules screen, no ticket yet |
 | GET | `/v1/api/admin/schedules/{task_id}/runs` | unclaimed |
-| POST | `/v1/api/workstreams/{ws_id}/cancel` (+ `/route/`) | unclaimed |
 | POST | `/v1/api/workstreams/{ws_id}/retry` (+ `/route/`) | unclaimed |
 | POST | `/v1/api/workstreams/{ws_id}/close` (+ `/route/`) | unclaimed |
 | GET | `/v1/api/workstreams/{ws_id}/children` | unclaimed — coordinator-only in Turnstone; `_children()` reads the cluster feed instead |
@@ -554,6 +554,123 @@ for assertions; **`client_send_id` is echoed and held** with each entry, but
 `priority` is `null` rather than invented, because nothing here has an opinion
 about relative priority.
 
+---
+
+## Stopping the running turn: `POST .../cancel` (OTI-5961)
+
+The last of the five turn-control paths. `cancel`, `retry` and `close` were all
+501 stubs; `cancel` is the one whose absence had a **user-visible** cost rather
+than a test-visible one. The chat's Stop button had never produced its success
+branch ("Stopped. The agent is no longer working on that turn.") against any
+server the project can reach, because every cancel answered 501 — so review
+OTI-5952 could verify only the failure branch.
+
+### What 1.8.3 actually says — quoted
+
+Read from `https://turnstone.cloud.avware.io/openapi.json` on 2026-12-02, no auth.
+**The spec is not silent on this path**, which is why the response envelope here
+is copied rather than invented:
+
+```
+POST /v1/api/workstreams/{ws_id}/cancel          (tag: Coordinator)
+  summary: "Cancel in-flight generation on the coordinator session"
+  description: "Cooperatively stops the active generation and resolves every
+    pending approval cycle. Set ``force=true`` to retire a stuck worker
+    immediately. The response includes a redacted snapshot of work dropped by
+    the cancellation."
+  requestBody: required FALSE
+  responses: 200, 403, 404, 503
+
+POST /v1/api/route/workstreams/{ws_id}/cancel   (tag: Routing)
+  summary: "Proxy cancel to routed node"          (no description)
+  requestBody: required TRUE
+  responses: 200, 400, 404, 502, 503
+
+CancelRequest
+  force   boolean, default false
+          "Force cancel: abandon the stuck worker thread immediately. Use when
+           cooperative cancel has not resolved within a few seconds."
+
+CancelResponse
+  status  string, default "ok"        "Request outcome"
+  dropped object, open                "Best-effort, credential-redacted snapshot
+          of pending work affected by cancellation; keys are omitted when not
+          observable"
+```
+
+Note the schema is **`CancelResponse`**, not `StatusResponse`.
+
+### What that settles, and what it does not
+
+**From the spec (not assumed):**
+
+* the response is `CancelResponse`: `{"status": "ok", "dropped": {...}}`;
+* the status word is `ok` — the schema's own default, and the only value it names;
+* a cancel **resolves every pending approval cycle** — stated outright in the
+  coordinator description, so a session parked on an approval needs no guess;
+* `force` exists, is a boolean, and defaults to false;
+* nothing in `CancelRequest` is required, and the coordinator path's whole body
+  is optional.
+
+**This mock's assumptions (the spec says nothing about them):**
+
+| Question | The mock's answer | Why |
+|---|---|---|
+| Which `state` after a cancel? | `idle` | The spec enumerates states only as the cluster feed's *filter* (`running`, `thinking`, `attention`, `idle`, `error`); there is no `stopped`/`cancelled` anywhere in the 450 KB document. `idle` is in that set, is what a session is in when a turn is over, and is a `SETTLED_STATE` in `turnstone_chat.js` — so `agentIsWorking()` is false and the client takes the **success** branch of `acknowledgeStop`, which is the whole point of the ticket |
+| What happens to a held interjection queue? | **Dropped**, and reported in `dropped.queued` | The conservative reading: the queue dies with the turn it was queued behind, rather than surviving to be delivered by a turn that no longer exists. Also see the divergence table |
+| A cancel on an already-`idle` session? | `200 {"status": "ok"}`, nothing written | `CancelResponse` has no `not_running` vocabulary (unlike `DequeueRequest`'s two documented 200s). The request's intent — "end the turn" — is satisfied: there is none. Nothing is written, not even `updated_at`, so a second click is observably a no-op |
+| A cancel on `error` or `closed`? | `200`, state left as it was, activity cleared | Neither has a turn in flight. Flipping either to `idle` would be the mock claiming a recovery nobody asked for |
+| The 403 the console path declares? | **Not produced** | It is an authorization refusal, and this mock has one bearer token and no per-workstream grants — the same gap as the existing "no auth beyond one bearer token" row |
+
+### What moves, in one locked write
+
+```sh
+T='Authorization: Bearer mock-token'; B=http://localhost:8099
+
+curl -H "$T" -X POST "$B/v1/api/admin/mock/seed" \
+  -d '{"kind":"interactive","ws_id":"ws-stop","state":"thinking","activity":"Reading invoice lines"}'
+
+curl -H "$T" -X POST "$B/v1/api/route/workstreams/ws-stop/cancel" -d '{}'
+# 200 {"status":"ok","dropped":{},"ws_id":"ws-stop","state":"idle",
+#      "activity":"","activity_state":"","pending_approval_details":[],
+#      "queued":[],"changed":true,"previous_state":"thinking","force":false}
+```
+
+* `state` -> `idle` (any working state: `thinking`, `running`, `attention`, `busy`,
+  or anything a future server invents);
+* `activity` and `activity_state` -> `""`. Not cosmetic: `agentIsWorking` reads
+  them as a tiebreaker, so a stale "Reading invoice lines" on an idle session
+  would send the browser down the **failure** branch against a cancel that
+  succeeded;
+* `pending_approval_details` -> `[]` — every cycle, not the one `resolve_approval`
+  would resolve. Nothing is resumed and no decision is recorded: they simply stop
+  being pending, which is what the spec's sentence says happens;
+* `queue` -> `[]`, the dropped entries listed in `dropped.queued`;
+* the **transcript is untouched.** A cancel ends a turn; it does not un-say what
+  was already said. No cancellation marker row is appended — 1.8.3's history
+  mentions markers "when present", and this mock has no live generation that
+  could leave one behind.
+
+`force` is accepted and validated (`{"force": "true"}` is a 400) and changes
+nothing: the spec uses it to abandon a stuck *worker thread*, and this server has
+no worker and no cooperative phase, so both modes land on the same end state. It
+is echoed on the response so a test can see which mode it asked for.
+
+The additive extras on the body (`ws_id`, `state`, `activity`,
+`activity_state`, `pending_approval_details`, `queued`, `changed`,
+`previous_state`, `force`) exist for the same reason `send` returns its turns: an
+assertion should not need a second request, and the client ignores this body
+entirely (`TurnstoneClient.cancel` returns it; `action_cancel_generation`
+re-reads detail).
+
+**Off by default in the only sense that matters: cancel changes nothing unless a
+test calls it.** Unlike the queue arm there is no switch to leave off — a handler
+existing cannot alter a suite that never reaches the path.
+
+In-process the same operation is `state.STORE.cancel(ws_id, force=False)`.
+`tests/test_mock_cancel.py` (repo root, no Docker) drives every branch above and
+is the place to look when editing `state.cancel`.
+
 ## Listing and detail
 
 ```sh
@@ -791,6 +908,8 @@ it.
 | **A created session's title is derived from its first turn**, `initial_message` included | The real server does the same (it retitles "Ack One" from the conversation, OTI-5911) | Close enough to be useful; the exact text is not the server's |
 | **No agent behaviour, ever.** No model call, no tools, no approvals unless forced | A predictable reply is what makes a transcript assertion possible | Anything about tool calls or real approval flows needs `force_approval` or a seed |
 | **A resolved approval goes `idle`, and nothing runs afterwards.** No turn is resumed, no `tool_calls` moves, no transcript row is appended | There is no agent to resume, so a mock that reported `thinking` would be claiming work it will never do | A test cannot use this mock to check what the agent does *after* a tool is approved — only that the decision was recorded and the prompt cleared (OTI-5934) |
+| **What a cancelled turn leaves behind is a set of assumptions.** The envelope (`CancelResponse`), the status word `ok` and "resolves every pending approval cycle" are quoted from 1.8.3. What the spec does NOT say: the `state` a cancelled session reports (this mock picks `idle`), and whether a held interjection queue survives a cancel (**this mock drops it** — the queue dies with the turn it was queued behind). Also invented: `200` rather than a refusal for a cancel on an already-idle or closed session, and the keys inside `dropped`. All are listed in "Stopping the running turn" above | The real 1.8.3 semantics of a cancel **against a held queue and against an idle session are unverified** — nothing in the published spec addresses either, and the mock still has no real agent to be cancelled. `idle` was chosen because it is the only documented state that means "a turn is over", and because `agentIsWorking()` treats it as settled, which is what makes the client's success branch reachable at all | A test that proves "the queue is dropped on cancel" proves it against `mock-turnstone`, **not** against Turnstone. If the real server delivers the queue, a UI built on `dropped.queued` would tell the user their message was lost when it was not. The same applies to "cancelling an idle session is a no-op" — the real server may answer 409 or 503 there |
+| **`POST .../cancel` never answers the 403 the console path declares** | 403 is an authorization refusal, and this mock has one bearer token and no per-workstream grants | A test cannot prove "this session is not yours to stop" against this mock — the same gap as the row below |
 | **No auth beyond one bearer token.** No scopes per endpoint, no `admin.coordinator` gating | One token is enough to test the client | A test of "this endpoint needs a permission" cannot be written against this mock (except via `MOCK_TURNSTONE_PERMISSIONS`, which only changes `/whoami`) |
 
 When a divergence closes, delete its row rather than leaving a stale apology in
@@ -800,7 +919,8 @@ the document.
 
 * `server.py` — route table, dispatch, auth, the working handlers, `main()`.
 * `state.py` — the in-memory store, documented record shapes, `reset()`, seed and
-  request-log helpers, and the send queue (`enqueue`/`dequeue`/`release_queue`).
+  request-log helpers, the send queue (`enqueue`/`dequeue`/`release_queue`), and
+  `cancel()`, which ends the running turn.
   **This is the module later tickets extend**; the record and message shapes are
   written down at the top of it.
 * `README.md` — this file.
@@ -808,6 +928,10 @@ the document.
   test for the queue: `python3 -m unittest tests.test_mock_queue`. The
   acceptance suite is `addons/turnstone_integration/tests/test_mock_queue.py`,
   which drives the same behaviour over HTTP with the addon's own client.
+* `tests/test_mock_cancel.py` (repo root, one directory up) — the no-Docker unit
+  test for `POST .../cancel`: busy -> stopped, the queue dropped with the turn,
+  every pending approval resolved, and the idle/error/closed/404 branches.
+  `python3 -m unittest tests.test_mock_cancel`.
 
 ## Next in the story
 
@@ -835,7 +959,7 @@ This ticket (OTI-5733) is the core: bind/auth/404/route table. Then:
 * **OTI-5934** — **Done**: approval resolution. `POST .../approve` (both
   surfaces) resolves the pending cycle instead of answering 501, so an approval
   click can be followed all the way through. See "Prompts, replies, and the
-  approval switch" above. `cancel`, `retry` and `close` are still stubs.
+  approval switch" above. `retry` and `close` are still stubs.
 * **OTI-5954** — **Done**: the send queue. `meta.force_queued` /
   `meta.queue_status` arm a session to answer `queued`, `queued`+`deferred`,
   `queue_full` or `attachments_busy` with a real `msg_id` and hold the message;
@@ -844,3 +968,8 @@ This ticket (OTI-5733) is the core: bind/auth/404/route table. Then:
   coalescing is observable. Off by default. See "Queueing a send" above — it is
   what unblocks the queue UI, which until now would have passed its tests
   against a server that never queued.
+* **OTI-5961** — **Done**: `POST .../cancel` on both surfaces, so a successful
+  Stop is finally reachable. The session goes `idle`, its activity strings are
+  cleared, every pending approval cycle is resolved and a held queue is dropped
+  and reported. See "Stopping the running turn" above — including which parts
+  are quoted from 1.8.3 and which are this mock's assumptions.

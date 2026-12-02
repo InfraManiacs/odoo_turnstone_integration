@@ -1682,6 +1682,177 @@ class MockState:
                 "tokens": record["tokens"],
             }
 
+    # -- cancelling the running turn (OTI-5961) ----------------------------
+    #
+    # `POST .../cancel` is the last of the five turn-control paths to get
+    # behaviour. Until this ticket it was a 501 stub, so the SUCCESS branch of
+    # Stop (`acknowledgeStop`'s "Stopped. The agent is no longer working on that
+    # turn.") had never been produced against any server the project can reach.
+    #
+    # What 1.8.3 documents, quoted from `openapi.json` (read 2026-12-02):
+    #
+    #   POST /v1/api/workstreams/{ws_id}/cancel
+    #     summary: "Cancel in-flight generation on the coordinator session"
+    #     description: "Cooperatively stops the active generation and resolves
+    #       every pending approval cycle. Set ``force=true`` to retire a stuck
+    #       worker immediately. The response includes a redacted snapshot of
+    #       work dropped by the cancellation."
+    #     requestBody required: false
+    #     responses: 200, 403, 404, 503
+    #
+    #   POST /v1/api/route/workstreams/{ws_id}/cancel
+    #     summary: "Proxy cancel to routed node"   (no description)
+    #     requestBody required: true
+    #     responses: 200, 400, 404, 502, 503
+    #
+    #   CancelRequest:  {"force": boolean, default false}
+    #   CancelResponse: {"status": string, default "ok"},
+    #                   {"dropped": object, open, "keys are omitted when not
+    #                    observable"}
+    #
+    # So the ENVELOPE and the status word are the spec's, not a guess. What the
+    # spec does NOT say is what `state` the session reports afterwards, whether a
+    # held queue survives, and what a cancel on an idle session answers. Those
+    # three are this mock's assumptions, each labelled in README.md.
+
+    def cancel(self, ws_id, force=False):
+        """End the running turn — the state half of `POST .../cancel`.
+
+        One locked write that moves everything a cancel changes, for the same
+        reason `send_turn` is one write: a chat polling detail must never see the
+        session already `idle` with its approval list still full, or the queue
+        still listed as deliverable when the turn that would deliver it is gone.
+
+        What moves, and why each one:
+
+        * `state` -> `idle`. **Assumption.** The spec declares no state for this
+          path (the only enumerated states are the cluster feed's `running`,
+          `thinking`, `attention`, `idle`, `error` filter values), and there is no
+          `stopped`/`cancelled` anywhere in the 450 KB document. `idle` is the
+          choice because it is the one value that is simultaneously (a) in the
+          documented set, (b) the state a session is in when a turn is over, and
+          (c) the state the addon's `_map_state` already reads as "Ready", which
+          is what makes the client's success branch reachable: `acknowledgeStop`
+          branches on `agentIsWorking()`, and `idle` is a `SETTLED_STATE`, so it
+          reports "Stopped. The agent is no longer working on that turn."
+
+        * `activity` / `activity_state` -> `""`. Clearing them is not a guess: a
+          non-empty `activity` is the mock's own "working now" line, and leaving
+          "Reading invoice lines" on an idle session is the contradiction
+          `send_turn` and `resolve_approval` already avoid. `agentIsWorking`
+          reads the activity as a tiebreaker, so an uncleared string would send
+          the browser down the *failure* branch against a cancel that succeeded.
+
+        * `pending_approval_details` -> `[]`. This is **spec'd, not assumed**: the
+          coordinator description says a cancel *"resolves every pending approval
+          cycle"*. Resolving here is not the same as approving — nothing is
+          resumed and no decision is recorded; the cycles simply stop being
+          pending, which is what the sentence says happens.
+
+        * `queue` -> `[]`. **Assumption, and the one to revisit.** The spec says
+          nothing about a held interjection queue on this path. The conservative
+          reading is taken — the queue dies with the turn it was queued behind —
+          and the dropped entries are reported in `CancelResponse.dropped` so the
+          caller is told what it lost rather than discovering it. README.md's
+          divergence table says in as many words that this is unverified against a
+          real server.
+
+        * the transcript is NOT touched. A cancel ends a turn; it does not un-say
+          what was already said, and 1.8.3's history description mentions
+          cancellation *markers* appearing "when present" — which this mock does
+          not produce, because it has no live generation to leave one behind.
+
+        `force` is accepted and changes nothing here: the spec uses it to
+        "abandon the stuck worker thread immediately", and this server has no
+        worker thread and no cooperative phase, so both modes land on the same
+        one-write end state. It is validated as a boolean by the handler so a
+        caller that sends nonsense is told, and echoed on the RESPONSE body (not
+        in `dropped`, which is pending work) so a test can see which mode it
+        asked for rather than inferring it from an identical answer.
+
+        Idempotent, and a no-op writes nothing. A session that is already idle has
+        no turn to end, so the answer is `status: "ok"` with the record untouched
+        — not even `updated_at` moves. That is the same `ok` the spec documents as
+        the default, and the honest one: the request's intent ("end the turn") is
+        satisfied. `error` and `closed` are left in their state for the same
+        reason (neither has a turn in flight) but their activity strings are
+        cleared, since a stale "Working…" on a settled session is exactly what
+        the client's Stop button misreads. The 403 the spec declares is an
+        authorization refusal, and this mock has exactly one bearer token and no
+        per-workstream grants, so it has no honest way to produce one (README
+        divergence, alongside the existing no-auth row).
+
+        Returns a dict for the handler: `record` (post-cancel, for the state),
+        `dropped` (what the cancellation took), plus `changed` and
+        `previous_state` so a test can tell a real cancel from a second click.
+        """
+        if not isinstance(force, bool):
+            raise ValueError("force must be true or false")
+        with self.lock:
+            record = self.workstreams.get(ws_id)
+            if record is None:
+                raise KeyError("no such workstream: %s" % ws_id)
+            record = copy.deepcopy(record)
+
+            dropped = {}
+            held = list(record.get("queue") or [])
+            if held:
+                # Reported so a caller learns what it lost. The shape is this
+                # mock's: `CancelResponse.dropped` is an open object and the spec
+                # only says keys are omitted when they are not observable. Both
+                # keys below are genuinely "pending work affected by the
+                # cancellation" — the spec's own definition of this object — which
+                # is why the state the session left and the `force` flag are NOT
+                # here: neither is pending work.
+                dropped["queued"] = copy.deepcopy(held)
+                record["queue"] = []
+
+            pending = list(record.get("pending_approval_details") or [])
+            if pending:
+                dropped["approvals"] = copy.deepcopy(pending)
+                # Spec: "resolves every pending approval cycle". All of them —
+                # this is the one place a cancel differs from `resolve_approval`,
+                # which deliberately resolves exactly one.
+                record["pending_approval_details"] = []
+
+            # Which states a cancel may move.
+            #
+            # `closed` is terminal and `error` means the last turn already
+            # ended: neither has a turn in flight to stop, and flipping either
+            # to `idle` would be the mock claiming a recovery nobody asked for.
+            # `idle` is already what a cancel produces — a second click is a
+            # no-op, which is what makes the handler idempotent. Everything else
+            # is a working state (`thinking`, `running`, `attention`, `busy`, or
+            # anything a future server invents) and becomes `idle`.
+            previous = record["state"]
+            if previous not in ("idle", "error", "closed"):
+                record["state"] = "idle"
+
+            # The activity strings are the client's "still working" tiebreaker
+            # (`agentIsWorking` reads them when the state is not a working one),
+            # and an idle session can hold a stale one left by the turn before —
+            # the shape `SETTLED_STATES` was written for. A cancel is exactly when
+            # they must go, so they are cleared even when the state does not move.
+            changed = bool(dropped) or record["state"] != previous \
+                or record["activity"] or record["activity_state"]
+            record["activity"] = ""
+            record["activity_state"] = ""
+
+            if changed:
+                record["updated_at"] = time.time()
+                self.workstreams[ws_id] = record
+            # A cancel with nothing to do writes nothing at all: not the record,
+            # not `updated_at`. That is what makes "the second click did nothing"
+            # observable, and it keeps a polling client's freshness arithmetic
+            # honest — a cancel that bumped a timestamp without changing anything
+            # would read as activity that never happened.
+            return {
+                "record": copy.deepcopy(record),
+                "dropped": dropped,
+                "changed": changed,
+                "previous_state": previous,
+            }
+
     # -- catalogue ---------------------------------------------------------
 
     def catalogue(self, name):
