@@ -766,12 +766,32 @@ class TurnstoneController(http.Controller):
 
     @http.route("/turnstone/session/send", type="jsonrpc", auth="user")
     def session_send(self, session_id, body):
+        """Deliver one message, continuing the conversation first if it has to.
+
+        The continuation branch is in the MODEL (`action_send()` →
+        `_continue_for_send()` → `continue_once()`), not here, and that is
+        deliberate: this route is one of several ways into a send, and "a
+        message on an old conversation picks it back up" has to be a property of
+        sending rather than of this one caller. The route stays thin — access,
+        the call, the rail — and a message posted straight at it (a retry, a
+        second tab, a script) gets the same automatic continuation the composer
+        does, keyed and adopted so it cannot happen twice.
+
+        `session_id` in the answer is the row the message actually landed in. It
+        differs from the request's only when the continuation had to REVIVE the
+        conversation, which makes a new row; a client that keeps sending must
+        use the answer's id from then on, or it keeps asking the old row to
+        continue itself.
+        """
         try:
             session = self._session(session_id)
             session.check_access("write")
+            payload = session.action_send(body)
+            landed = self._session(payload["id"])
             return {
-                "session": session.action_send(body),
-                "sessions": self._session_list(include_id=session.id),
+                "session": payload,
+                "session_id": landed.id,
+                "sessions": self._session_list(include_id=landed.id),
             }
         except (UserError, AccessError) as exc:
             return self._error(exc)
@@ -809,11 +829,22 @@ class TurnstoneController(http.Controller):
         remote objects (a fork, or a whole new workstream), so it may not be a
         way to continue somebody else's conversation. `continue_conversation()`
         checks ownership again on the recordset itself.
+
+        **`continue_once()`, not `continue_conversation()` (OTI-5944).** The two
+        differ only in what they add around the chooser, and both are what this
+        route is for: a blocking per-session lock, so two tabs (or a retried
+        request) cannot continue the same conversation at the same time, and a
+        lookup by the derived continuation key, so the second attempt ADOPTS the
+        first's answer instead of forking twice or reviving twice. The answer
+        keeps the same shape, plus `adopted: true` when this call adopted. The
+        client does not have to know: it routes to `session_id` and sends, which
+        is correct for an adopted answer too (the same row for a resume, the row
+        the revive already made for a revive).
         """
         try:
             session = self._session(session_id)
             session.check_access("write")
-            continuation = session.continue_conversation()
+            continuation = session.continue_once()
             landed = self._session(continuation["session_id"])
             return {
                 "continuation": continuation,

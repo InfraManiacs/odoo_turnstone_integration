@@ -77,6 +77,16 @@ RETRYABLE_CONFLICTS = (
 # it, and it needs no table to exist.
 SESSION_LOCK_NAMESPACE = 0x54534E53  # "TSNS", well inside int4
 
+# Advisory-lock namespace for "one continuation of this conversation at a time".
+#
+# A SEPARATE namespace from the mirror's, because the two locks answer different
+# questions and must not be able to stand in for each other: the mirror lock
+# says "one writer of these columns", this one says "one continuation of this
+# conversation is in flight". `continue_conversation()` takes this one FIRST
+# and the mirror lock comes SECOND (inside its own `sync_from_server()`), always
+# in that order, so the pair cannot deadlock.
+CONTINUATION_LOCK_NAMESPACE = 0x54534354  # "TSCT", well inside int4
+
 # Odoo MCP tools that mean "something changed in Odoo". Mapped to the operation
 # we record so the chat can say "Created knowledge.article 42" rather than
 # "called a tool".
@@ -125,6 +135,19 @@ class TurnstoneSession(models.Model):
     _description = "Turnstone Chat Session"
     _order = "last_activity desc, id desc"
     _rec_name = "name"
+
+    #: One continuation, one row carrying its key — the database's own word on
+    #: it, not the code's.
+    #:
+    #: The advisory lock in `continue_once()` is what stops two concurrent
+    #: attempts; this is what makes "two rows claim the same continuation"
+    #: impossible even if a future caller forgets to take the lock, or two
+    #: workers on different connections race past it. Partial, because the vast
+    #: majority of sessions have no key at all and NULLs are not a value here.
+    _continuation_key_uniq = models.Constraint(
+        "unique(continuation_key)",
+        "That continuation has already been made.",
+    )
 
     name = fields.Char(required=True, default=lambda s: _("New session"))
     ws_id = fields.Char(
@@ -267,6 +290,17 @@ class TurnstoneSession(models.Model):
         help="Conversations that carry on from this one. Resolved from the "
              "link on the newer row, so nothing here is stored twice and the "
              "original is never written to.",
+    )
+    continuation_key = fields.Char(
+        readonly=True, copy=False, index=True,
+        help="The identity of the continuation act that produced this row (a "
+             "revive) or that carried this row on (a resume).\n\n"
+             "Derived from the row the continuation started on and the "
+             "workstream it started from — see `_continuation_key()` — so two "
+             "attempts at ONE continuation present the same value and the "
+             "second adopts the first rather than starting a second. A later, "
+             "genuinely different continuation starts on a different row "
+             "and therefore carries a different key.",
     )
     continuation_path = fields.Selection(
         [
@@ -535,7 +569,16 @@ class TurnstoneSession(models.Model):
         kind = self.kind or "interactive"
         # Only the routing proxy takes an id; asking the console endpoint to
         # honour one would be a lie (see `TurnstoneClient.create_session`).
-        requested_ws_id = self._client_ws_id() if kind == "interactive" else None
+        #
+        # A row created by a CONTINUATION presents the continuation's own id
+        # (`_continuation_ws_id()`), not the row's first-workstream id: the act
+        # that must happen once is the continuation, and a revival whose
+        # transaction rolled back must present the SAME id on its re-run rather
+        # than orphan one workstream per attempt. Every other create falls back
+        # to `_client_ws_id()`, which is unchanged.
+        requested_ws_id = None
+        if kind == "interactive":
+            requested_ws_id = self._continuation_ws_id() or self._client_ws_id()
         try:
             result = conn._client().create_session(
                 name=self.name,
@@ -816,15 +859,79 @@ class TurnstoneSession(models.Model):
 
         The user's own turn is written locally rather than waited for, so the
         chat echoes instantly; the agent's reply arrives via sync_from_server().
+
+        **A message on a conversation that has to be picked back up continues it
+        first, automatically (OTI-5944).** The owner's rule is that typing the
+        reply *is* the continue affordance: "if the session is old and turnstone
+        still has it, great — start it back up". So a send on a `closed` row, or
+        on one whose workstream Turnstone has forgotten (`remote_gone`), runs
+        the same ladder Send already ran since OTI-5942, through
+        `continue_once()` — and then delivers to the row the ladder named, in
+        the same request.
+
+        Why here and not only in the client: the client already calls the
+        continue route before it sends (#5942), and it is right to, because it
+        needs to route its view to a new row on a revive. But a client is not
+        the only caller — a retry, a second tab, a script or a future surface
+        can post straight to `/turnstone/session/send` — and "the composer
+        continues it" must be a property of SENDING, not of one caller's
+        choreography. This method is the one place every send goes through, so
+        it is where the property belongs.
+
+        **Exactly once, however many callers asked.** `continue_once()` takes a
+        blocking per-session lock and adopts an earlier attempt's answer, so a
+        concurrent or repeated send continues the conversation once and then
+        delivers its own message to the row that continuation named. Two
+        DIFFERENT messages each get their own send; only the CONTINUATION is
+        shared, which is what "one continuation, two messages" should mean.
+
+        A path that cannot continue (`impossible`) raises the chooser's own
+        sentence and sends nothing: the text is still the user's, and the chat's
+        `failedSend` puts it back in the composer.
         """
         self.ensure_one()
         self._check_owner()
         body = (body or "").strip()
         if not body:
             raise UserError(_("Nothing to send."))
-        if self.state == "closed":
-            raise UserError(_("This session is closed. Start a new one."))
-        return self._send_once(body)
+        target = self
+        if self.state == "closed" or self.remote_gone:
+            target = self._continue_for_send()
+        return target._send_once(body)
+
+    def _continue_for_send(self):
+        """The row a message belongs in, continuing this conversation if needed.
+
+        Split out of `action_send()` so the decision reads as one line there
+        and so a test can drive the continuation without a send. It calls
+        `continue_once()` — never the chooser directly — because a send may
+        arrive twice and only the keyed entry point makes the second one adopt
+        rather than start again.
+
+        Returns `self`, or the NEW row a revive created. `impossible` raises,
+        with the chooser's own sentence, which the controller already turns into
+        the toast and `failedSend` already puts back in the composer.
+
+        The recordset returned is re-browsed from the id rather than used
+        directly: the revive's row was created with `sudo()` in the same
+        transaction, and `ensure_one()` on a fresh browse is what makes the
+        `_send_once()` that follows write under the USER's rights — a send must
+        not become a way to write with more permission than the sender has.
+        """
+        self.ensure_one()
+        result = self.continue_once()
+        if result["path"] == "impossible":
+            raise UserError(result["reason"] or _(
+                "This conversation can no longer be continued.",
+            ))
+        landed = self.env["turnstone.session"].browse(result["session_id"])
+        landed.check_access("write")
+        _logger.info(
+            "Session %s: send continued the conversation as %s (%s)%s",
+            self.id, landed.id, result["path"],
+            " [adopted an earlier attempt]" if result.get("adopted") else "",
+        )
+        return landed
 
     def action_approve(self, approved, feedback=None):
         """Resolve a pending tool approval."""
@@ -1403,6 +1510,184 @@ class TurnstoneSession(models.Model):
             "turnstone.session/%d/resume/%s" % (self.id, source_ws_id),
         ))
 
+    # -- the idempotency token for a CONTINUATION (OTI-5944) ---------------
+    #
+    # A continuation is one logical act — "pick this conversation back up" —
+    # that may be attempted by two tabs, retried by a browser, or re-run by
+    # Odoo's own `retrying()` after a serialisation failure. All of those must
+    # land on ONE act; a second attempt ADOPTS the first.
+    #
+    # The token is derived rather than stored before the act, for exactly the
+    # reason `_client_ws_id()` is: Odoo's re-run happens after a ROLLBACK, so
+    # anything written by the transaction that died is gone with it. What
+    # survives is the row's identity and the workstream it is continuing from —
+    # the two facts that say WHICH continuation this is.
+
+    def _continuation_key(self):
+        """The identity of "continue THIS conversation, from where it is now".
+
+        Two attempts at one continuation derive the same value, so the second
+        finds the first's row through `continuation_key` and reports it rather
+        than starting again. A genuinely different continuation — the same
+        conversation closed and picked up a second time — starts from a row
+        whose `ws_id` has since moved (a resume forks to a new workstream), so
+        it derives a different key and is not mistaken for a repeat of the
+        first.
+
+        The row id is in the name, so two conversations can never share a key,
+        and two DIFFERENT continuations of one conversation cannot either, as
+        long as the first moved the workstream — which both rungs do (a resume
+        forks, a revive starts a new row).
+        """
+        self.ensure_one()
+        return str(uuid.uuid5(
+            _ID_NAMESPACE,
+            "turnstone.session/%d/continue/%s" % (self.id, self.ws_id or ""),
+        ))
+
+    def _continuation_ws_id(self):
+        """The workstream id a CONTINUATION's create presents, or None.
+
+        Separate from `_client_ws_id()` on purpose: that one names a session's
+        FIRST workstream and is derived from the row alone, so a revival whose
+        transaction rolled back would present a DIFFERENT id on the re-run and
+        leave a real workstream orphaned on every attempt. Derived from the
+        continuation key instead, it names the ACT, which is what has to happen
+        once.
+
+        None when the row carries no key, which is every direct
+        `_revive_from_archive()` call that is not part of a continuation; the
+        caller then falls back to `_client_ws_id()`.
+        """
+        self.ensure_one()
+        if not self.continuation_key:
+            return None
+        return str(uuid.uuid5(
+            _ID_NAMESPACE,
+            "turnstone.session/continuation/%s" % self.continuation_key,
+        ))
+
+    def _continuation_lock(self):
+        """Become the one continuation of this conversation, or wait for it.
+
+        `pg_advisory_xact_lock` — BLOCKING, unlike the mirror's try-lock, and
+        the difference is deliberate.
+
+        * The mirror is written by a poll every two seconds, and a poll that
+          cannot win has nothing to do: the winner is writing the same server
+          state. Losing is free, so it tries and moves on.
+        * A continuation is a user's own act. A second attempt (their other
+          tab, a browser retry, Odoo's own re-run) must not lose and must not
+          be told "try again" — it must get the first attempt's ANSWER. So it
+          waits, and then reads what the first one committed.
+
+        Transaction-scoped, so it is released on commit or rollback and cannot
+        leak. Nested calls in one transaction re-enter it harmlessly.
+
+        **Lock order: this one, then the mirror's.** `continue_once()` takes
+        this before anything else, then `_continuation_mirror_lock()`. Nothing
+        in the module takes them the other way round, and the mirror's own
+        try-lock never waits, so the pair cannot deadlock.
+        """
+        self.ensure_one()
+        self.env.cr.execute(
+            "SELECT pg_advisory_xact_lock(%s, %s)",
+            (CONTINUATION_LOCK_NAMESPACE, self.id),
+        )
+
+    def _continuation_mirror_lock(self):
+        """Own this session's mirror for the rest of the continuation.
+
+        The same lock `_session_write_lock()` takes, in its BLOCKING form, and
+        this is the answer to "a poll must not interleave with a continuation".
+
+        The 2-second poll is `sync_from_server()`, which takes the mirror lock
+        as a TRY-lock. It never sends, so it cannot deliver a message; what it
+        CAN do is write `state` back from a detail response it read BEFORE the
+        continuation started. For a resume that is not cosmetic: the poll's
+        response describes the old, closed workstream, and applying it after
+        the fork put `state='closed'` back on a row that already pointed at the
+        fork — so the next send continued the conversation AGAIN, making a
+        second fork and (from the reader's side) a second first message.
+
+        Taking the mirror lock for the whole act fixes it without changing what
+        a poll does: a poll already in flight finishes first; a poll that
+        arrives during the continuation fails its try-lock and drops its write,
+        which is exactly the documented outcome for a poll that cannot win
+        (`_session_write_lock`, `_apply_detail`). Blocking is safe here because
+        the holder is doing a user's one-off, and a poll has nothing to lose by
+        waiting for it.
+
+        Re-entrant: `_apply_detail` takes the same lock inside, harmlessly,
+        and it is released with the transaction on commit or rollback.
+        """
+        self.ensure_one()
+        self.env.cr.execute(
+            "SELECT pg_advisory_xact_lock(%s, %s)",
+            (SESSION_LOCK_NAMESPACE, self.id),
+        )
+
+    def _adopted_continuation(self, key):
+        """The continuation `key` already produced, if any, as a chooser result.
+
+        Called under `_continuation_lock()`, so what it finds is what a
+        concurrent or earlier attempt committed. Returns None when this is the
+        first attempt at this continuation.
+
+        Refuses a row that is neither this session nor a continuation OF this
+        session: the key is derived from the row id, so a foreign match means
+        the caller presented a key it did not derive from this conversation,
+        and answering with somebody else's chat would be a way to route a user
+        into a conversation that is not theirs.
+        """
+        self.ensure_one()
+        landed = self.env["turnstone.session"].sudo().search(
+            [("continuation_key", "=", key)], limit=1,
+        )
+        if not landed:
+            return None
+        if landed.id != self.id and landed.continued_from_id.id != self.id:
+            raise UserError(_(
+                "That continuation belongs to another conversation.",
+            ))
+        if landed.user_id.id != self.user_id.id:
+            raise UserError(_(
+                "That continuation belongs to another conversation.",
+            ))
+        _logger.info(
+            "Session %s: continuation %s already ran as session %s (%s); "
+            "adopting it rather than continuing again",
+            self.id, key, landed.id, landed.continuation_path or "resumed",
+        )
+        if landed.id == self.id:
+            # A resume lands on this row: same conversation, same workstream.
+            return {
+                "path": "resumed",
+                "session_id": self.id,
+                "condensed": False,
+                "reason": "",
+                "ws_id": landed.ws_id or "",
+                # This call changed nothing — the earlier one did. `resumed`
+                # is "did THIS call change this row", so it is False here even
+                # though a resume did happen.
+                "resumed": False,
+                "method": "reused" if landed.continuation_path == "resumed" else None,
+                "tier": "",
+                "adopted": True,
+            }
+        # A revive makes a NEW row, and that row is where the message belongs.
+        return {
+            "path": "revived",
+            "session_id": landed.id,
+            "condensed": landed.revive_tier in self.CONDENSED_TIERS,
+            "reason": "",
+            "ws_id": landed.ws_id or "",
+            "resumed": False,
+            "method": None,
+            "tier": landed.revive_tier or "",
+            "adopted": True,
+        }
+
     def _revive_closed(self, **overrides):
         """Start a NEW session continuing this one, leaving this one untouched.
 
@@ -1923,6 +2208,7 @@ class TurnstoneSession(models.Model):
                 "The revive seed is composed from the archive and cannot be "
                 "supplied: %s.",
             ) % ", ".join(sorted(locked)))
+        continuation_key = overrides.pop("continuation_key", None)
         plan = self._plan_revive_seed()
         provenance = {
             key: value for key, value in plan.items() if key != "seed"
@@ -1931,7 +2217,11 @@ class TurnstoneSession(models.Model):
             revive_seed=plan["seed"],
             revive_tier=plan["tier"],
             revive_provenance=json.dumps(provenance, sort_keys=True),
-            **overrides
+            **dict(
+                {"continuation_key": continuation_key}
+                if continuation_key else {},
+                **overrides
+            )
         )
         # The remote half, on the NEW row. Its `ws_id` is empty by construction
         # (`_revive_closed` never copies one), so this always creates rather than
@@ -2047,17 +2337,27 @@ class TurnstoneSession(models.Model):
         create remote objects (a fork, or a new workstream with a new row) and
         neither may become a way to continue somebody else's conversation.
 
-        **It is not idempotent on a repeat.** A second call on a session that a
-        revive already carried on will revive again and make a second row: this
-        method decides WHICH path applies, and the key that makes two attempts
-        at one continuation land on one act is #5944's (the same problem
-        `_client_ws_id()` solves for a first send). Deliberately not solved here
-        — a chooser that silently returned somebody's earlier continuation would
-        make "which conversation am I in?" depend on history rather than on the
-        request.
+        **It is idempotent on a repeat, keyed on the act rather than the row.**
+        Two attempts at ONE continuation — the second tab, a retried request,
+        Odoo's own re-run after a rollback — land on one act: the caller enters
+        through `continue_once()`, which derives `_continuation_key()` from this
+        row and the workstream it is continuing from, takes a blocking
+        per-session lock, and ADOPTS whatever the first attempt committed
+        instead of starting again. Calling this method directly is the
+        deliberate "decide again" path (a resume probe plus a fork is expensive
+        but honest); `continue_once()` is what every caller that may be repeated
+        must use.
         """
         self.ensure_one()
         self._check_owner()
+        # The key is computed FIRST, before either rung can move `ws_id`. That
+        # ordering is the whole identity of the act: it names "this
+        # conversation, from the workstream it is continuing from", so it must
+        # be read while the row still says which workstream that is. Computed
+        # after a fork it would name the FORK, and a retry — which arrives on a
+        # row that already points at the fork — would derive a different value
+        # and continue the conversation a second time.
+        continuation_key = self._continuation_key()
         result = {
             "path": "impossible",
             # THIS row, even on the impossible path. "The session the user
@@ -2080,6 +2380,12 @@ class TurnstoneSession(models.Model):
         # reach the user as the failure it is.
         resume = self._try_resume()
         if resume["resumable"]:
+            # The key goes on the row that CARRIED ON, before the caller gets
+            # the answer: it is what a second attempt — a concurrent one, or
+            # Odoo's re-run — finds and adopts. `_resume_closed()` has already
+            # written the row, so this is one more column on a row the same
+            # transaction just wrote, not a new act.
+            self.sudo().write({"continuation_key": continuation_key})
             result.update(
                 path="resumed",
                 session_id=self.id,
@@ -2096,7 +2402,7 @@ class TurnstoneSession(models.Model):
         # 2. Revive, but only if there is something to say. The archive is
         # asked, not assumed, and the revive still owns what the seed IS.
         if self._seed_turns():
-            new = self._revive_from_archive()
+            new = self._revive_from_archive(continuation_key=continuation_key)
             result.update(
                 path="revived",
                 session_id=new.id,
@@ -2135,6 +2441,122 @@ class TurnstoneSession(models.Model):
             "be continued. Start a new conversation instead.",
         )
         return result
+
+    def continue_once(self):
+        """Carry this conversation on, at most once per continuation.
+
+        The entry point every caller that may be repeated uses — the route, and
+        the send that continues a closed conversation automatically. It is
+        `continue_conversation()` plus the two things that make a repeat safe,
+        and nothing else: **the chooser decides and the rungs act, exactly as
+        they do now.** This method adds ordering and identity, never behaviour.
+
+        1. **One at a time** (`_continuation_lock()`). Two tabs pressing Send,
+           or a browser retrying, take the same blocking per-session lock, so
+           the second waits for the first instead of racing it. No interleaving
+           is possible, and the second never reports "try again" — it gets the
+           first attempt's answer.
+
+        2. **Adopt, don't repeat** (`_adopted_continuation()`). Under the lock
+           this asks the database whether `_continuation_key()` already
+           produced a row. If it did, that row and its path are the answer:
+           the same conversation for a resume, the row the revive made for a
+           revive. A revive whose second attempt made a second row would put
+           the user's message in a conversation whose archive was replayed
+           twice and whose sibling they can also see in the rail — the exact
+           duplicate this ticket exists to prevent.
+
+        The key is derived from this row and the workstream it is continuing
+        from, so it names the ACT rather than the moment. It survives a rollback
+        because nothing about it is stored until the act commits (§
+        `_client_ws_id()`), which is what makes it useful to Odoo's own re-run:
+        the re-run derives the same key, finds the row the first attempt
+        committed, and adopts it.
+
+        **A RESUME needs a second test, and that is not belt-and-braces.** A
+        resume moves this row's `ws_id` to the fork, so a retry arriving after
+        the first attempt committed derives a DIFFERENT key and the lookup finds
+        nothing. `_already_continued()` closes that: if this row reads as
+        already resumed and usable, the conversation is open and the message
+        belongs in it. A row closed again after a resume is NOT adopted — that
+        is a new continuation of a different workstream, which is exactly what
+        the moved `ws_id` in the key is there to name.
+
+        **The poll cannot produce a duplicate first message.** The client's 2s
+        poll is `sync_from_server()`, which reads and never sends; it takes the
+        MIRROR lock (a try-lock) and writes only header and transcript. A send
+        is the only path to `_send_once()`, and a send that needs a
+        continuation now goes through here — so a poll arriving between the
+        continuation and the message cannot deliver anything: the continuation
+        is the only thing that can be in flight, and the message is delivered
+        by the caller that asked for it, after it resolves, once.
+
+        Returns `continue_conversation()`'s payload, plus `adopted: True` when
+        this call found the earlier attempt's answer rather than making one.
+        `session_id` is the row the caller must send to in every case: the same
+        row for a resume, the new one for a revive, and for `impossible` the
+        row the user was already in.
+        """
+        self.ensure_one()
+        self._check_owner()
+        key = self._continuation_key()
+        self._continuation_lock()
+        self._continuation_mirror_lock()
+        adopted = self._adopted_continuation(key)
+        if adopted is not None:
+            return adopted
+        adopted = self._already_continued()
+        if adopted is not None:
+            _logger.info(
+                "Session %s: a repeated continuation found the conversation "
+                "already resumed as workstream %s; adopting it",
+                self.id, self.ws_id or "",
+            )
+            return adopted
+        return self.continue_conversation()
+
+    def _already_continued(self):
+        """The resume THIS row already had, if it had one and it still stands.
+
+        The second half of the idempotency rule, and the half the key cannot
+        answer on its own. A RESUME moves the row's `ws_id` to the fork, so a
+        retry that arrives after the first attempt committed derives a key from
+        the FORK — a different value — and `_adopted_continuation()` would find
+        nothing and fork again. What the retry CAN see is the effect: the row
+        was continued (`continuation_path == 'resumed'`) and it is usable again
+        (not `closed`, not `remote_gone`).
+
+        Three states have to stay apart, and the tests pin all three:
+
+        * **continued and usable** — a retry, or a second tab a moment late.
+          Adopt: the conversation is already open and the message belongs in it.
+        * **closed again** — the user closed the fork on purpose, so the next
+          message is a NEW continuation of a DIFFERENT workstream. Not adopted;
+          the key derived from the fork names it and no row carries it yet.
+        * **never continued** — `continuation_path` empty. Not adopted.
+
+        A revive needs none of this: it makes a new row and leaves the original
+        untouched, so the original's `ws_id` never moves and a retry derives the
+        same key the new row carries
+        (`_adopted_continuation()`).
+        """
+        self.ensure_one()
+        if self.continuation_path != "resumed":
+            return None
+        if self.state == "closed" or self.remote_gone:
+            return None
+        return {
+            "path": "resumed",
+            "session_id": self.id,
+            "condensed": False,
+            "reason": "",
+            "ws_id": self.ws_id or "",
+            # This call changed nothing — the earlier one did.
+            "resumed": False,
+            "method": "reused",
+            "tier": "",
+            "adopted": True,
+        }
 
     def action_rename(self, name):
         """Give this conversation a name of the user's own (OTI-5866).
