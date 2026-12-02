@@ -1780,11 +1780,12 @@ class TurnstoneSession(models.Model):
         **A state this module does not recognise is treated as in flight**, which
         is the same conservative reading `_map_state` takes by mapping it to
         ``thinking``: not knowing what the server meant is not evidence that a
-        message stopped waiting. ``draft`` (nothing has started, so there is
-        nothing for a queue to sit behind) and the two terminal values (``error``,
-        ``closed``) are the ones that clear it.
+        message stopped waiting. The values that clear it are the ones where a
+        queue is impossible: ``idle`` (the turn ended), ``error`` (it failed),
+        ``closed`` (nothing will run again) and ``draft`` (nothing has started, so
+        there is no turn for a message to sit behind).
         """
-        return mapped_state not in ("idle", "error", "closed")
+        return mapped_state not in ("idle", "error", "closed", "draft")
 
     def _sync_subagents(self):
         """Upsert the children currently visible, and mark the rest finished."""
