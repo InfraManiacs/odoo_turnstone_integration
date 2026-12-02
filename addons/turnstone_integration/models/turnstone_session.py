@@ -174,7 +174,37 @@ class TurnstoneSession(models.Model):
     )
     has_queued_message = fields.Boolean(
         readonly=True,
-        help="A message is waiting behind the turn currently in flight.",
+        help="A message is waiting behind the turn currently in flight.\n\n"
+             "Written from what Turnstone answered the send with, not guessed: "
+             "true only for a `queued` response (the interjection queue or the "
+             "deferred-send list), and false again as soon as a sync sees "
+             "positive evidence the turn is no longer in flight. A refused send "
+             "(`queue_full`, `attachments_busy`) never sets it — that message "
+             "was not accepted at all and belongs back with its sender.",
+    )
+    #: WHICH promise a queued message is on. False whenever nothing is waiting.
+    #:
+    #: 1.8.3 gives `queued` two meanings and they are not interchangeable: an
+    #: interjection is folded into the live turn's queue and may be COALESCED
+    #: with another message, while a deferred send "dispatches as an ordinary
+    #: full-fidelity send afterwards". Telling a user the first when the server
+    #: meant the second is the kind of wrong indicator that is worse than none,
+    #: so the distinction is stored rather than flattened into the flag above.
+    queued_deferred = fields.Boolean(
+        readonly=True,
+        help="Whether the message waiting behind the turn is on Turnstone's "
+             "deferred-send list rather than the live turn's interjection "
+             "queue. Only meaningful while `has_queued_message` is true.",
+    )
+    #: The handle `DELETE .../send` takes to take the queued message back.
+    #:
+    #: Empty whenever nothing is queued. Kept on the session because it is the
+    #: ONLY way to retract a message: 1.8.3's `DequeueRequest` requires it, and
+    #: a client that did not store it has nothing to name (OTI-5947 §2.4).
+    queued_msg_id = fields.Char(
+        readonly=True, copy=False,
+        help="Turnstone's id for the message waiting behind the turn, as the "
+             "send response gave it. Used to drop it without stopping the turn.",
     )
     tool_call_count = fields.Integer(readonly=True)
     token_count = fields.Integer(readonly=True)
@@ -572,12 +602,16 @@ class TurnstoneSession(models.Model):
     def _send_once(self, body):
         """Deliver one message to Turnstone and mirror it, at most once.
 
-        Two halves, deliberately separated:
+        Three halves, deliberately separated:
 
         1. **The remote half** — create-or-send. Exactly one call, and the call
            is what may be retried only by being idempotent (the create: see
            `_client_ws_id`) rather than by being re-executed.
-        2. **The local half** — the "working" flag, the audit row, the synced
+        2. **The verdict** — what the server said it did with the message
+           (`SendOutcome` from `TurnstoneClient.send`). A refusal stops here,
+           before anything local is written; a queue is written to the session
+           so the chat can show it; a dispatch clears it.
+        3. **The local half** — the "working" flag, the audit row, the synced
            mirror. None of it may raise a retryable conflict, because by then
            the message is already delivered (`_no_replay`).
 
@@ -587,9 +621,18 @@ class TurnstoneSession(models.Model):
         """
         self.ensure_one()
         if not self.ws_id:
+            # A create has no `SendResponse`: `POST .../workstreams/new` answers
+            # with the workstream it made, not with a send status. So there is
+            # nothing to read here, and `send_status` stays empty rather than
+            # being filled in with an `ok` nobody said. A brand-new workstream
+            # has no turn in flight to queue behind either, so the waiting
+            # flags stay where they are (false).
             self._ensure_started(first_message=body)
+            outcome = None
         else:
-            self.connection_id._client().send(self.ws_id, body, kind=self.kind)
+            outcome = self.connection_id._client().send(
+                self.ws_id, body, kind=self.kind,
+            )
 
         # Only a session that HAS a workstream can be working. This is a
         # backstop, not the primary check: _ensure_started raises rather than
@@ -604,16 +647,89 @@ class TurnstoneSession(models.Model):
                 "This session has no Turnstone workstream, so the message was not "
                 "sent. Nothing was recorded as working.",
             ))
-        # The message is delivered from here on. Nothing below may raise a
-        # retryable conflict: see `_no_replay`.
+
+        # A REFUSAL is not a send. `queue_full` and `attachments_busy` are the
+        # server declining the message: nothing was dispatched, nothing will
+        # arrive later, and the text still belongs to the person who wrote it.
+        # So this raises BEFORE a single local write, and the raise is a
+        # `UserError` rather than a retryable conflict, which means Odoo's
+        # `service.model.retrying()` does not re-run the handler (no duplicate
+        # delivery) and the controller returns the sentence to the composer,
+        # whose `failedSend` puts the draft back. Writing `thinking` here would
+        # be the ghost this method's docstring is about, in its newest form: a
+        # session claiming to work on a message the server never took.
+        if outcome is not None and outcome.refused:
+            raise TurnstoneError(self._refused_send_message(outcome))
+
+        # What the send established, before the mirror is consulted. The three
+        # fields are written together, from the response, because they are one
+        # fact: "a message is waiting, on this promise, under this id".
+        #
+        # * queued -> it is waiting, and on which list;
+        # * ok     -> the agent has it, so nothing is waiting any more;
+        # * None   -> a create, which has no `SendResponse` and leaves the (empty)
+        #             flags alone;
+        # * unknown -> the server grew an answer this module does not know. It
+        #              must not read as `ok` (that is the one reading that says
+        #              "delivered"), and it must not read as queued either (it
+        #              would have no drain to clear it). Leaving the fields
+        #              untouched is the honest third option; the client logs the
+        #              raw value, so a likely-bug is visible rather than silently
+        #              normalised.
+        seed_vals = {}
+        if outcome is not None:
+            if outcome.queued:
+                seed_vals.update({
+                    "has_queued_message": True,
+                    "queued_deferred": outcome.deferred,
+                    "queued_msg_id": outcome.msg_id or False,
+                })
+            elif outcome.dispatched:
+                # The turn is in flight and the queue behind it was just
+                # drained into it (or there never was one): either way nothing
+                # is waiting now. A fresh send is the ONLY positive evidence
+                # available here that the previous queue was dispatched, and it
+                # is real evidence -- `ok` means the server took this message
+                # as a new turn rather than folding it into one.
+                seed_vals.update({
+                    "has_queued_message": False,
+                    "queued_deferred": False,
+                    "queued_msg_id": False,
+                })
+
+        # The message is delivered (or held) from here on. Nothing below may
+        # raise a retryable conflict: see `_no_replay`.
+        vals = {
+            "state": "thinking",
+            "last_activity": fields.Datetime.now(),
+        }
+        vals.update(seed_vals)
         with self._no_replay("recording a send"):
-            self.sudo().write({
-                "state": "thinking", "last_activity": fields.Datetime.now(),
-            })
+            self.sudo().write(vals)
             self.env["turnstone.audit.log"].log(
                 "message_send", session=self, detail=body[:500],
             )
         return self.sync_from_server()
+
+    def _refused_send_message(self, outcome):
+        """What to tell the person whose message the server would not take.
+
+        A refusal is not a failure to explain in machine words: the text is
+        still theirs, and what they need to know is whether to try again now or
+        wait. The two documented refusals have different answers, so they get
+        different sentences rather than one "send failed".
+        """
+        if outcome.status == "queue_full":
+            return _(
+                "Turnstone refused the message: the agent's queue is full. "
+                "Nothing was sent and your text is still here — try again in "
+                "a moment.",
+            )
+        return _(
+            "Turnstone refused the message: files cannot ride a queued turn. "
+            "Nothing was sent and your text is still here — wait for the agent "
+            "to finish, then send it.",
+        )
 
     def action_send(self, body):
         """Send a user message and mirror it immediately.
@@ -699,11 +815,43 @@ class TurnstoneSession(models.Model):
         return self.sync_from_server(authoritative=True)
 
     def action_cancel_queued(self):
-        """Drop a message queued behind the in-flight turn, leaving the turn alone."""
+        """Drop a message queued behind the in-flight turn, leaving the turn alone.
+
+        This is not a second Stop: the turn in flight keeps running and the
+        agent is not told anything. Only the message the user sent while it was
+        busy is retracted, by the `msg_id` the queued send answered with.
+
+        Clearing the local flag here, rather than leaving it to the next sync, is
+        the only answer that is honest about what happened: this call IS the
+        positive evidence that nothing is queued any more. The next sync could
+        not supply it — the session is still ``thinking`` (the turn was never
+        stopped), which is exactly the state `_queue_vals` must leave alone.
+        """
         self.ensure_one()
         self._check_owner()
-        if self.ws_id:
-            self.connection_id._client().cancel_queued(self.ws_id, kind=self.kind)
+        if not self.ws_id:
+            raise UserError(_("This session has not started."))
+        if not self.has_queued_message:
+            # Nothing to drop. Saying so beats sending a DELETE whose only
+            # possible answer is `not_found`, and it keeps a stale click from
+            # looking like it did something.
+            return self.sync_from_server()
+        result = self.connection_id._client().cancel_queued(
+            self.ws_id, self.queued_msg_id, kind=self.kind,
+        ) or {}
+        # `removed` means the queue had it; `not_found` means it did not (already
+        # dispatched, or dropped by a previous click). Both mean "it is not going
+        # to be sent", which is what the click asked for, so both clear the flag.
+        # Written through `_no_replay` because the DELETE has already happened:
+        # a raise here would have Odoo re-run the handler and send it again.
+        if result.get("status") in ("removed", "not_found"):
+            with self._no_replay("recording a dequeue"):
+                self.sudo().write({
+                    "has_queued_message": False,
+                    "queued_deferred": False,
+                    "queued_msg_id": False,
+                    "last_activity": fields.Datetime.now(),
+                })
         return self.sync_from_server()
 
     def action_cancel_generation(self):
@@ -1441,6 +1589,13 @@ class TurnstoneSession(models.Model):
             "token_count": 0,
             "context_ratio": 0.0,
             "last_activity": fields.Datetime.now(),
+            # A workstream Turnstone does not have cannot be holding a message.
+            # The queue is node-local and in-memory, so a forgotten workstream
+            # has taken it with it -- but say so rather than leaving a flag up
+            # over a session that will never move again.
+            "has_queued_message": False,
+            "queued_deferred": False,
+            "queued_msg_id": False,
         }
         if not keep_transcript:
             vals["state"] = "error"
@@ -1537,6 +1692,7 @@ class TurnstoneSession(models.Model):
             vals["activity_state"] = live["activity_state"] or False
         if live or persisted:
             vals["last_activity"] = fields.Datetime.now()
+        vals.update(self._queue_vals(vals.get("state") or self.state))
 
         if persisted.get("kind"):
             vals["kind"] = persisted["kind"]
@@ -1565,6 +1721,69 @@ class TurnstoneSession(models.Model):
         # made it look gone before.
         vals["remote_gone"] = False
         return vals
+
+    def _queue_vals(self, mapped_state):
+        """Whether the message waiting behind the turn is still waiting.
+
+        **There is no queue key in a detail response.** 1.8.3 publishes no "list
+        my queued messages" endpoint and no queue field on ``live`` or
+        ``persisted`` (OTI-5947 §1.4, re-checked against the mock's detail body
+        and against the 450 KB spec), so a poll cannot be TOLD that a message is
+        still held. Inventing a queue field, or reading one of the nearby
+        strings as one, is the "wrong indicator is worse than none" failure this
+        ticket exists to avoid.
+
+        What a poll does have is the one structural fact a queue depends on: **a
+        queued message can only exist behind a turn that is in flight.** So:
+
+        * ``thinking`` / ``attention`` — the turn is running or parked on a
+          human. A message queued behind it may still be waiting, and this
+          response says nothing either way, so the flag is left ALONE. Not
+          raised: a poll is not evidence a send was queued.
+        * ``idle`` / ``error`` / ``closed`` — no turn is in flight. Whatever was
+          queued behind it was therefore dispatched into it, or dropped with it
+          (the queue is node-local and in-memory, so a restart drops it —
+          `deferred` especially). Either way it is not waiting any more, and
+          that is the ONE draining signal this API offers cleanly.
+        * unknown / absent — a state this module does not know is not evidence
+          about the queue, so the flag is left alone. `_map_state` reads an
+          unknown state as ``thinking``, so keeping the flag is also the only
+          answer consistent with the state the user is shown.
+
+        The gap this admits, stated rather than papered over: while a long turn
+        is still running after the server has already folded the queued message
+        in, ``state`` is still ``thinking`` and the flag stays up until the turn
+        finishes (or until a Remove clears it, which `action_cancel_queued`
+        does). It cannot tell "folded in and running" from "still waiting",
+        because the API draws no such distinction. It clears a few seconds late
+        in that window; it never clears early and never stays stuck.
+        """
+        if self.has_queued_message and not self._state_in_flight(mapped_state):
+            return {
+                "has_queued_message": False,
+                "queued_deferred": False,
+                "queued_msg_id": False,
+            }
+        return {}
+
+    @staticmethod
+    def _state_in_flight(mapped_state):
+        """Whether a turn could be in flight, given a state `_detail_vals` set.
+
+        Read off the state the SESSION will carry rather than the raw string, so
+        the queue flag and the label in the header can never disagree. The two
+        in-flight values are ``thinking`` (a turn is running) and ``attention``
+        (a tool call is parked, so the turn is not finished and its queue has not
+        drained).
+
+        **A state this module does not recognise is treated as in flight**, which
+        is the same conservative reading `_map_state` takes by mapping it to
+        ``thinking``: not knowing what the server meant is not evidence that a
+        message stopped waiting. ``draft`` (nothing has started, so there is
+        nothing for a queue to sit behind) and the two terminal values (``error``,
+        ``closed``) are the ones that clear it.
+        """
+        return mapped_state not in ("idle", "error", "closed")
 
     def _sync_subagents(self):
         """Upsert the children currently visible, and mark the rest finished."""
@@ -2278,6 +2497,13 @@ class TurnstoneSession(models.Model):
             # back to history while a live view exists.
             "archive": rec._archive_payload(),
             "supports_attachments": rec.supports_attachments,
+            # Is a message waiting behind the turn, and on which promise? The
+            # `msg_id` is on the wire because the Remove control (#5951) has to
+            # name the message to retract it — 1.8.3's `DequeueRequest` requires
+            # the id, and this payload is the only place the browser can get it.
+            "has_queued_message": rec.has_queued_message,
+            "queued_deferred": rec.queued_deferred,
+            "queued_msg_id": rec.queued_msg_id or None,
             "activity": rec.activity or "",
             "activity_state": rec.activity_state or "",
             "tool_calls": rec.tool_call_count,
