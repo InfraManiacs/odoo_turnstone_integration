@@ -13,6 +13,8 @@ from . import turnstone_session
 from . import turnstone_session_group
 from . import turnstone_session_preference
 from . import turnstone_message
+from . import turnstone_turn
 from . import turnstone_subagent
 from . import turnstone_linked_record
 from . import res_config_settings
+from . import res_users

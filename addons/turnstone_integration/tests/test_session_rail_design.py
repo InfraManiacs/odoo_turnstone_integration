@@ -199,12 +199,23 @@ class TestSessionRailDesign(TransactionCase):
         for value in ("#0f0f10", "#c9c9c9", "#f8f7f5", "#37342f"):
             self.assertIn(value, self.scss, f"the v4 palette value {value} is gone")
 
-    def test_dark_is_reachable_without_javascript(self):
-        """Odoo 19 ships `$enable-dark-mode: false` and never writes
-        `data-bs-theme`, so the OS preference is what actually decides on a
-        stock install. Without this query there is no dark rail at all."""
-        self.assertIn("@media (prefers-color-scheme: dark)", self.scss)
+    def test_dark_is_reachable_without_the_operating_system(self):
+        """Dark is reachable, and the OS is not what reaches it.
+
+        Odoo 19 ships `$enable-dark-mode: false` and never writes
+        `data-bs-theme`, so the chat used to read `prefers-color-scheme` — the
+        machine's preference, not the user's-in-Odoo — and a dark desktop got a
+        dark rail inside light Odoo (OTI-5896 §1). The chat now sets
+        `data-bs-theme` on its own root from `res.users.turnstone_chat_theme`,
+        so the attribute block IS the dark rail, and the media query is gone.
+        """
         self.assertIn('[data-bs-theme="dark"]', self.scss)
+        self.assertIn('[data-bs-theme="light"]', self.scss)
+        self.assertNotIn(
+            "prefers-color-scheme",
+            self.scss,
+            "the OS preference must not decide the rail's palette again",
+        )
 
     # -- acceptance criterion 3: nothing from the cut list -------------------
 
@@ -302,9 +313,16 @@ class TestSessionRailDesign(TransactionCase):
     def test_a_row_shows_what_the_payload_actually_carries(self):
         """Name, relative time from `last_activity`, agent · message count,
         preview and the waiting indicator — each one bound to its field, with
-        the unbacked ones conditional rather than substituted."""
+        the unbacked ones conditional rather than substituted.
+
+        The name is bound through `this.railLabel(row)` rather than `row.name`
+        (OTI-5902): the title slot applies the precedence user rename / adopted
+        title → derived first-message label → placeholder, and `railRowLabel`
+        is where that order lives. It still reads `row.name`, so this is the
+        same binding with one documented step between the field and the text.
+        """
         for binding in (
-            "row.name",
+            "this.railLabel(row)",
             "this.timeFor(row)",       # last_activity (openedAt in Recents, OTI-5876)
             "row.agent_name",
             "this.countLabel(row)",    # message_count

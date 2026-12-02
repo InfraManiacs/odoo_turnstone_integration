@@ -246,6 +246,47 @@ class MockTurnstone:
         """Shorthand for `seed` with a pinned id and a transcript."""
         return self.seed(kind=kind, ws_id=ws_id, messages=messages, **fields)
 
+    # -- retention (OTI-5908), used by the durability suite ---------------
+    #
+    # Retention is OFF by default, so a test that wants a workstream to be
+    # *forgotten* has to ask for it. These three wrap the mock's control plane
+    # (`POST/GET /v1/api/admin/mock/retention`, `POST .../expire/{ws_id}`) so a
+    # durability test does not hand-roll JSON and get a shape wrong.
+
+    def set_retention(self, **policy):
+        """Turn the mock's retention policy on, at runtime.
+
+        Runtime rather than environment on purpose: `docker-compose.test.yml`
+        starts ONE mock for a whole run, so a policy set through the environment
+        would apply to every other suite too. `reset()` restores the startup
+        policy, so a test that sets it here leaks nothing.
+
+        Fields: ``max_workstreams``, ``age_seconds`` (0 or None = that limit
+        off), ``sweep`` (default true — apply it now).
+        """
+        return self._call("POST", "/retention", policy)
+
+    def retention(self):
+        """The policy in force and the tombstone log of what was forgotten.
+
+        ``current`` is the live policy, ``startup`` what the server launched
+        with, ``expired`` the tombstones — which is how a test distinguishes
+        "the mock expired it" from "it never existed", since a 404 cannot.
+        """
+        return self._call("GET", "/retention")
+
+    def expire_workstream(self, ws_id, reason=None):
+        """Forget one workstream NOW, whatever the policy says.
+
+        The workstream is **deleted**, not emptied, so every read surface answers
+        ``404 {"error": "workstream not found"}`` from the next request — which
+        is the shape `sync_from_server` keys on. A 404 is the endpoint's answer
+        for an id the mock does not hold, which `_call` reports as an assertion
+        naming the likely cause.
+        """
+        payload = {"reason": reason} if reason else None
+        return self._call("POST", "/expire/%s" % ws_id, payload)
+
     def request_log(self, path_prefix=None, method=None, limit=100):
         """What the mock received, newest last. Never records the token."""
         params = {"limit": limit}

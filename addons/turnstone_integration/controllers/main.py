@@ -114,9 +114,28 @@ class TurnstoneController(http.Controller):
                 "show_tool_calls": icp.get_param(
                     "turnstone_integration.show_tool_calls", "True"
                 ) in ("True", "true", "1", True),
+                # The caller's own palette, read at boot so the first paint is
+                # already correct rather than flashing light and then repainting.
+                # Odoo has no theme setting to inherit (see models/res_users.py),
+                # so this field IS the answer; the default is light.
+                "chat_theme": self._chat_theme(),
             }
         except (UserError, AccessError) as exc:
             return self._error(exc)
+
+    @staticmethod
+    def _chat_theme():
+        """The caller's stored chat palette, `light` when it is somehow unset.
+
+        Read off the caller's own record, which they may always read. `or
+        "light"` covers a row written before the field existed (NULL) and any
+        future value this module does not recognise: the client renders what it
+        is told, so an unknown string would mean no `data-bs-theme` at all and
+        the stylesheet's light default — saying `light` here is the same answer
+        and one the client can act on.
+        """
+        theme = request.env.user.turnstone_chat_theme
+        return theme if theme in ("light", "dark") else "light"
 
     def _session_list(self, include_id=None):
         """Sessions for the sidebar.
@@ -138,38 +157,61 @@ class TurnstoneController(http.Controller):
           ignored rather than raising: a malformed hint must not cost the user
           their whole sidebar.
 
-        Access is the record rules' decision, not this method's: the search
-        below runs as the caller, so a user sees their own sessions and a
-        manager sees all — never another user's, and never another company's
-        (the connection rule scopes the servers).
+        **The rail is the caller's own sessions for everyone, managers
+        included.** Access *per se* is the record rules' decision — this method
+        never widens or narrows what a user may read — but a listing is a
+        different question from a permission, and the rules cannot answer it:
+        `rule_session_manager` is `[(1, '=', 1)]`, deliberately, so a manager's
+        `search()` returns every session in the database. That is right for the
+        **Sessions table view** and for opening any session by id (deep links,
+        `action_open_chat`), and wrong for a sidebar: an admin's rail was every
+        user's chats, which is a sea of other people's work rather than a list
+        of their own.
+
+        So the owner is an explicit term on every search below, and the record
+        rules still apply on top of it: `user_id` narrows a manager's view to
+        their own sessions, and the ordinary user's `rule_session_own` already
+        says the same thing. `include_id` does not widen it either — it rescues
+        a row from outside the two tiers, not from another owner. Neither the
+        rule nor the table view changes.
         """
+        owner = request.env.user
         Session = request.env["turnstone.session"]
         # Two tiers, because one window over everything lets a long history of
         # closed chats push a live one out of the sidebar. Open sessions keep
         # the original 60-row budget; closed ones are appended after them,
         # bounded, so a chat the user closed stays reachable without ever
         # displacing work in progress.
-        sessions = Session.search([("state", "!=", "closed")], limit=60)
-        closed = Session.search(
-            [("state", "=", "closed"), ("id", "not in", sessions.ids)], limit=20,
+        sessions = Session.search(
+            [("user_id", "=", owner.id), ("state", "!=", "closed")], limit=60,
         )
+        closed = Session.search([
+            ("user_id", "=", owner.id),
+            ("state", "=", "closed"),
+            ("id", "not in", sessions.ids),
+        ], limit=20)
         sessions |= closed
         # The session being opened may be older than either window (a long
         # sidebar), so fetch it explicitly rather than dropping the user onto a
-        # conversation that appears nowhere. Through search(), not browse(): the
-        # record rules still decide whether it comes back.
+        # conversation that appears nowhere. Still the caller's own: the hint
+        # names a row, it does not lend one.
         keep = self._as_ids(include_id)
         missing = [i for i in keep if i not in sessions.ids]
         if missing:
-            sessions |= Session.search([("id", "in", missing)])
+            sessions |= Session.search([
+                ("user_id", "=", owner.id), ("id", "in", missing),
+            ])
 
         # Pull in subagents of everything listed, whatever their state. A
         # coordinator closes its children when it is done, so filtering them out
         # would make the tree appear only while you happen to be standing on a
-        # child — it would vanish the moment you went back to the parent.
+        # child — it would vanish the moment you went back to the parent. The
+        # roll-up follows the caller's own sessions, so it cannot reach into
+        # somebody else's tree: `parent_ws` is drawn from the rows above.
         parent_ws = [s.ws_id for s in sessions if s.ws_id]
         if parent_ws:
             children = Session.search([
+                ("user_id", "=", owner.id),
                 ("parent_ws_id", "in", parent_ws),
                 ("id", "not in", sessions.ids),
             ], limit=60)
@@ -270,7 +312,7 @@ class TurnstoneController(http.Controller):
             if kind not in ("interactive", "coordinator"):
                 kind = "interactive"
             session = request.env["turnstone.session"].create({
-                "name": name or _("New session"),
+                "name": name or request.env["turnstone.session"].placeholder_name(),
                 "connection_id": conn.id,
                 "skill": skill or False,
                 "persona": persona or False,
@@ -295,6 +337,24 @@ class TurnstoneController(http.Controller):
         This is the path users should normally take: the agent already carries a
         valid kind/skill/persona/model combination, so the quiet failure mode
         (an interactive session asked to fan out) cannot happen by accident.
+
+        The name seeds the PLACEHOLDER (`New session`), not `agent.name`. That
+        looks backwards — the agent's name is more informative than
+        "New session" — but it is the one thing that made a title impossible on
+        this path: `_detail_vals()` adopts Turnstone's own title only while the
+        name still reads as the placeholder, precisely so a user's rename
+        survives every poll (OTI-5866). Seeding `agent.name` made that gate
+        false from the first instant, so every chat started here was stamped
+        with the agent's name for its whole life, and the rail showed one
+        `Mock Chat Agent` row after another (OTI-5902).
+
+        The agent's name is not lost: it is `agent_id`, which the rail draws as
+        the row's own meta line (`row.agent_name`), and which the row sheet and
+        the Sessions list read. What the title slot holds is the conversation's
+        own title once Turnstone has one — and until then the rail stands in the
+        first user message (`railRowLabel` in `turnstone_local_state.js`), which
+        distinguishes two chats of the same agent in a way the agent's name
+        never could.
         """
         try:
             self._require_user()
@@ -309,8 +369,9 @@ class TurnstoneController(http.Controller):
                     detail=_("Tried to start an agent they are not permitted to use."),
                 )
                 raise
-            session = request.env["turnstone.session"].create({
-                "name": name or agent.name,
+            Session = request.env["turnstone.session"]
+            session = Session.create({
+                "name": name or Session.placeholder_name(),
                 "connection_id": agent.connection_id.id,
                 "agent_id": agent.id,
                 "kind": agent.kind,
@@ -669,6 +730,39 @@ class TurnstoneController(http.Controller):
         except (UserError, AccessError) as exc:
             return self._error(exc)
 
+
+    @http.route("/turnstone/chat/theme", type="jsonrpc", auth="user")
+    def chat_theme(self, theme=None):
+        """Read, or set, the caller's own chat palette.
+
+        A route rather than a direct `res.users` write from the client, for the
+        reason every other write in this module is a route: the browser talks to
+        this module and the module talks to Odoo. It also gives one place to
+        refuse a value the field would refuse anyway, in words a user can read.
+
+        Only ever the caller's own record — `request.env.user`, never an id from
+        the request. A chat palette is a personal choice, and accepting a
+        `user_id` here would turn a cosmetic setting into a way to write on
+        somebody else's user record. `SELF_WRITEABLE_FIELDS` in
+        models/res_users.py is the second half of the same promise: it is what
+        lets an ordinary user write this one field on their own record, and it
+        cannot be used against anyone else's.
+
+        With no `theme`, it answers with the current value — the same payload
+        shape the write returns, so a client can use one handler for both.
+        """
+        try:
+            self._require_user()
+            if theme is not None:
+                if theme not in ("light", "dark"):
+                    raise UserError(
+                        _("A chat theme is either light or dark, not %(theme)s.",
+                          theme=theme)
+                    )
+                request.env.user.turnstone_chat_theme = theme
+            return {"theme": self._chat_theme()}
+        except (UserError, AccessError) as exc:
+            return self._error(exc)
 
     @http.route("/turnstone/session/send", type="jsonrpc", auth="user")
     def session_send(self, session_id, body):

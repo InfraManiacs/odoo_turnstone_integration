@@ -1,0 +1,128 @@
+# The PERSISTENT local development stack: Postgres + Odoo + the mock Turnstone,
+# with the addon mounted read-write and reloading in place.
+#
+# Driven by scripts/dev-up.sh and scripts/dev-down.sh — read those first. This
+# file is deliberately a *third* compose file, next to docker-compose.yml (the
+# bare Odoo stack) and docker-compose.test.yml (throwaway test runs):
+#
+#   docker-compose.yml       one Odoo + one Postgres, database `turnstone`,
+#                            no mock, no users, no seeded data.
+#   docker-compose.test.yml  throwaway; the project name and volume are a run
+#                            id, torn down with `down -v` after the suite.
+#   docker-compose.dev.yml   this one. A STABLE project name (`oti_dev`) and a
+#                            STABLE volume, so the database, the users and the
+#                            seeded sessions survive `dev-down.sh` and come
+#                            back on `dev-up.sh`. That is the whole point: the
+#                            owner clicks around in this stack for days.
+#
+# The project name is not a variable and cannot be overridden by an environment
+# variable that happens to be set: `name:` below is literal `oti_dev`, and the
+# script passes `-p oti_dev` on top of it. A rename here would create a second
+# volume and silently lose the seeded database, which is exactly the failure
+# mode this file exists to prevent.
+#
+# Every host port is offset from the 8069/8072 that docker-compose.yml uses and
+# binds on 127.0.0.1, because this machine routinely has a dozen other Odoo
+# stacks up. If a port is still taken, scripts/dev-up.sh finds a free one and
+# tells you which.
+name: oti_dev
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: odoo
+      POSTGRES_PASSWORD: odoo
+      POSTGRES_DB: postgres
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      # Named and explicitly pinned, so `docker compose -p oti_dev down` can
+      # never take it and the next `up` finds the existing database. Only
+      # `dev-down.sh --purge` removes it.
+      - db-data:/var/lib/postgresql/data/pgdata
+    healthcheck:
+      # Odoo's entrypoint does not wait for Postgres, and a cold volume takes
+      # long enough to initialise that Odoo loses the race and exits.
+      test: ["CMD-SHELL", "pg_isready -U odoo -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  mock-turnstone:
+    image: python:3.12-slim
+    # The mock is stdlib-only, so there is no image to build and nothing to
+    # install: mount the source (read-only — a dev stack must not leave
+    # __pycache__ in the working tree) and run it.
+    environment:
+      MOCK_TURNSTONE_HOST: 0.0.0.0
+      MOCK_TURNSTONE_PORT: "8099"
+      MOCK_TURNSTONE_TOKEN: ${OTI_DEV_MOCK_TOKEN:?scripts/dev-up.sh sets OTI_DEV_MOCK_TOKEN}
+      # Only /health is unauthenticated, so the container healthcheck can run
+      # without holding the token. Every real endpoint still checks it.
+      MOCK_TURNSTONE_HEALTH_PUBLIC: "1"
+      MOCK_TURNSTONE_LOG_LEVEL: ${OTI_DEV_MOCK_LOG_LEVEL:-INFO}
+    volumes:
+      - ./docker/mock-turnstone:/app:ro
+    working_dir: /app
+    command: ["python", "server.py"]
+    ports:
+      # Optional, and only for poking the mock by hand (curl the control plane
+      # to reseed without going through Odoo). Odoo talks to it over the
+      # compose network by service name, so this is not needed by the stack.
+      - "127.0.0.1:${OTI_DEV_MOCK_PORT:-8199}:8099"
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8099/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  odoo:
+    image: ${OTI_DEV_ODOO_IMAGE:-odoo:19.0-20260926}
+    depends_on:
+      db:
+        condition: service_healthy
+      mock-turnstone:
+        condition: service_healthy
+    ports:
+      # 127.0.0.1, not 0.0.0.0: this is a laptop stack with a trivial admin
+      # password and it must not be reachable from the network.
+      - "127.0.0.1:${OTI_DEV_ODOO_PORT:-8169}:8069"
+      - "127.0.0.1:${OTI_DEV_LONGPOLL_PORT:-8172}:8072"
+    environment:
+      # New in 19.0: PGHOST/PGPORT/PGUSER/PGPASSWORD are Odoo's own option env
+      # vars (see odoo/tools/config.py), so these reach the process without a
+      # -c file and without the entrypoint's wait-for-psql guess.
+      PGHOST: db
+      PGPORT: "5432"
+      PGUSER: odoo
+      PGPASSWORD: odoo
+    volumes:
+      # READ-WRITE, unlike the test stack: this is the point of a dev
+      # environment. Edit a Python file and --dev=reload picks it up; edit a
+      # view/asset and `dev-up.sh --update` re-loads the module.
+      - ./addons:/mnt/extra-addons:rw
+      - ./config:/etc/odoo:ro
+      # The filestore, on its own volume next to the database. Attachments
+      # written through the addon have to outlive a container restart the same
+      # way the database does.
+      - odoo-data:/var/lib/odoo
+    command: >
+      odoo
+      --config=/etc/odoo/odoo.conf
+      --database=${OTI_DEV_DB:-turnstone_dev}
+      --db_host=db
+      --db_port=5432
+      --db_user=odoo
+      --db_password=odoo
+      --dev=reload,qweb,xml
+
+volumes:
+  # Pinned rather than derived from the project name. `oti_dev_db-data` is the
+  # name a developer and a support script can both predict, and it cannot be
+  # adopted by a compose project whose name happens to collide: the test stack
+  # uses `oti_test_*` names by construction.
+  db-data:
+    name: oti_dev_db-data
+  odoo-data:
+    name: oti_dev_odoo-data

@@ -405,9 +405,20 @@ class TestConversationDesign(TransactionCase):
             )
 
     def test_dark_and_light_reach_the_conversation(self):
-        """Odoo 19 never writes `data-bs-theme`, so `prefers-color-scheme` is
-        what decides on a stock install; the forced attribute is honoured too."""
-        self.assertIn("@media (prefers-color-scheme: dark)", self.raw_scss)
+        """The palette is an explicit attribute, and NOT the OS preference.
+
+        Odoo 19 has no user theme setting at all, so `prefers-color-scheme` was
+        the chat inventing one — the operating system's, which is a fact about
+        the machine, not about the person using Odoo. It is why a dark desktop
+        painted a dark chat inside Odoo's light chrome (OTI-5896 §1). The two
+        attribute blocks are the switch now, and the light tokens above them
+        are the unconditional default.
+        """
+        self.assertNotIn(
+            "prefers-color-scheme",
+            _strip_comments(self.raw_scss),
+            "the OS preference must not decide the chat's palette again",
+        )
         self.assertIn('[data-bs-theme="dark"]', self.raw_scss)
         self.assertIn('[data-bs-theme="light"]', self.raw_scss)
 

@@ -106,6 +106,18 @@ export class TurnstoneChat extends RailMixin(Component) {
             busy: null,
             adoptWsId: "",
             isManager: false,
+            // The chat's own palette: "light" or "dark", from the user's stored
+            // preference (`res.users.turnstone_chat_theme`) and changed by the
+            // rail's switch. Light until bootstrap answers, so the first paint
+            // is never dark by accident — Odoo is light, and the chat matches
+            // the chrome around it.
+            //
+            // NOT read from `prefers-color-scheme`: Odoo 19 has no user theme
+            // setting to inherit (see static/src/scss/turnstone_chat.scss and
+            // models/res_users.py), and reading the operating system was the
+            // bug — a dark desktop painted a dark chat inside light Odoo.
+            chatTheme: "light",
+            themeBusy: false,
         });
 
         // Rendered markdown is cached per message id + body so a poll that
@@ -189,7 +201,7 @@ export class TurnstoneChat extends RailMixin(Component) {
                 }
             },
             () => {
-                const msgs = this.state.session?.messages ?? [];
+                const msgs = this.threadMessages;
                 return [
                     msgs.length,
                     msgs.length ? (msgs[msgs.length - 1].body || "").length : 0,
@@ -217,6 +229,10 @@ export class TurnstoneChat extends RailMixin(Component) {
         this.syncRailGroups(res);
         this.state.showTools = res.show_tool_calls !== false;
         this.state.isManager = !!res.is_manager;
+        // Applied before the first transcript renders, and re-applied on every
+        // bootstrap: the attribute lives on the chat root, so the token blocks
+        // in the stylesheet take over from the moment it is set.
+        this.state.chatTheme = res.chat_theme === "dark" ? "dark" : "light";
         this.idleInterval = Math.max(this.pollInterval * 3, 5000);
         this.pollInterval = res.poll_interval || 2000;
         this.state.newSession.connection_id =
@@ -577,6 +593,70 @@ export class TurnstoneChat extends RailMixin(Component) {
         }
         this.navStack.pop();
         await this.openSession(target.id, { push: false });
+    }
+
+    // -- the chat's own palette -------------------------------------------
+
+    /**
+     * `data-bs-theme` for the chat root.
+     *
+     * The stylesheet declares the light tokens unconditionally and the dark
+     * ones under `[data-bs-theme="dark"]`, so the whole switch is this one
+     * attribute — there is no per-rule colour to change, and a token the dark
+     * palette forgets cannot fall back to a light value.
+     *
+     * Set on `.o_turnstone_chat` itself, never on `html`: this module's palette
+     * must not repaint Odoo's chrome around the chat, and an ancestor attribute
+     * would also be picked up by anything else in the backend that honours it.
+     */
+    get chatThemeAttr() {
+        return this.state.chatTheme === "dark" ? "dark" : "light";
+    }
+
+    /**
+     * Switch the chat between light and dark, for this user, on the server.
+     *
+     * The attribute moves first, so the click is answered on the same frame —
+     * a palette that waits for a round-trip feels broken. If the write fails the
+     * attribute goes back and the server's own words are shown: a preference
+     * that only existed until the next reload would be worse than no switch.
+     *
+     * Deliberately not optimistic about the *stored* value: `state.chatTheme`
+     * follows the server's answer, so two tabs cannot disagree about what the
+     * next reload will show.
+     */
+    async toggleTheme() {
+        if (this.state.themeBusy) {
+            return;
+        }
+        const before = this.state.chatTheme;
+        const next = before === "dark" ? "light" : "dark";
+        this.state.themeBusy = true;
+        this.state.chatTheme = next;
+        try {
+            const res = await rpc("/turnstone/chat/theme", { theme: next });
+            if (res && res.error) {
+                this.state.chatTheme = before;
+                this.notification.add(res.error, {
+                    type: "danger",
+                    title: _t("Turnstone"),
+                });
+                return;
+            }
+            this.state.chatTheme = res && res.theme === "dark" ? "dark" : "light";
+        } catch (error) {
+            this.state.chatTheme = before;
+            const detail =
+                (error && error.data && error.data.message) || (error && error.message);
+            this.notification.add(
+                detail
+                    ? _t("The theme could not be saved (%(detail)s).", { detail })
+                    : _t("The theme could not be saved."),
+                { type: "danger", title: _t("Turnstone") }
+            );
+        } finally {
+            this.state.themeBusy = false;
+        }
     }
 
     get backTarget() {
@@ -1111,7 +1191,7 @@ export class TurnstoneChat extends RailMixin(Component) {
      */
     get conversation() {
         const session = this.state.session;
-        const msgs = session?.messages ?? [];
+        const msgs = this.threadMessages;
         const showTools = this.state.showTools;
         const sig = `${showTools}:` + msgs.map((m) => `${m.id}:${m.body?.length ?? 0}:${m.tool_names || ""}`).join("|");
         if (this._blocks && this._blocksSig === sig) {
@@ -1303,6 +1383,27 @@ export class TurnstoneChat extends RailMixin(Component) {
         return _t("%(keys)s · attach images, PDF, text/CSV/JSON", { keys });
     }
 
+    /**
+     * Whether the composer must not accept a message, and why.
+     *
+     * A closed session already had its own line; this adds the archived one.
+     * The server refuses a send to a forgotten workstream with a `UserError`
+     * (the honest error, kept), but offering a live-looking composer over a
+     * record of a dead conversation is exactly "presenting history as live" —
+     * the person types, presses send, and learns from a toast that the session
+     * they thought they were in does not exist. Saying it up front is the same
+     * fact, told before the mistake instead of after it.
+     */
+    get composerLocked() {
+        if (this.state.session?.state === "closed") {
+            return _t("This conversation is closed — it cannot take a new message.");
+        }
+        if (this.archivedTranscript) {
+            return _t("This is an archived conversation — Turnstone no longer has this workstream, so it cannot take a new message.");
+        }
+        return null;
+    }
+
     /** The header glyph: the same initial the rail's row draws for this session. */
     get sessionGlyph() {
         return glyphInitial(this.state.session?.name);
@@ -1351,8 +1452,16 @@ export class TurnstoneChat extends RailMixin(Component) {
             // server's note — which ends "so the transcript cannot be read any
             // more" — would sit above a transcript that is plainly readable.
             // Saying which copy this is resolves that: archived here, not lost.
+            //
+            // Three states, and the third is the one this line exists for: the
+            // session's own transcript survived the 404 (a closed session keeps
+            // its copy — `keep_transcript`), or the server offers the archive
+            // (`archive.available`, which it sets only over an EMPTY thread), or
+            // neither. Never say "nothing to show" while a transcript is on
+            // screen BELOW the notice.
+            const archived = this.archivedTranscript;
             const kept = (session.messages || []).length > 0;
-            const what = kept
+            const what = kept || archived
                 ? _t("The messages below are Odoo's own copy, kept when the server stopped reporting this session.")
                 : _t("There is no transcript to show: nothing could be read back from the server.");
             return {
@@ -1372,6 +1481,73 @@ export class TurnstoneChat extends RailMixin(Component) {
             };
         }
         return null;
+    }
+
+    /**
+     * The archived transcript the server offers, or null.
+     *
+     * The server decides this and the client does not second-guess it: it sets
+     * `available` only when Turnstone has answered 404 for the workstream AND
+     * the archive holds live turns. So an alive remote never reaches this — the
+     * live view is always preferred, because a live page is evidence and the
+     * archive is a reconstruction that may begin late (see `observed_from_start`).
+     *
+     * A session whose workstream is gone and whose archive is empty is the one
+     * case where this is null and `syncNotice` says so honestly: no fake empty
+     * thread, no invented history.
+     */
+    get archivedTranscript() {
+        const archive = this.state.session?.archive;
+        return archive && archive.available ? archive : null;
+    }
+
+    /**
+     * What the thread renders: the archived turns when they are all there is.
+     *
+     * ONE place decides, because two readers (`conversation` and the scroll
+     * effect's signature) must not disagree about whether the thread changed.
+     * The archived rows carry `archived: true` and a string id, so a rendered
+     * block never confuses one with a live row.
+     *
+     * Deliberately NOT a merge with `session.messages`. A half-live, half-archive
+     * thread would be a conversation that never existed, and the one thing worse
+     * than showing history instead of a live thread is showing the two
+     * interleaved as if they were one.
+     */
+    get threadMessages() {
+        const archived = this.archivedTranscript;
+        return archived ? archived.messages : (this.state.session?.messages ?? []);
+    }
+
+    /**
+     * The line above an archived transcript, or null when the thread is live.
+     *
+     * Quiet on purpose: a marker, not an alert. It answers the one question a
+     * reader must never have to guess at — "is this conversation still
+     * happening?" — and nothing else. The verb tense is the whole point: what is
+     * below is a record, not a chat anyone is having.
+     */
+    get archiveNotice() {
+        const archive = this.archivedTranscript;
+        if (!archive) {
+            return null;
+        }
+        const parts = [
+            _t("Archived copy — this conversation is history. The messages below were recorded in Odoo and are not a live session; Turnstone no longer has this workstream."),
+        ];
+        if (!archive.observed_from_start && (archive.observed_note || "").trim()) {
+            // Where the archive's coverage begins, when it begins late. The
+            // server's own wording, translated there: it is a fact about this
+            // archive, not a generic disclaimer.
+            parts.push(archive.observed_note.trim());
+        }
+        if (archive.hidden_older > 0) {
+            parts.push(_t(
+                "%(count)s older message(s) are held in Odoo but not shown here; this view is limited to the most recent %(shown)s.",
+                { count: archive.hidden_older, shown: archive.messages.length },
+            ));
+        }
+        return { kind: "archived", text: parts.join(" ") };
     }
 
     stateBadge(state) {

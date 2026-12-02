@@ -1,10 +1,14 @@
+from . import test_archive_read_design
+from . import test_archive_read_path
 from . import test_automation_core
 from . import test_automation_launch
 from . import test_automation_ui
 from . import test_automation_worker
 from . import test_chat_local_state
 from . import test_common
+from . import test_composer_attach_button
 from . import test_conversation_design
+from . import test_durability
 from . import test_message_render
 from . import test_phone_layout
 from . import test_queue_drain
@@ -19,7 +23,10 @@ from . import test_session_persistence
 from . import test_session_preference
 from . import test_session_preview
 from . import test_session_rail_design
+from . import test_session_rail_folding
+from . import test_session_rail_scope
 from . import test_session_rename
+from . import test_session_title
 from . import test_session_visibility
 from . import test_transcript_fetch_limit
 from . import test_trigger_chatter
@@ -27,3 +34,6 @@ from . import test_trigger_record
 from . import test_trigger_schedule
 from . import test_trigger_webhook
 from . import test_trigger_website
+from . import test_turn_archive
+from . import test_turn_model
+
