@@ -751,6 +751,18 @@
         line-height: 1.6;
     }
 
+    // An empty folder, opened: one sentence saying what fills it, in the
+    // section it belongs to. It exists because the header alone leaves the
+    // reader looking at a name, a 0 and nothing else (OTI-5956). `--ts-prose-dim`
+    // is the muted step that still carries body text at 4.61:1 (light) /
+    // 5.28:1 (dark); `--ts-faint` is icons and rules only.
+    .o_ts_rail_group_none {
+        margin: 2px 10px 6px 26px;
+        color: var(--ts-prose-dim);
+        font-size: 12px;
+        line-height: 1.6;
+    }
+
     // -- empty states -------------------------------------------------------
 
     .o_ts_rail_empty {
