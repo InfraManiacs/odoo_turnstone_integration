@@ -80,6 +80,30 @@ ODOO_WRITE_TOOLS = {
 }
 
 
+#: Fields `_revive_closed()` will not accept from a caller, whatever it passes.
+#:
+#: `overrides` exists so the caller that owns the remote half can store what it
+#: did (the `ws_id` it created, the seed it sent, the `state` that workstream is
+#: in). It must NOT become a way to make the new row claim something false about
+#: itself, so the fields that carry the new row's own identity and its archive's
+#: coverage are closed:
+#:
+#: * the two lineage fields — a caller that could point `continued_from_id`
+#:   elsewhere could make one conversation's history look like another's;
+#: * `user_id` — the new session belongs to the ORIGINAL's owner, or a revive
+#:   becomes a way to plant rows in somebody else's work list;
+#: * `remote_gone` — the new session is not the one Turnstone forgot;
+#: * the archive-coverage pair — statements about the OLD archive, not this one.
+REVIVE_LOCKED_FIELDS = frozenset({
+    "continued_from_id",
+    "continuation_path",
+    "user_id",
+    "remote_gone",
+    "observed_from_start",
+    "observed_note",
+})
+
+
 class TurnstoneSession(models.Model):
     _name = "turnstone.session"
     _description = "Turnstone Chat Session"
@@ -170,6 +194,50 @@ class TurnstoneSession(models.Model):
              "to end the remote workstream instead.\n\n"
              "Archived conversations are found again in Sessions › Archived. "
              "Nothing is deleted, so bringing one back costs nothing.",
+    )
+
+    # -- continuation: this conversation picked up where another one stopped --
+    #
+    # Two rows, one lineage, and the direction of the pointer is the whole
+    # decision. `continued_from_id` is written ONLY on the new row, never on the
+    # original, because the original is the audit record of a conversation that
+    # happened (design/resurrection-ux.md §4, decision 4): a revive creates a
+    # genuinely new remote object, so pointing the old row at it would
+    # misrepresent a finished conversation as one that came back to life and
+    # overwrite the one record that proves what it was.
+    continued_from_id = fields.Many2one(
+        "turnstone.session", string="Continues", ondelete="set null",
+        index=True, copy=False,
+        help="The conversation this one continues, when it was revived because "
+             "Turnstone had forgotten the original's workstream.\n\n"
+             "Set on the NEW row only. The original is never rewritten: it is "
+             "the audit record of a conversation that really happened, and a "
+             "revive is a new remote workstream rather than the old one coming "
+             "back.",
+    )
+    continued_to_ids = fields.One2many(
+        "turnstone.session", "continued_from_id", string="Continued in",
+        readonly=True,
+        help="Conversations that carry on from this one. Resolved from the "
+             "link on the newer row, so nothing here is stored twice and the "
+             "original is never written to.",
+    )
+    continuation_path = fields.Selection(
+        [
+            ("resumed", "Resumed"),
+            ("revived", "Revived"),
+        ],
+        readonly=True, copy=False, index=True,
+        help="How this conversation was picked back up after being closed, if "
+             "it was:\n\n"
+             "- Resumed: Turnstone still had the workstream, so the SAME row "
+             "and the SAME workstream carried on. Nothing was duplicated.\n"
+             "- Revived: Turnstone had forgotten the workstream, so this is a "
+             "new conversation seeded from the archive and linked to the one "
+             "it continues (`continued_from_id`).\n\n"
+             "Empty means this conversation has not been continued. Only the "
+             "latest act is recorded, and it is also the flag a caller reads "
+             "to avoid continuing the same conversation twice.",
     )
 
     message_ids = fields.One2many("turnstone.message", "session_id")
@@ -658,6 +726,177 @@ class TurnstoneSession(models.Model):
         self.sudo().write({"state": "closed"})
         self.env["turnstone.audit.log"].log("session_close", session=self)
         return True
+
+    # -- continuation: picking a closed conversation back up ----------------
+    #
+    # The two halves below are primitives, and neither one decides anything on
+    # its own: the remote probe (does Turnstone still have the workstream?), the
+    # fork-or-reuse choice and the archive seed are later tickets (#5939, #5940,
+    # #5941). What lives here is the LOCAL half — what Odoo records — so that
+    # both paths end in the same two fields and a caller never invents its own
+    # way to say "this continues that".
+
+    def _resume_closed(self):
+        """Mark a closed session usable again, on the SAME row and workstream.
+
+        The "Turnstone still has it" half. `resume_ws` forks a closed
+        workstream losslessly — full transcript, persona and skill intact
+        (`discoveries/turnstone-resume-verification.md`, OTI-5937) — and the
+        probe that establishes that, plus the fork-vs-reuse choice, is #5939's
+        `_try_resume()`. This method is what a caller runs once it knows the
+        conversation can carry on, and it deliberately **makes no request**: a
+        caller that forked writes the fork's new `ws_id` on this row first and
+        then calls this, so the local half cannot fail after the remote half
+        already happened (the same split `_send_once` makes, and for the same
+        reason — Odoo re-runs a handler whose write raises a retryable
+        conflict).
+
+        **It never creates a row.** That is the whole distinction from
+        `_revive_closed()`: a resume is the same conversation continuing, so
+        there is nothing to duplicate, and a second row would be a second
+        identity for one transcript.
+
+        Refused, rather than guessed at, in the two cases where "resume" would
+        be a lie:
+
+        * **no `ws_id`** — there is no workstream to carry on, so this session
+          has nothing to resume. Its first send creates one, which is a
+          different thing and already works.
+        * **`remote_gone`** — Turnstone answered 404 for this workstream, so it
+          is the archive path (`_revive_closed()`) or nothing. Resuming here
+          would clear `closed` on a session whose remote does not exist and
+          hand the user a chat whose every send fails.
+
+        Idempotent: resuming an already-resumed session writes the same values
+        and logs nothing a second time, because a caller retrying must not
+        produce a trail of acts that did not happen.
+
+        Archiving is NOT undone here. `active` is the user's own tidying
+        (`action_archive`), and whether a continuation should surface the row
+        again is a UI question owned by #5942/#5943 — this method changes what
+        the conversation IS, not where the sidebar shows it.
+        """
+        self.ensure_one()
+        if not self.ws_id:
+            raise UserError(_(
+                "This conversation has no Turnstone workstream, so there is "
+                "nothing to resume. Send a message to start one.",
+            ))
+        if self.remote_gone:
+            raise UserError(_(
+                "Turnstone no longer has this conversation's workstream, so it "
+                "cannot be resumed. It can only be continued from the saved "
+                "transcript.",
+            ))
+        if self.state != "closed":
+            # Two truths to tell apart. A session already resumed is a no-op a
+            # caller may repeat safely (and must not produce a second audit
+            # row); an OPEN session that was never closed is not a resume at
+            # all, and quietly stamping `resumed` on it would put a false act
+            # in the trail.
+            if self.continuation_path == "resumed":
+                return self
+            raise UserError(_(
+                "This conversation is not closed, so there is nothing to resume.",
+            ))
+        self.sudo().write({"state": "idle", "continuation_path": "resumed"})
+        # The session is usable again from here on, and that is worth a line in
+        # the trail: "who picked this back up, and was it a resume or a revive"
+        # is the question the two paths exist to keep answerable.
+        self.env["turnstone.audit.log"].log(
+            "session_resume", session=self,
+            detail=_("Continued workstream %s.") % (self.ws_id or ""),
+        )
+        return self
+
+    def _revive_closed(self, **overrides):
+        """Start a NEW session continuing this one, leaving this one untouched.
+
+        The "Turnstone has forgotten it" half. A revive is a genuinely new
+        remote object — the archive is replayed into a new workstream — so it
+        gets a genuinely new Odoo row, and the link between the two lives on the
+        NEW row (`continued_from_id`). The original is the audit record: its
+        state, transcript, timestamps and name are exactly as they were, because
+        a conversation that happened does not stop having happened
+        (design/resurrection-ux.md §4, decision 4).
+
+        **This method writes NOTHING on `self`** — not `continuation_path`, not
+        `state`, not a timestamp. That is a hard rule rather than a courtesy:
+        the original's row is what a reader a month later trusts, and the one
+        field that would be tempting to set on it ("this was revived") is
+        derivable for free from `continued_to_ids`, which needs no write at all.
+
+        Copied: name, connection, agent, owner, kind, skill, persona and model
+        alias — the lineage that makes the new conversation recognisably the
+        same work. Deliberately NOT copied:
+
+        * `ws_id`, `node_id`, `parent_ws_id`, `adopted` — they identify the OLD
+          workstream, and the new row has no workstream until something starts
+          it (`_ensure_started`), which is also what keeps this method free of
+          any remote call and therefore safe to call inside a transaction Odoo
+          may re-run.
+        * `state`, counters, `activity`, `pending_approval_json`, `preview`,
+          `remote_gone`, `sync_note` — the mirror's volatile half describes a
+          workstream the new row does not have yet. Copying `remote_gone` would
+          be actively wrong: the new session is not the one Turnstone forgot.
+        * `active` — the new row is a live conversation and belongs in the
+          sidebar; `active` is the user's tidying of the OLD row.
+        * `observed_from_start` / `observed_note` — statements about the old
+          archive's coverage, not about the new session.
+
+        `overrides` is how the caller supplies what it knows and this method does
+        not: `#5940` passes the name and stores the seed it actually sent, and a
+        caller that has already created the remote workstream may pass its
+        `ws_id`. Anything not overridden is copied from the original — but the
+        fields in `REVIVE_LOCKED_FIELDS` (the lineage, the owner, `remote_gone`
+        and the archive-coverage pair) are refused, because a caller that could
+        set them could make the new row claim to be a different conversation or
+        to be the forgotten one.
+
+        Returns the new session, with `continuation_path='revived'` and
+        `continued_from_id` set. Access is checked on the ORIGINAL (through
+        `_check_owner`, on the caller's own recordset), so a user cannot revive
+        somebody else's conversation into one of their own.
+
+        Reviving a session that is itself a revive is legitimate — a
+        conversation can be forgotten twice — and it chains: the new row
+        continues THIS one, not the first, so a work item resumed three times
+        reads as a visible lineage rather than one row whose contents silently
+        changed (design/resurrection-ux.md §5).
+        """
+        self.ensure_one()
+        self._check_owner()
+        locked = sorted(REVIVE_LOCKED_FIELDS & set(overrides))
+        if locked:
+            # Refused rather than silently dropped: a caller that passed one of
+            # these believes it changed something, and the row it got back
+            # would quietly disagree with it.
+            raise UserError(_(
+                "A continued conversation cannot be given its own %s: those "
+                "belong to the conversation it continues.",
+            ) % ", ".join(locked))
+        Session = self.env["turnstone.session"].sudo()
+        vals = {
+            "name": self.name,
+            "connection_id": self.connection_id.id,
+            "agent_id": self.agent_id.id or False,
+            "user_id": self.user_id.id,
+            "kind": self.kind or "interactive",
+            "skill": self.skill or False,
+            "persona": self.persona or False,
+            "model_alias": self.model_alias or False,
+            "continued_from_id": self.id,
+            "continuation_path": "revived",
+        }
+        vals.update(overrides)
+        new = Session.create(vals)
+        self.env["turnstone.audit.log"].log(
+            "session_revive", session=new,
+            detail=_("Continued from conversation %(old)s (%(ws)s), which "
+                     "Turnstone no longer has.")
+                   % {"old": self.id, "ws": self.ws_id or _("never started")},
+        )
+        return new
 
     def action_rename(self, name):
         """Give this conversation a name of the user's own (OTI-5866).
