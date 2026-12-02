@@ -113,9 +113,11 @@ exactly as the handler wrote them: a top-level JSON list stays a list, because
 
 ## Implemented paths
 
-Route table as of OTI-5934: **26 of 40 declared paths do something, the rest
-answer 501 naming their owner** (all 14 remaining are unclaimed; no ticket in
-this story owns a stub any more). The live table is always available from the
+Route table as of OTI-5954: **29 of 41 declared paths do something, the rest
+answer 501 naming their owner** (all 12 remaining are unclaimed).
+`python3 -c "import sys; sys.path.insert(0,'docker/mock-turnstone'); import server;
+print(sum(r.implemented for r in server.ROUTES), '/', len(server.ROUTES))"`
+recounts it from the source if this line has drifted. The live table is always available from the
 running process:
 
 ```sh
@@ -139,7 +141,8 @@ curl -H 'Authorization: Bearer mock-token' http://localhost:8099/v1/api/admin/mo
 | GET | `/v1/api/workstreams/{ws_id}/history` | **A coordinator's transcript**, oldest first: `ws_id`, `messages`, and `cursor`/`handoff_token` (both `null`; they belong to the SSE handoff this mock has none of). `limit` bounds the tail (max 500) |
 | GET | `/v1/api/route/workstreams/{ws_id}/history` | The same transcript for an **interactive** session, through its own surface. Identical body |
 | POST | `/v1/api/workstreams/{ws_id}/rewind` (+ `/route/` twin) | Drop the last N **user turns** and everything answering them: `{"turns": N}`, clamped to what the session has. Answers `{"status":"ok","dropped":…,"remaining":…}` |
-| POST | `/v1/api/workstreams/{ws_id}/send` (+ `/route/` twin) | **A prompt, and its canned reply.** Body `{"message": …}` (required; optional `client_send_id`, `attachment_ids`). Appends **exactly two** rows — the user turn and one assistant turn from `MOCK_TURNSTONE_REPLY` — moves the token counter, and leaves the session `idle`. No model is called and nothing is timed. Answers 1.8.3's `SendResponse` (`status: "ok"`), plus the two appended rows and the post-send counters. A closed session is `409`; a session seeded with `force_approval` parks in `attention` instead of returning to idle |
+| POST | `/v1/api/workstreams/{ws_id}/send` (+ `/route/` twin) | **A prompt, and its canned reply.** Body `{"message": …}` (required; optional `client_send_id`, `attachment_ids`). Appends **exactly two** rows — the user turn and one assistant turn from `MOCK_TURNSTONE_REPLY` — moves the token counter, and leaves the session `idle`. No model is called and nothing is timed. Answers 1.8.3's `SendResponse` (`status: "ok"`), plus the two appended rows and the post-send counters. A closed session is `409`; a session seeded with `force_approval` parks in `attention` instead of returning to idle; a session armed with `meta.force_queued`/`meta.queue_status` **holds** the message and answers `queued`/`queue_full`/`attachments_busy` with a real `msg_id` (see "Queueing a send") |
+| DELETE | `/v1/api/workstreams/{ws_id}/send` (+ `/route/` twin) | **Retract a queued message.** Body is 1.8.3's `DequeueRequest`, `{"msg_id": …}` — required, and the id a `queued` send answered with. Answers 200 `{"status":"removed"}` when the queue had it and 200 `{"status":"not_found"}` when it did not (already dequeued, another workstream's id, never existed). **400** for a missing/blank/non-string `msg_id`. The session's `state` is untouched: removing a message does not stop the turn it was queued behind |
 | POST | `/v1/api/workstreams/{ws_id}/approve` (+ `/route/` twin) | **Resolve the pending approval.** Body is 1.8.3's `CoordinatorApproveRequest` / `ApproveRequest`: `approved` (required bool), `feedback`, `always`, `cycle_id`, `call_id`. Answers `ApproveResponse` — `{"status":"ok","cycle_id":<str|null>}` — plus `state`, `resolved`, `approved` and the post-decision pending list, so an assertion needs no second read. The named (or first) cycle leaves `pending_approval_details`; a session with nothing left pending goes `idle` (**including one seeded `thinking`**, which is how `scripts/dev-seed.py` seeds `ws-dev-3`), keeps its departure from `error`/`closed`, and has its activity strings cleared. Approve and deny do the same thing to the record — the verb is only what the agent is told, and there is no agent here. **409 "stale cycle_id"** for a cycle that is not pending (the wording `TurnstoneClient.approve` reads as `already_resolved`), **200 + `cycle_id: null`** when none was pending, 400 for a bad body, 409 on a closed session |
 | POST | `/v1/api/admin/mock/reset` | **mock only.** Back to the post-startup shape: no workstreams, ids restart at `ws-000001`, catalogue re-seeded, request log cleared |
 | GET | `/v1/api/admin/mock/state` | **mock only.** Full state snapshot for assertions |
@@ -159,7 +162,6 @@ reshaping URLs. The `owner` in the 501 body is the ticket.
 |---|---|---|
 | GET | `/v1/api/admin/schedules` | unclaimed — Schedules screen, no ticket yet |
 | GET | `/v1/api/admin/schedules/{task_id}/runs` | unclaimed |
-| DELETE | `/v1/api/workstreams/{ws_id}/send` (+ `/route/`) | unclaimed — cancel a queued message |
 | POST | `/v1/api/workstreams/{ws_id}/cancel` (+ `/route/`) | unclaimed |
 | POST | `/v1/api/workstreams/{ws_id}/retry` (+ `/route/`) | unclaimed |
 | POST | `/v1/api/workstreams/{ws_id}/close` (+ `/route/`) | unclaimed |
@@ -431,6 +433,127 @@ spec — an envelope per cycle with the tool call nested under `items[]` — bec
 `func_name`/`preview` from the item. A flat list would open the approval panel
 with no tool name in it.
 
+## Queueing a send, for queue-path tests (OTI-5954)
+
+A send while the agent is working is **queued**, not dispatched, and 1.8.3 gives
+that five answers. This mock can produce every one of them on demand, and does
+produce none of them unless asked: an unarmed session answers `ok` exactly as it
+always has, so every suite written before this ticket is unaffected.
+
+**Why this exists.** Until OTI-5954 the mock answered `status: "ok"`,
+`deferred: false`, `msg_id: null` for every send and put the session straight
+back to `idle`, and `DELETE .../send` was a 501 stub. A queue UI built against
+that passes its tests while showing nothing — `discoveries/live-agent-state.md`
+§2.5 recorded it as the blocker for every queue ticket.
+
+```sh
+T='Authorization: Bearer mock-token'; B=http://localhost:8099
+
+# Arm a session: it is WORKING, and its sends will be queued.
+curl -X POST -H "$T" $B/v1/api/admin/mock/seed \
+  -d '{"kind":"interactive","ws_id":"ws-q","state":"thinking",
+       "meta":{"force_queued":true}}'
+
+curl -X POST -H "$T" $B/v1/api/route/workstreams/ws-q/send \
+  -d '{"message":"and November too"}'
+# {"status":"queued","deferred":false,"msg_id":"msg-000001","turns":[],
+#  "state":"thinking","queued":[{...}]}
+#   -- nothing in the transcript, the session is still working, msg_id is real
+
+# Take it back (1.8.3's DequeueRequest: msg_id is REQUIRED)
+curl -X DELETE -H "$T" $B/v1/api/route/workstreams/ws-q/send \
+  -d '{"msg_id":"msg-000001"}'
+# {"status":"removed",...}
+curl -X DELETE -H "$T" $B/v1/api/route/workstreams/ws-q/send \
+  -d '{"msg_id":"msg-000001"}'
+# {"status":"not_found",...}   -- 200, not 404: the queue simply does not have it
+
+# Or let the turn finish, and watch the queue dispatch.
+curl -X POST -H "$T" $B/v1/api/admin/mock/queue/ws-q/release
+# {"released":1,"state":"idle","turns":[{"role":"user",...},
+#  {"role":"assistant",...}]}
+```
+
+### The arm: `meta.force_queued` or `meta.queue_status`
+
+Both are recorded on the **session** by `POST /v1/api/admin/mock/seed` (or its
+`append: true` form), never on the send body — the same rule as
+`force_approval`, and for the same reason: a field in `POST .../send` would be a
+body the real server rejects.
+
+| `meta.queue_status` | `SendResponse` | Held? | What it means |
+|---|---|---|---|
+| *(unset)* | `ok`, `deferred: false`, `msg_id: null` | no | the default; identical to every earlier version of this mock |
+| `"queued"` | `queued`, `deferred: false`, `msg_id` | yes | folded into the live turn's interjection queue |
+| `"deferred"` | `queued`, **`deferred: true`**, `msg_id` | yes | the deferred-send list — a *different* promise, and the one a slash-command window produces |
+| `"queue_full"` | `queue_full`, `msg_id` | yes | "back off and retry" — nothing was dispatched |
+| `"attachments_busy"` | `attachments_busy`, `msg_id` | yes | files cannot ride a queued turn |
+| `"auto"` | `queued`, `msg_id` | then released | the whole path in one request: enqueued, then dispatched |
+
+`meta.force_queued: true` is the shorthand for `queue_status: "queued"`, and a
+`queue_status` wins over it — so `force_queued: true, queue_status: "queue_full"`
+is `queue_full`, and `queue_status: "ok"` clears the arm without a reseed. An
+unrecognised value is a **400** naming the ones it accepts.
+
+**A held message does not touch the transcript and does not move the session.**
+That is the point: `state` stays whatever it was (`thinking`), `activity` stays,
+and a poll of `/detail` shows the turn still running with the same turns it had.
+A mock that appended the turn "helpfully" would let a client that ignores
+`status` pass every test.
+
+`queue_full` and `attachments_busy` still come back with a real `msg_id` and the
+message really is on the mock's queue: 1.8.3 tells the client to retry, and a
+test of that retry needs something to retract. A client that leaves the message
+with its sender is equally well modelled — nothing in the *session* says it was
+accepted.
+
+### Taking one back: `DELETE .../send`
+
+`DequeueRequest` is `{"msg_id": "..."}` and `msg_id` is **required**. Both
+answers are 200: `{"status": "removed"}` when the queue had that id, and
+`{"status": "not_found"}` when it did not — an id already dequeued, an id from
+another workstream, an id that never existed. `not_found` is not an error; it is
+"it is not going to be sent", which is what a second click on Remove means.
+A missing, blank or non-string `msg_id` is **400**.
+
+This matters beyond the fixture: `TurnstoneClient.cancel_queued` sends `{}`
+today, which the real API refuses (OTI-5947 §2.4). The 501 stub hid that, because
+a client bug against a stub looks exactly like a stub. Now it answers 400, which
+is the truth.
+
+### Releasing the queue
+
+`POST /v1/api/admin/mock/queue/{ws_id}/release` is the end of the running turn,
+on demand. It exists because "arrives when the current step finishes" is half
+the promise and an untestable half without it.
+
+* **Interjections coalesce.** Two messages queued with `queue_status: "queued"`
+  land as **one** user row, joined by `"\n\n"` — exactly what OTI-5828 measured
+  a real server doing with two follow-ups. A UI that promises "queued" has to
+  be tested against that merge, because one-row-per-message is a transcript the
+  real server cannot produce.
+* **Deferred messages do not.** Each is dispatched as an ordinary send of its
+  own, in queue order, after the interjections — 1.8.3 says a deferred send
+  "dispatches as an ordinary full-fidelity send afterwards — it is NOT in a live
+  turn's interjection queue".
+* The session goes `idle` and its activity strings clear, in the same locked
+  write as the transcript. Nothing held is `released: 0`, not an error.
+
+In-process the same three operations are `state.STORE.enqueue(ws_id, text,
+status=..., deferred=...)`, `state.STORE.dequeue(ws_id, msg_id)` and
+`state.STORE.release_queue(ws_id, reply=...)`; `state.STORE.queue(ws_id)` reads
+what is held. `tests/test_mock_queue.py` (repo root, no Docker) drives all three
+and is the place to look when editing `state.py`.
+
+### What the queue does not pretend to be
+
+There is **no HTTP endpoint that lists a workstream's queue** — 1.8.3 publishes
+none, so adding one would be a shape a suite could assert against that no real
+server answers. The send and dequeue responses carry an additive `queued` array
+for assertions; **`client_send_id` is echoed and held** with each entry, but
+`priority` is `null` rather than invented, because nothing here has an opinion
+about relative priority.
+
 ## Listing and detail
 
 ```sh
@@ -606,6 +729,9 @@ curl -X POST -H "$T" $B/v1/api/admin/mock/seed -d '{"kind":"coordinator","name":
 curl -X POST -H "$T" $B/v1/api/admin/mock/seed \
   -d '{"kind":"coordinator","pending_approval_details":[{"cycle_id":"c1"}]}'
 
+# Dispatch whatever a send was told it had queued (see "Queueing a send")
+curl -X POST -H "$T" $B/v1/api/admin/mock/queue/ws-test-1/release
+
 # What did Odoo actually send, and in what order?
 curl -H "$T" "$B/v1/api/admin/mock/requests?path_prefix=/v1/api/route&method=POST"
 ```
@@ -613,7 +739,8 @@ curl -H "$T" "$B/v1/api/admin/mock/requests?path_prefix=/v1/api/route&method=POS
 `seed` accepts, all optional except `kind`: `kind`, `name`, `title`, `state`,
 `skill`, `persona`, `model_alias`, `parent_ws_id`, `ws_id`, `tokens`,
 `tool_calls`, `context_ratio`, `activity`, `activity_state`, `messages`,
-`pending_approval_details`, `meta`, `force_approval`. A seeded
+`pending_approval_details`, `meta`, `force_approval`, `force_queued`,
+`queue_status`. A seeded
 `pending_approval_details` defaults the state to `attention` unless you pass an
 explicit `state`. `force_approval: true` makes every **later** send park the
 session in `attention` with a pending approval cycle (see "Forcing an
@@ -673,9 +800,14 @@ the document.
 
 * `server.py` — route table, dispatch, auth, the working handlers, `main()`.
 * `state.py` — the in-memory store, documented record shapes, `reset()`, seed and
-  request-log helpers. **This is the module later tickets extend**; the record
-  and message shapes are written down at the top of it.
+  request-log helpers, and the send queue (`enqueue`/`dequeue`/`release_queue`).
+  **This is the module later tickets extend**; the record and message shapes are
+  written down at the top of it.
 * `README.md` — this file.
+* `tests/test_mock_queue.py` (repo root, one directory up) — the no-Docker unit
+  test for the queue: `python3 -m unittest tests.test_mock_queue`. The
+  acceptance suite is `addons/turnstone_integration/tests/test_mock_queue.py`,
+  which drives the same behaviour over HTTP with the addon's own client.
 
 ## Next in the story
 
@@ -704,3 +836,11 @@ This ticket (OTI-5733) is the core: bind/auth/404/route table. Then:
   surfaces) resolves the pending cycle instead of answering 501, so an approval
   click can be followed all the way through. See "Prompts, replies, and the
   approval switch" above. `cancel`, `retry` and `close` are still stubs.
+* **OTI-5954** — **Done**: the send queue. `meta.force_queued` /
+  `meta.queue_status` arm a session to answer `queued`, `queued`+`deferred`,
+  `queue_full` or `attachments_busy` with a real `msg_id` and hold the message;
+  `DELETE .../send` retracts one (`removed` / `not_found`); and
+  `POST /v1/api/admin/mock/queue/{ws_id}/release` dispatches what is held so the
+  coalescing is observable. Off by default. See "Queueing a send" above — it is
+  what unblocks the queue UI, which until now would have passed its tests
+  against a server that never queued.
