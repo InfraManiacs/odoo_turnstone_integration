@@ -11,8 +11,10 @@ from . import test_composer_attach_button
 from . import test_conversation_design
 from . import test_durability
 from . import test_message_render
+from . import test_mock_queue
 from . import test_phone_layout
 from . import test_queue_drain
+from . import test_queued_state
 from . import test_send_idempotency
 from . import test_session_archive
 from . import test_session_connection_state
@@ -28,6 +30,8 @@ from . import test_session_rail_design
 from . import test_session_rail_folding
 from . import test_session_rail_scope
 from . import test_session_rename
+from . import test_session_resume
+from . import test_session_revive
 from . import test_session_title
 from . import test_session_visibility
 from . import test_transcript_fetch_limit
