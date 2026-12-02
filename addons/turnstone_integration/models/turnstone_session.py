@@ -104,6 +104,15 @@ REVIVE_LOCKED_FIELDS = frozenset({
 })
 
 
+#: Namespace for every `ws_id` this module asks Turnstone to give a workstream.
+#:
+#: One namespace for all of them, so the derivation is one decision made once:
+#: the ids differ because the *name* passed to `uuid5` differs (a session's
+#: first workstream, then a resume's fork of a particular source), not because
+#: two constants might drift apart.
+_ID_NAMESPACE = uuid.UUID("6f1b0c1e-6d5a-5a1e-9b0f-8a0f8a1d0e27")
+
+
 class TurnstoneSession(models.Model):
     _name = "turnstone.session"
     _description = "Turnstone Chat Session"
@@ -403,7 +412,7 @@ class TurnstoneSession(models.Model):
         """
         self.ensure_one()
         return str(uuid.uuid5(
-            uuid.UUID("6f1b0c1e-6d5a-5a1e-9b0f-8a0f8a1d0e27"),
+            _ID_NAMESPACE,
             "turnstone.session/%d" % self.id,
         ))
 
@@ -729,12 +738,14 @@ class TurnstoneSession(models.Model):
 
     # -- continuation: picking a closed conversation back up ----------------
     #
-    # The two halves below are primitives, and neither one decides anything on
-    # its own: the remote probe (does Turnstone still have the workstream?), the
-    # fork-or-reuse choice and the archive seed are later tickets (#5939, #5940,
-    # #5941). What lives here is the LOCAL half — what Odoo records — so that
-    # both paths end in the same two fields and a caller never invents its own
-    # way to say "this continues that".
+    # The two local halves below are primitives and decide nothing on their
+    # own: `_resume_closed()` is what a caller runs once it knows the
+    # conversation can carry on, and `_revive_closed()` is what it runs when
+    # Turnstone has forgotten it. The remote halves are `_try_resume()` for the
+    # first (probe, then fork-or-reuse, OTI-5939) and #5940 for the second (the
+    # archive seed). #5941 chooses between them. What lives here is the LOCAL
+    # half — what Odoo records — so that both paths end in the same two fields
+    # and a caller never invents its own way to say "this continues that".
 
     def _resume_closed(self):
         """Mark a closed session usable again, on the SAME row and workstream.
@@ -808,6 +819,284 @@ class TurnstoneSession(models.Model):
             detail=_("Continued workstream %s.") % (self.ws_id or ""),
         )
         return self
+
+    def _try_resume(self):
+        """Make a closed session usable again if Turnstone still has it, or say so.
+
+        `_resume_closed()` is the local half and deliberately makes no request;
+        this is the caller that owns the remote half. Given a session whose
+        `state == 'closed'` it establishes whether the conversation can carry on
+        on Turnstone at all, makes the one remote call that turns that into
+        something usable, and then records the act through `_resume_closed()`.
+
+        **What Turnstone offers, measured** (OTI-5937, live 1.8.3,
+        `discoveries/turnstone-resume-verification.md`): `POST
+        /route/workstreams/new` with `resume_ws` forks a `state=closed`
+        workstream — HTTP 200, `resumed: true`, `message_count` equal to the
+        source's whole transcript, and the fork carries the transcript, the
+        persona and the skill. The fork is a NEW workstream with a fresh
+        `ws_id`; the source stays closed and untouched, and the fork's
+        `parent_ws_id` is `null`, so there is no server-side back-pointer to
+        lean on — the Odoo row is where "this is the source's continuation"
+        lives, which is why this method moves `ws_id` on the SAME row rather
+        than making a second one (`revive` is the path that makes a new row,
+        and only because a new remote object earns one).
+
+        The probe is what tells the three cases apart:
+
+        ============== ============================================== ==========
+        probe says     what this call does                           ``method``
+        ============== ============================================== ==========
+        the ws is live nothing remote — clear the row back to `idle`   `reused`
+                       and re-sync its mirror
+        the ws CLOSED  fork it with `resume_ws`, write the fork's      `forked`
+                       `ws_id` on this row, then resume it here
+        404            record `remote_gone`, answer "not resumable"    None
+                       so the caller falls through to the archive
+                       path (#5940)
+        ============== ============================================== ==========
+
+        **A live workstream is REUSED, never forked.** A fork of a running
+        workstream would leave the source running and split one conversation
+        across two ids for nothing; sending to it continues the same history
+        and costs no workstream at all. Only a `closed` remote needs the fork,
+        because only a closed remote refuses prompts.
+
+        **Idempotent, twice over.**
+
+        1. *A repeated call* finds the row already `idle` with
+           `continuation_path == 'resumed'` and returns without a request, so it
+           cannot produce a second workstream.
+        2. *A transaction Odoo re-runs* is the case that actually bites: Odoo
+           replays a handler whose local write loses a retryable race, so the
+           fork presents a `ws_id` DERIVED from this row and the source id
+           (`_resume_ws_id`) rather than a fresh one. A 409 for that id means an
+           earlier run of this same logical resume already made the fork, so the
+           id is adopted instead of a second workstream being created — the same
+           native mechanism, and the same doctrine, as `_ensure_started`'s first
+           send (OTI-5767): the id the caller presents IS the idempotency token,
+           and it is derived from state that survives a rollback rather than
+           stored in the transaction that may be rolled back.
+
+        **Returns a result; it does not raise when the answer is "no".**
+        "Turnstone has forgotten this workstream" is a normal outcome the caller
+        is expected to act on (#5941 chooses between this and the archive), so it
+        is a value rather than an exception::
+
+            {
+                "resumable": bool,  # can the conversation carry on at all?
+                "resumed":   bool,  # did THIS call change the session's state?
+                "method":    "reused" | "forked" | None,
+                "ws_id":     str,   # the workstream it now uses, or ""
+                "reason":    "" | "no_workstream" | "gone" | "already_open"
+                             | "unsupported_kind",
+                "detail":    str,   # one sentence, safe to show a user
+            }
+
+        `resumable` and `resumed` are separate because "it can carry on" and
+        "it needed carrying on" are different facts: an open session, or one
+        already resumed, is resumable and needed nothing done.
+
+        Genuine failures still raise, and the distinction is deliberate: only a
+        404 is a statement about the session (`_fetch_detail`'s rule). A 401, a
+        500 or an unreachable server is evidence about the connection, and
+        reporting it as "not resumable" would send the caller to the archive
+        path — re-seeding a conversation Turnstone still has — because the
+        network was down.
+
+        Access is `_check_owner()`: this creates a remote workstream and adopts
+        it onto the row, so it must not become a way to resume somebody else's
+        conversation into your own session.
+        """
+        self.ensure_one()
+        self._check_owner()
+        result = {
+            "resumable": False,
+            "resumed": False,
+            "method": None,
+            "ws_id": self.ws_id or "",
+            "reason": "",
+            "detail": "",
+        }
+        if not self.ws_id:
+            # Nothing to resume and nothing to fork. A session's first send is
+            # what creates its workstream, and that path already works.
+            result.update(
+                reason="no_workstream",
+                detail=_("This conversation never started, so there is nothing "
+                         "to resume."),
+            )
+            return result
+        if self.state != "closed":
+            # Already back in use, or open all along. Either way it is usable
+            # and needs nothing. No remote call: a caller that repeats itself
+            # must cost nothing at all, not merely create nothing.
+            result.update(
+                resumable=True,
+                method="reused" if self.continuation_path == "resumed" else None,
+                reason="already_open",
+                detail=_("This conversation is already open."),
+            )
+            return result
+        if self.remote_gone:
+            # An earlier probe already learned Turnstone answered 404 for this
+            # workstream, and the local transcript is then the only copy left.
+            result.update(
+                reason="gone",
+                detail=_("Turnstone no longer has this conversation's workstream; "
+                         "it can only be continued from the saved transcript."),
+            )
+            return result
+
+        # The probe. `_fetch_detail` records `remote_gone` itself on a 404 (and
+        # keeps the transcript, because this session is closed), and raises on
+        # anything that is not evidence about the session.
+        detail = self._fetch_detail()
+        if detail is None:
+            result.update(
+                reason="gone",
+                detail=_("Turnstone no longer has this conversation's workstream; "
+                         "it can only be continued from the saved transcript."),
+            )
+            return result
+
+        persisted = detail.get("persisted")
+        persisted = persisted if isinstance(persisted, dict) else {}
+        live = detail.get("live")
+        live = live if isinstance(live, dict) else {}
+        # `persisted` is the stored row and therefore the authority on whether
+        # the workstream is closed; `live` is only a fallback for a response
+        # that omits it. A response that says neither is treated as live: it
+        # exists, so reusing it costs no workstream, and a send to a remote that
+        # turns out to be closed fails visibly rather than silently.
+        remote_state = persisted.get("state") or live.get("state") or ""
+
+        if remote_state != "closed":
+            self._resume_closed()
+            self.sync_from_server()
+            result.update(
+                resumable=True,
+                resumed=True,
+                method="reused",
+                ws_id=self.ws_id,
+                detail=_("This conversation's workstream was still on the server, "
+                         "so it was picked up where it left off."),
+            )
+            return result
+
+        # -- the remote is closed: fork it ---------------------------------
+        if (self.kind or "interactive") == "coordinator":
+            # The console's create endpoint declares no resume field at all, so
+            # a coordinator cannot be forked (`TurnstoneClient.create_session`
+            # refuses it rather than sending a field that endpoint ignores).
+            # Reported, not raised: the archive path can still make a new
+            # coordinator, so this is a fall-through and not a dead end.
+            result.update(
+                reason="unsupported_kind",
+                detail=_("A coordinator conversation cannot be resumed on its "
+                         "existing workstream; it can only be continued from the "
+                         "saved transcript."),
+            )
+            return result
+
+        source = self.ws_id
+        requested = self._resume_ws_id(source)
+        conn = self.connection_id
+        conn._check_user_allowed(self.user_id)
+        agent = self.agent_id.sudo()
+        try:
+            forked = conn._client().create_session(
+                name=self.name,
+                skill=self.skill or agent.skill or conn.sudo().default_skill or None,
+                persona=self.persona or agent.persona or conn.sudo().default_persona or None,
+                model=self.model_alias or agent.model_alias or conn.sudo().default_model or None,
+                kind="interactive",
+                resume_ws=source,
+                resume_ws_exact=True,
+                ws_id=requested,
+            )
+        except TurnstoneConflict:
+            # 409 for the id WE derived: an earlier run of this same resume
+            # already made the fork and its transaction rolled back. Adopt it —
+            # creating a second one is the duplicate this key exists to prevent.
+            _logger.info(
+                "Session %s: workstream %s was already forked as %s by an earlier "
+                "run of this resume; adopting it rather than forking again",
+                self.id, source, requested,
+            )
+            forked = {"ws_id": requested}
+        except TurnstoneNotFound:
+            # The workstream went away between the probe and the fork. Same
+            # answer as any other 404, and the same fall-through for the caller.
+            if not self.remote_gone:
+                self._record_remote_gone(keep_transcript=True)
+            result.update(
+                reason="gone",
+                detail=_("Turnstone no longer has this conversation's workstream; "
+                         "it can only be continued from the saved transcript."),
+            )
+            return result
+
+        ws_id = forked.get("ws_id") if isinstance(forked, dict) else None
+        if not ws_id or forked.get("error"):
+            # No id, no write: the fork did not happen, so the session must stay
+            # exactly as closed as it was rather than point at nothing (the same
+            # rule `_ensure_started` follows for a create with no ws_id).
+            raise TurnstoneError(_(
+                "Turnstone did not resume this conversation: its create response "
+                "carried no usable workstream id (%(detail)s). Nothing was "
+                "changed and the conversation is still closed.",
+            ) % {"detail": self._describe_create_response(forked)})
+
+        # The fork's id is written BEFORE the local resume, and the two writes
+        # are adjacent on purpose (`_resume_closed` documents the ordering): the
+        # row must never read as resumed while still pointing at the closed
+        # source, and the fork's id must be on the row in the same transaction
+        # that learned it.
+        self.sudo().write({
+            "ws_id": ws_id,
+            "node_id": forked.get("node_id") or self.node_id,
+        })
+        _logger.info(
+            "Session %s resumed closed workstream %s as fork %s",
+            self.id, source, ws_id,
+        )
+        self._resume_closed()
+        # Mirror the fork's transcript, so the session is usable with its whole
+        # conversation the moment the caller gets control back. Non-authoritative
+        # on purpose: this is a fresh read of a new workstream, not a statement
+        # that a shorter list is the truth (that is `action_rewind`'s case).
+        self.sync_from_server()
+        result.update(
+            resumable=True,
+            resumed=True,
+            method="forked",
+            ws_id=ws_id,
+            detail=_("This conversation's workstream was closed on the server, so "
+                     "it was forked with its full transcript."),
+        )
+        return result
+
+    def _resume_ws_id(self, source_ws_id):
+        """The id this session will ask Turnstone to give the fork of `source_ws_id`.
+
+        The idempotency token for a resume, exactly as `_client_ws_id()` is for a
+        first send, and derived the same way for the same reason: Odoo re-runs a
+        handler whose write loses a retryable race, so a value that must survive
+        that rollback cannot be stored by the transaction it identifies. The row
+        id and the source workstream id are both stable across a re-run and
+        different for every distinct resume, which is the whole requirement.
+
+        Including the SOURCE in the name is what makes a second, legitimate
+        resume possible: close the fork, reopen it, and the source is now the
+        fork's id — a different name, so a different id, so the second fork is
+        not mistaken for a repeat of the first (which a 409 would have made it).
+        """
+        self.ensure_one()
+        return str(uuid.uuid5(
+            _ID_NAMESPACE,
+            "turnstone.session/%d/resume/%s" % (self.id, source_ws_id),
+        ))
 
     def _revive_closed(self, **overrides):
         """Start a NEW session continuing this one, leaving this one untouched.

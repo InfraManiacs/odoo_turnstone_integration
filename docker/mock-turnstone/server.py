@@ -606,6 +606,33 @@ def handle_create_workstream_route(ctx):
     as an idempotency key for JSON callers because the destination id is
     reserved before the body lands, so the mock reproduces the behaviour rather
     than the documentation.
+
+    **`resume_ws` forks an existing workstream (OTI-5939).** The source's
+    transcript, persona, skill and model arrive in the new record and the
+    source is left exactly as it was — measured live on 1.8.3, a `state=closed`
+    source included (`discoveries/turnstone-resume-verification.md`). Two
+    details of that probe are reproduced here because a client depends on them:
+
+    * the response carries `resumed: true`, `message_count` (the number of rows
+      cloned) and `routing_strategy: "resume"`, which is how a caller can tell
+      a fork from a fresh create without reading the new workstream back;
+    * the fork starts `idle` and its `parent_ws_id` is **null**, so nothing may
+      rely on a server-side back-pointer to the source.
+
+    A `resume_ws` naming a workstream this store does not hold answers **404**,
+    not 400: `resume_ws` is an id-or-alias, and an unresolvable one is "no such
+    resource". A caller keys "Turnstone has forgotten this conversation" on
+    exactly that status, so answering anything else would strand it.
+
+    `resume_ws_exact` is accepted and recorded but changes nothing here: the
+    mock resolves ids and nothing else, so there is no alias or prefix
+    resolution for it to disable. It is in the body because the real server
+    declares it and a client that sends it must not be refused.
+
+    A coordinator cannot be forked through this endpoint, and the console's
+    create handler declares no resume field at all — a test that wants to prove
+    "a coordinator is not resumable" is proving it about the addon, which
+    refuses to send the request (see `TurnstoneClient.create_session`).
     """
     body = ctx.json_body()
     if not isinstance(body, dict):
@@ -631,20 +658,68 @@ def handle_create_workstream_route(ctx):
         if state.STORE.exists(explicit_id):
             raise conflict("Workstream already exists", ws_id=explicit_id)
 
+    resume_ws = _optional_str(body, "resume_ws")
+    if resume_ws is not None and not state.STORE.exists(resume_ws):
+        # An id the store does not hold. 404, so a caller can tell "Turnstone
+        # has forgotten it" from "this request was malformed".
+        raise not_found("workstream not found", ws_id=resume_ws)
+
     initial = _optional_str(body, "initial_message")
-    record = state.STORE.create_workstream(
+    overrides = dict(
         kind="interactive",
         name=_optional_str(body, "name"),
-        skill=_optional_str(body, "skill"),
-        persona=_optional_str(body, "persona"),
-        model_alias=_optional_str(body, "model"),
-        messages=_initial_turns(initial, ctx.config.reply),
-        tokens=_initial_tokens(initial, ctx.config.reply),
         meta=_creation_meta(body, ("client_type", "judge_model", "auto_approve",
-                                   "auto_approve_tools")),
+                                   "auto_approve_tools", "resume_ws_exact")),
         ws_id=explicit_id,
     )
-    return 201, _creation_response(record, surface="route")
+    if resume_ws is None:
+        # A fresh create: what the caller asked for wins, and there is no
+        # transcript except the one its own `initial_message` starts.
+        overrides.update(
+            skill=_optional_str(body, "skill"),
+            persona=_optional_str(body, "persona"),
+            model_alias=_optional_str(body, "model"),
+            messages=_initial_turns(initial, ctx.config.reply),
+            tokens=_initial_tokens(initial, ctx.config.reply),
+        )
+        record = state.STORE.create_workstream(**overrides)
+    else:
+        # A fork: the SOURCE supplies the transcript, persona, skill and model.
+        # Nothing here overrides them, because that is what a fork is — the same
+        # conversation on a new id — and because OTI-5937 measured the real
+        # server inheriting a non-default persona the body never mentioned.
+        for field, wire in (("skill", "skill"), ("persona", "persona"),
+                            ("model_alias", "model")):
+            value = _optional_str(body, wire)
+            if value is not None:
+                overrides[field] = value
+        if initial:
+            # A seed ON TOP of the fork: the real server dispatches it as a
+            # background turn after cloning, so it lands after the inherited
+            # transcript rather than replacing it (which is what
+            # `create_workstream` would do with a bare `messages`). The counter
+            # is the inheritance PLUS the seed, or it would report a
+            # conversation smaller than the one it holds.
+            source_tokens = state.STORE.get(resume_ws).get("tokens") or 0
+            seed_tokens = _initial_tokens(initial, ctx.config.reply)
+            overrides["messages"] = list(state.STORE.transcript(resume_ws))
+            overrides["messages"] += _initial_turns(initial, ctx.config.reply)
+            overrides["tokens"] = source_tokens + seed_tokens
+        record = state.STORE.fork_workstream(resume_ws, **overrides)
+
+    response = _creation_response(record, surface="route")
+    if resume_ws is not None:
+        # The three fields the real create reports for a fork, so a caller can
+        # tell one from a fresh create without a second request (OTI-5937).
+        response.update(
+            resumed=True,
+            message_count=len(record.get("messages") or []),
+            routing_strategy="resume",
+            resume_ws=resume_ws,
+        )
+    else:
+        response.update(resumed=False, routing_strategy="rendezvous")
+    return 201, response
 
 
 def _initial_turns(initial_message, reply):

@@ -261,8 +261,8 @@ once per surface rather than again per request:
 
 | Endpoint | Makes | Takes |
 |---|---|---|
-| `POST /v1/api/workstreams/new` (console) | a **coordinator**, always | `name`, `skill`, `persona`, `initial_message` — no `kind`, no `model` |
-| `POST /v1/api/route/workstreams/new` (proxy) | an **interactive** session | `kind` (default `interactive`), `model`, `judge_model`, `client_type`, `auto_approve`, `auto_approve_tools`, `name`, `skill`, `persona`, `initial_message` |
+| `POST /v1/api/workstreams/new` (console) | a **coordinator**, always | `name`, `skill`, `persona`, `initial_message` — no `kind`, no `model`, **no `resume_ws`** |
+| `POST /v1/api/route/workstreams/new` (proxy) | an **interactive** session | `kind` (default `interactive`), `model`, `judge_model`, `client_type`, `auto_approve`, `auto_approve_tools`, `name`, `skill`, `persona`, `initial_message`, **`resume_ws`**, `resume_ws_exact` |
 
 ```sh
 T='Authorization: Bearer mock-token'; B=http://localhost:8099
@@ -297,6 +297,45 @@ addon's *first* message goes through this endpoint, not through `/send`
 would leave every session's opening prompt unanswered while every later message
 got one. The state stays `idle`: there is nothing to wait for, so it will not
 claim to be `thinking` about a reply that already arrived.
+
+### Resuming: `resume_ws` forks an existing workstream (OTI-5939)
+
+```sh
+T='Authorization: Bearer mock-token'; B=http://localhost:8099
+
+# Arrange a closed conversation with a real transcript.
+curl -X POST -H "$T" $B/v1/api/admin/mock/seed \
+  -d '{"kind":"interactive","ws_id":"ws-source","state":"closed","persona":"researcher","skill":"ask-the-desk","messages":[{"role":"user","content":"what changed?"},{"role":"assistant","content":"two things"}]}'
+
+# Fork it. A NEW workstream holds the transcript; the source is untouched.
+curl -X POST -H "$T" $B/v1/api/route/workstreams/new \
+  -d '{"resume_ws":"ws-source","resume_ws_exact":true,"ws_id":"ws-fork-1"}'
+# {"ws_id":"ws-fork-1","resumed":true,"message_count":2,
+#  "routing_strategy":"resume","resume_ws":"ws-source","state":"idle",...}
+
+# An id the store does not hold is 404, which is what "Turnstone has forgotten it" answers.
+curl -X POST -H "$T" $B/v1/api/route/workstreams/new -d '{"resume_ws":"ws-gone"}'
+# {"error":"workstream not found","ws_id":"ws-gone"}
+```
+
+The fork copies the source's **transcript, persona, skill and model alias**, and
+it starts `idle` — a fork of a closed source that started `closed` would be
+unusable, which is the opposite of the point. What it deliberately does **not**
+copy is `parent_ws_id` (the real server leaves it `null` on a fork, so a test
+must not lean on a back-pointer that does not exist), `meta`, approvals, activity
+or the source's live state; and it never writes to the source, which stays
+`closed` exactly as OTI-5937 measured.
+
+The three response fields `resumed`, `message_count` and `routing_strategy` are
+there so a client can confirm a fork from the create response alone, without a
+second read of the new workstream — they are what OTI-5937's probe recorded on
+1.8.3.
+
+A `ws_id` pinned on a fork make a repeat **409** instead of a second workstream,
+which is how the addon's resume survives a transaction Odoo re-runs
+(`TurnstoneSession._resume_ws_id`). `resume_ws_exact` is accepted and recorded
+under `meta` but changes nothing here: this store resolves ids and nothing else,
+so there is no alias or prefix resolution for it to disable.
 
 ## Prompts, replies, and the approval switch (OTI-5738)
 
@@ -591,6 +630,8 @@ it.
 | **Retention exists at all.** The real server documents no workstream TTL / GC (OTI-5906), and `close` preserves the transcript (OTI-5912) | A mock that cannot forget cannot test durability | A test that proves "the client survives expiry" is proving it survives the *mock's* expiry. It says nothing about whether Turnstone will ever expire anything |
 | **Expiry deletes the row.** `close` on the real server is soft: `state=closed`, transcript still readable via `/detail` and `/saved` | The 404 is the shape a client's guards key on, and an empty transcript is a different, worse outcome | A test cannot use this mock to check that a **closed** session is still readable. `POST .../close` is still a 501 stub here |
 | **The saved list does not exist** (`GET /v1/api/workstreams/saved` is not declared) | No ticket has needed it yet | Anything proving "the transcript survives close in `/saved`" has no surface here |
+| **`close` is a 501 stub, so "closed" is only reachable by seeding `state: closed`.** The addon's own `action_close` therefore cannot close a mock workstream, and a test that wants a closed remote seeds one | No ticket has needed a working close yet, and the addon's close path is already covered by its own unit assertions | A test cannot prove "Odoo closed it, Turnstone stayed readable" end to end against this mock — it proves the client's guards, not the server's close semantics |
+| **A resume of an id the store does not hold is 404 from the mock's own lookups, not from a measured server response.** OTI-5937 measured a fork of a CLOSED source (200) and OTI-5828 a fork of a live one; neither probed a source that had been deleted | 404 is the answer every other read surface gives for an id the store does not hold, and it is what a caller must be able to key on | The exact status a real 1.8.3 answers for `resume_ws` of a purged workstream is **unverified**. The addon treats 404 and 400 differently, so if the real server said 400 the archive fall-through would not trigger |
 | **No live/durable split.** `live` is always present and never `null`; there is no `persistence_state` pipeline (`healthy`/`pending`/`retrying`/`conflict`) | The mock has no durable store to be behind on | A client guard that keys on `persistence_state` or on `live: null` is untestable here |
 | **Every read is a tail, never a page.** Real 1.8.3 has no cursor or offset on any message read, so rows past the clamp are unreachable — the mock carries this through rather than inventing paging | Matches reality, which is the point | Nothing; this one is faithful |
 | **`message_limit` / `limit` default to the whole transcript**, where the real default is 20 / 100 | A 20-row default would silently truncate the fixtures this mock exists to serve | An assertion that relies on the server's default truncation will not see it. Reproducing it is OTI-5740's |

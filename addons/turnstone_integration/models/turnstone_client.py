@@ -234,7 +234,8 @@ class TurnstoneClient:
 
     def create_session(self, name=None, skill=None, persona=None, model=None,
                        initial_message=None, kind="interactive", judge_model=None,
-                       auto_approve=None, auto_approve_tools=None, ws_id=None):
+                       auto_approve=None, auto_approve_tools=None, ws_id=None,
+                       resume_ws=None, resume_ws_exact=False):
         """Start a workstream, on whichever surface owns that kind.
 
         The console/route split applies to CREATION too, and Turnstone is
@@ -251,6 +252,23 @@ class TurnstoneClient:
         The console create endpoint takes no `model`, so a coordinator runs on
         the node's default alias. Its children can still be given one, by the
         coordinator itself.
+
+        ``resume_ws`` forks an EXISTING workstream into the new one — the
+        source's transcript, persona and skill arrive as real history rather
+        than as a seed message, so this is the only lossless replay Turnstone
+        offers (`decisions/002-rehydrate-strategy.md` §2). It works on a
+        ``state=closed`` source as well as a live one (`discoveries/
+        turnstone-resume-verification.md`, OTI-5937, measured on 1.8.3).
+        ``resume_ws_exact`` disables alias/prefix resolution, which a caller
+        holding the full ``ws_id`` should always send so a fork can never pick
+        up a similarly-named row.
+
+        **It is a ROUTE-ONLY field.** ``RouteCreateRequest`` declares both; the
+        console's ``CoordinatorCreateRequest`` declares neither, and a body
+        field that endpoint does not know is not a setting — it is a lie about
+        what was asked for. So a coordinator create with ``resume_ws`` is
+        refused here rather than silently forked-not-forked, which is the same
+        reasoning that keeps ``model`` off that path.
         """
         payload = {}
         if name:
@@ -273,6 +291,12 @@ class TurnstoneClient:
             # idempotent this way. Dropping the argument silently is right --
             # the alternative is a create that looks keyed and is not -- and
             # the caller is told (see `TurnstoneSession._ensure_started`).
+            if resume_ws:
+                raise TurnstoneError(_(
+                    "A coordinator session cannot resume another workstream: the "
+                    "console's create endpoint has no resume field at all, so the "
+                    "request would be silently ignored.",
+                ))
             return self._request("POST", "/workstreams/new", payload, timeout=LONG_TIMEOUT)
 
         if ws_id:
@@ -285,6 +309,13 @@ class TurnstoneClient:
             # JSON callers because the destination id is reserved before the
             # body lands. Verified against Turnstone 1.8.3 (OTI-5763 Q3).
             payload["ws_id"] = ws_id
+
+        if resume_ws:
+            payload["resume_ws"] = resume_ws
+            # Only sent when it is true: `false` is the server's default, and a
+            # key on every create would claim a decision no caller made.
+            if resume_ws_exact:
+                payload["resume_ws_exact"] = True
 
         payload["kind"] = "interactive"
         payload["client_type"] = "web"
