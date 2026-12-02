@@ -894,18 +894,33 @@ class TurnstoneSession(models.Model):
         # Without it a rewind back to nothing would be refused as "no history".
         return self.sync_from_server(authoritative=True)
 
-    def action_cancel_queued(self):
+    def action_cancel_queued(self, msg_id=None):
         """Drop a message queued behind the in-flight turn, leaving the turn alone.
 
         This is not a second Stop: the turn in flight keeps running and the
         agent is not told anything. Only the message the user sent while it was
         busy is retracted, by the `msg_id` the queued send answered with.
 
+        ``msg_id`` is the id the *browser* drew its Remove control for — the
+        `queued_msg_id` its payload carried. It is passed rather than assumed
+        because the click and the call are not the same instant: another tab can
+        have dropped or replaced the queued message in between, and retracting a
+        message the person is no longer looking at would be a different act. A
+        value that is not this session's CURRENT id is therefore not sent at
+        all — see ``stale`` below. When it is omitted (the model called
+        directly, as the tests do) the session's own id is used.
+
         Clearing the local flag here, rather than leaving it to the next sync, is
         the only answer that is honest about what happened: this call IS the
         positive evidence that nothing is queued any more. The next sync could
         not supply it — the session is still ``thinking`` (the turn was never
         stopped), which is exactly the state `_queue_vals` must leave alone.
+
+        Returns ``{"session": <payload>, "queue": <outcome>}`` rather than the
+        bare payload, because the caller has to word the outcome and two of them
+        are not failures: ``removed`` (the queue had it and it is gone) and
+        ``not_found`` (it did not: the running turn already took it). Both clear
+        the indicator; only one of them is "you took it back".
         """
         self.ensure_one()
         self._check_owner()
@@ -915,16 +930,35 @@ class TurnstoneSession(models.Model):
             # Nothing to drop. Saying so beats sending a DELETE whose only
             # possible answer is `not_found`, and it keeps a stale click from
             # looking like it did something.
-            return self.sync_from_server()
+            return {"session": self.sync_from_server(), "queue": "none"}
+        current = self.queued_msg_id or None
+        wanted = msg_id or current
+        if not wanted:
+            # The send response said "queued" but carried no id, so there is
+            # nothing to name and `DequeueRequest` would be refused with a 400.
+            # Telling the user is the honest answer; guessing an id is not
+            # possible, and the message still goes when the turn finishes.
+            raise UserError(_(
+                "Turnstone did not give this message an id, so it cannot be "
+                "taken back — only the running turn can release it."
+            ))
+        if msg_id and current and msg_id != current:
+            # The queue moved on since this control was drawn: a different
+            # message is waiting now, or none is. Sending the stale id would
+            # answer `not_found` — about a message that is not the one on
+            # screen — and clearing on that would hide a message still held.
+            # Refreshing instead lets the queue say what it now holds.
+            return {"session": self.sync_from_server(), "queue": "stale"}
         result = self.connection_id._client().cancel_queued(
-            self.ws_id, self.queued_msg_id, kind=self.kind,
+            self.ws_id, wanted, kind=self.kind,
         ) or {}
+        status = result.get("status")
         # `removed` means the queue had it; `not_found` means it did not (already
         # dispatched, or dropped by a previous click). Both mean "it is not going
         # to be sent", which is what the click asked for, so both clear the flag.
         # Written through `_no_replay` because the DELETE has already happened:
         # a raise here would have Odoo re-run the handler and send it again.
-        if result.get("status") in ("removed", "not_found"):
+        if status in ("removed", "not_found"):
             with self._no_replay("recording a dequeue"):
                 self.sudo().write({
                     "has_queued_message": False,
@@ -932,7 +966,18 @@ class TurnstoneSession(models.Model):
                     "queued_msg_id": False,
                     "last_activity": fields.Datetime.now(),
                 })
-        return self.sync_from_server()
+        else:
+            # An answer this module does not know (or none at all). Nothing is
+            # cleared: an unrecognised status is not evidence the message is
+            # gone, and clearing on it would be the wrong-indicator failure.
+            _logger.warning(
+                "Turnstone dequeue for %s answered %r; the queue flag is left as it was.",
+                self.ws_id, status,
+            )
+        return {
+            "session": self.sync_from_server(),
+            "queue": status if status in ("removed", "not_found") else "unknown",
+        }
 
     def action_cancel_generation(self):
         self.ensure_one()

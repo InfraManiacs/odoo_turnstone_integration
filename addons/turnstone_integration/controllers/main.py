@@ -823,11 +823,28 @@ class TurnstoneController(http.Controller):
             return self._error(exc)
 
     @http.route("/turnstone/session/cancel_queued", type="jsonrpc", auth="user")
-    def session_cancel_queued(self, session_id):
+    def session_cancel_queued(self, session_id, msg_id=None):
+        """Remove the queued message — NOT a Stop.
+
+        ``msg_id`` is the id the browser got on the session payload and drew its
+        Remove control for, passed back so the retraction names the message the
+        person is looking at (1.8.3's ``DequeueRequest`` requires it). Optional
+        so an older client, and the model's own callers, still work: the model
+        falls back to the session's current id.
+
+        The model answers ``{"session": …, "queue": …}`` because the outcome
+        decides how it is worded — ``removed`` and ``not_found`` both mean the
+        message will not be sent, and only the first one means "you took it
+        back". Flat here so it is the one payload the client reads.
+        """
         try:
             session = self._session(session_id)
             session.check_access("write")
-            return {"session": session.action_cancel_queued()}
+            result = session.action_cancel_queued(msg_id=msg_id)
+            return {
+                "session": result["session"],
+                "queue": result["queue"],
+            }
         except (UserError, AccessError) as exc:
             return self._error(exc)
 

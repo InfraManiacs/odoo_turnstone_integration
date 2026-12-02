@@ -1889,6 +1889,52 @@
         }
     }
 
+    // Remove, on the waiting row itself. Quiet on purpose: it is an undo for
+    // something the person just did, not a destructive act that needs a
+    // warning colour. It must also not read as the Stop button — Stop is the
+    // header's control and ends the turn, this one only takes back a message
+    // that has not been handed over. So: the same small underline register as
+    // the other inline controls here (`o_ts_children_toggle`), with the fact
+    // that separates it from Stop written beside it rather than only in a
+    // tooltip a phone never shows.
+    .o_ts_queued_acts {
+        display: flex;
+        gap: 10px;
+        align-items: baseline;
+        flex-wrap: wrap;
+        margin-top: 10px;
+        padding-top: 9px;
+        border-top: 1px dashed var(--ts-rule);
+    }
+
+    .o_ts_queued_remove {
+        flex: none;
+        padding: 3px 10px;
+        border: 1px solid var(--ts-rule);
+        border-radius: 999px;
+        background: transparent;
+        color: var(--ts-prose);
+        font: inherit;
+        font-size: 11.5px;
+        cursor: pointer;
+
+        &:hover:not(:disabled) {
+            background-color: var(--ts-surface);
+        }
+
+        &:disabled {
+            opacity: 0.55;
+            cursor: default;
+        }
+    }
+
+    .o_ts_queued_remove_note {
+        min-width: 0;
+        color: var(--ts-mid);
+        font-size: 11.5px;
+        line-height: 1.5;
+    }
+
     // Above the composer, where someone who just pressed Send is looking. A
     // note attached to the composer, not an alert: nothing has failed and there
     // is nothing to acknowledge.

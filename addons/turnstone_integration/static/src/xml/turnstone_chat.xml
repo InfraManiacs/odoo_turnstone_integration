@@ -914,10 +914,40 @@
                             <div t-if="queued.merge" class="o_ts_queued_promise"
                                  t-out="queued.merge"/>
                             <div class="o_ts_queued_promise" t-out="queued.truncation"/>
-                            <!-- No Remove here: retracting a queued message is #5951,
-                                 which needs the payload's `queued_msg_id`. Until
-                                 it ships, the one true thing is that the message
-                                 goes when the turn ends. -->
+                            <!-- Remove, on the row that IS the message it takes
+                                 back: this is where a person is looking when
+                                 they decide they did not mean to send it.
+                                 Deliberately NOT in the header beside Stop —
+                                 a Stop is the opposite act (it ends the turn),
+                                 and two controls that look alike and do
+                                 opposite things is how someone kills a turn
+                                 they meant to keep.
+
+                                 Drawn only when the payload carried a
+                                 `queued_msg_id`: `DequeueRequest` requires
+                                 one, so without it there is nothing to name
+                                 and a control that cannot work is worse than
+                                 no control. Both surfaces are inside
+                                 `queuedMessage`, so it disappears with the
+                                 queue it belongs to. -->
+                            <div t-if="queued.msgId" class="o_ts_queued_acts">
+                                <button type="button" class="o_ts_queued_remove"
+                                        t-att-disabled="state.busy"
+                                        t-att-title="queued.removeTitle"
+                                        aria-label="Remove the queued message"
+                                        t-on-click="() => this.removeQueued()">
+                                    <i t-if="state.busy === 'removeQueued'"
+                                       class="fa fa-circle-o-notch fa-spin"/>
+                                    <span t-out="state.busy === 'removeQueued' ? 'Removing…' : 'Remove'"/>
+                                </button>
+                                <!-- Said next to the control, not in a tooltip:
+                                     the difference between this and Stop is the
+                                     whole safety property of the feature. -->
+                                <span class="o_ts_queued_remove_note">
+                                    This takes back the waiting message only — the running turn
+                                    keeps going.
+                                </span>
+                            </div>
                         </div>
                     </t>
                 </div>

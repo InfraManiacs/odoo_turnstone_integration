@@ -210,7 +210,21 @@ class TestQueuedMessageSurface(TransactionCase):
         ]
         self.assertLess(strip.index("o_ts_queued_strip"), strip.index("o_ts_composer"))
 
-    def test_no_remove_control_yet(self):
-        """Retracting a queued message is #5951 and needs `queued_msg_id`."""
-        self.assertNotIn("cancel_queued", self.js)
-        self.assertNotIn("o_ts_queued_remove", self.xml_code)
+    def test_the_remove_control_belongs_to_the_row_not_the_header(self):
+        """It shipped in OTI-5951, on the row — and this is what must not move.
+
+        Retracting a queued message needs `queued_msg_id`, which the payload has
+        carried since OTI-5948, so the check that used to assert its ABSENCE now
+        asserts where it went: the waiting row itself (see
+        `test_queued_remove.py` for the behaviour, the route and the wording).
+        """
+        self.assertIn("/turnstone/session/cancel_queued", self.js)
+        self.assertIn("o_ts_queued_remove", self.xml_code)
+        # Never in the header, where Stop is: same-looking controls that do
+        # opposite things is how a turn gets killed by accident.
+        self.assertNotIn("o_ts_queued_remove",
+                         self.xml_code[: self.xml_code.index('class="o_ts_queued_turn"')])
+        # The strip above the composer is a status line, not an action bar; the
+        # one Remove is on the thing it removes.
+        strip = self.xml_code[self.xml_code.index('class="o_ts_queued_strip"'):]
+        self.assertNotIn("o_ts_queued_remove", strip)

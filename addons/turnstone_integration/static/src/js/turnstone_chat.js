@@ -1141,6 +1141,75 @@ export class TurnstoneChat extends RailMixin(Component) {
     }
 
     /**
+     * Take back the message that is waiting — and only that message.
+     *
+     * This is NOT a second Stop. `cancelGeneration` asks Turnstone to end the
+     * turn; this asks it to retract one queued message, and it deliberately
+     * does not touch `state`, the poll loop, or the in-flight turn: the answer
+     * comes back with the session still `thinking` and the transcript
+     * unchanged, because that is what really happened.
+     *
+     * The id is the one the Remove control was DRAWN for, not one read here at
+     * click time: the two are the same in the ordinary case, and when they are
+     * not (another tab dropped or replaced the message between a poll and the
+     * click) the server refuses to guess — it does not send a stale id, and the
+     * refreshed payload says what is actually queued now.
+     *
+     * Three answers, three sentences, and only one of them is bad news:
+     *
+     * * `removed` — the queue had it. It is gone, and nothing else changed;
+     * * `not_found` — the queue did NOT have it: the running turn already took
+     *   it, which is a real race and not a failure. The message is on its way,
+     *   so this says so plainly instead of raising an error over it. An error
+     *   toast here would be actively misleading — it would read as "your click
+     *   failed" while the person's text was, in fact, being delivered;
+     * * `stale` / `none` / `unknown` — nothing to take back, or an answer this
+     *   client does not recognise. The refreshed session says what is queued;
+     *   nothing is claimed about a message this click did not send.
+     */
+    async removeQueued() {
+        const queued = this.queuedMessage;
+        if (!queued || !this.state.session) {
+            return;
+        }
+        const sessionId = this.state.session.id;
+        await this.withBusy("removeQueued", async () => {
+            let res;
+            try {
+                res = await rpc("/turnstone/session/cancel_queued", {
+                    session_id: sessionId,
+                    msg_id: queued.msgId,
+                });
+            } catch (error) {
+                // The call never completed, so nothing is known about what the
+                // server did with it — say that, rather than "it is gone".
+                return this.fail(sendFailureMessage(error));
+            }
+            if (res.error) {
+                return this.fail(res.error);
+            }
+            this.state.session = res.session;
+            // The turn was never stopped, so the poll loop keeps running: the
+            // next tick is how the queue it is still behind is followed.
+            this.maybePoll();
+            if (res.queue === "not_found") {
+                this.notification.add(
+                    _t(
+                        "That message is no longer waiting: the running turn had already " +
+                            "taken it. It is on its way — nothing was lost."
+                    ),
+                    { title: _t("Turnstone") }
+                );
+            } else if (res.queue === "removed") {
+                this.notification.add(
+                    _t("The queued message is taken back. The running turn was not affected."),
+                    { title: _t("Turnstone") }
+                );
+            }
+        });
+    }
+
+    /**
      * Close the conversation. It stays in the sessions list (closed sessions
      * are filtered out of the sidebar only), so this is not "start the next
      * one": nothing is left open, and nothing should be reopened on reload.
@@ -1519,6 +1588,12 @@ export class TurnstoneChat extends RailMixin(Component) {
         const shown = cut ? chars.slice(0, limit).join("") : full;
         return {
             deferred,
+            // The id `DELETE .../send` takes, straight from the payload — the
+            // ONLY thing that says WHICH message to retract (1.8.3
+            // `DequeueRequest`). Null means the server queued it without an id
+            // and there is nothing Remove could name, so the control is not
+            // drawn rather than drawn dead.
+            msgId: session.queued_msg_id || null,
             text: shown,
             fullLength: chars.length,
             cut,
@@ -1561,6 +1636,16 @@ export class TurnstoneChat extends RailMixin(Component) {
                   )
                 : _t(
                       "A queued message is cut at 2,000 characters, silently — no warning, no marker."
+                  ),
+            // The tooltip for the Remove control, which has to carry the one
+            // fact that separates it from Stop: the turn keeps running. Said on
+            // the control itself, because "Remove" beside a Stop in the same
+            // header would invite the reading that they are the same act.
+            removeTitle: deferred
+                ? _t("Take this message back — the running turn is not affected")
+                : _t(
+                      "Take this message back. The running turn is not stopped, and the agent is " +
+                          "not told: only this message stops waiting."
                   ),
         };
     }
