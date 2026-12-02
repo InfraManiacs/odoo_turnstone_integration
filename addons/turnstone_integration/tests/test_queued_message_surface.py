@@ -122,8 +122,14 @@ class TestQueuedMessageSurface(TransactionCase):
         returns an error, so the refreshed session says `has_queued_message:
         false` — the text goes back to the composer through `failedSend` and
         must never be recorded here as waiting.
+
+        Read from `deliver()`, which is where the one `/turnstone/session/send`
+        call and its outcome live since OTI-5942 split the dispatch (`send()`)
+        from the delivery — a closed or archived conversation continues first
+        and then delivers through the same method, so there is still exactly
+        one place that records a queued send.
         """
-        send = _block(self.js, "async send()")
+        send = _block(self.js, "async deliver(")
         self.assertIn("if (res.error)", send)
         # The record is only written after the error branch returned.
         self.assertLess(

@@ -12,10 +12,11 @@ tell them apart afterwards:
 * **revive** — Turnstone had forgotten it, so a NEW session is seeded from the
   archive and linked to the one it continues.
 
-This file pins the schema and the two model methods (OTI-5938). The remote half
-of each path — the probe, the fork, the seed — is later tickets (#5939, #5940);
-what is tested here is what Odoo records, because that is what everything after
-this depends on being right.
+This file pins the schema, the two model methods (OTI-5938) and the CHOOSER
+that decides between them (OTI-5941). The remote half of each path — the probe,
+the fork, the seed — is later tickets (#5939, #5940); what is tested here is
+what Odoo records, because that is what everything after this depends on being
+right.
 
 THE THREE CLAIMS, AND WHY EACH HAS A CASE THAT COULD FAIL IT
 
@@ -39,20 +40,40 @@ clearing `closed` on a session whose remote does not exist, and neither method
 touches ``turnstone.turn`` — the archive is append-only by design and both paths
 run next to it.
 
+THE CHOOSER (OTI-5941), AND ITS FOUR CLAIMS
+
+`continue_conversation()` runs the ladder `decisions/002` fixes — resume, else
+revive, else an honest failure — and reports which rung answered. Its claims
+are in `TestChooserResumes` / `TestChooserRevives` / `TestChooserImpossible` /
+`TestChooserDoesNotSwallowFailures` / `TestChooserAccess`, below the schema and
+primitive classes. The one that is a rule rather than a behaviour: **a failure
+is never a fall-through.** A 500 or a 401 from the resume probe must reach the
+user as the failure it is, because reading it as "not resumable" would re-seed
+a conversation Turnstone still holds.
+
 NOT COVERED HERE, AND WHY
 
-* **Any remote call.** Neither method makes one, deliberately: a resume's caller
-  may have forked first, and a revive's caller owns the seed. That a fork carries
-  the transcript is OTI-5937's finding against a live server; #5939 asserts it
-  against the mock.
+* **Any remote call from the two local primitives.** Neither makes one,
+  deliberately: a resume's caller may have forked first, and a revive's caller
+  owns the seed. That a fork carries the transcript is OTI-5937's finding
+  against a live server; #5939 asserts it against the mock.
+* **The two remote halves' own contracts.** `_try_resume()` is
+  `test_session_resume.py`'s and `_revive_from_archive()`'s tiers are
+  `test_session_revive.py`'s; the chooser's cases use them and assert what it
+  reports about them.
 * **The chat payload.** ``_as_dict()`` gains no keys here — what the client shows
   is #5942/#5943's, and adding keys now would be inventing a contract before the
   screen that reads it exists.
 """
 
+import io
+import urllib.error
+from unittest.mock import patch
+
 from odoo.exceptions import AccessError, UserError
 from odoo.tests import new_test_user, tagged
 
+from ..models.turnstone_client import TurnstoneError
 from .common import TurnstoneTransactionCase
 
 SESSION = "turnstone.session"
@@ -65,6 +86,19 @@ CONT_OTHER = "continuation-other"
 #: Pinned workstream ids, so a fixture reads as the arrangement it is.
 CLOSED_WS = "ws-continuation-closed"
 GONE_WS = "ws-continuation-gone"
+
+#: The chooser's own fixtures, distinct from the two above so a class-level
+#: seed in one part of this file cannot collide with another's.
+CHOOSER_CLOSED_WS = "ws-chooser-closed"
+CHOOSER_LIVE_WS = "ws-chooser-live"
+CHOOSER_GONE_WS = "ws-chooser-gone"
+
+#: The transcript a resumable fixture carries. Two turns, so "the whole prior
+#: transcript" is a claim about more than one row.
+CHOOSER_TRANSCRIPT = [
+    {"role": "user", "content": "what changed this week?"},
+    {"role": "assistant", "content": "two deploys and a rollback"},
+]
 
 
 class TestContinuationSchema(TurnstoneTransactionCase):
@@ -459,3 +493,636 @@ class TestRevive(TurnstoneTransactionCase):
         self.assertFalse(self.env[SESSION].sudo().search([
             ("continued_from_id", "=", self.session.id),
         ]), "the refusal left no row behind")
+
+
+# =========================================================================
+# THE CHOOSER (OTI-5941) — which way does this conversation carry on?
+# =========================================================================
+#
+# Everything below tests `continue_conversation()`: the ladder, what it reports,
+# and — the rule that matters most — that a FAILURE from the resume probe is
+# never converted into a revive. The two primitive classes above test what Odoo
+# records for each path; these test which path is chosen, and they do it against
+# the mock rather than against stubs of the two path methods. A stub of
+# `_try_resume` would only prove the stub agreed with itself; the fixtures here
+# are the mock's real control plane (a seeded closed workstream, the retention
+# switch, a 500 injected at the socket) so a case can fail for a reason a real
+# server would produce.
+
+
+def _archived_turn(role, body, seq, **extra):
+    """One archived turn, in `_read_transcript`'s shape."""
+    return dict(
+        {"seq": seq, "role": role, "body": body, "tool_names": "", "truncated": False},
+        **extra
+    )
+
+
+def _archived_chat(count, size=40):
+    """`count` alternating turns of roughly `size` characters each.
+
+    Distinct text per row on purpose: a fixture where every turn reads "ok"
+    could not tell a faithful replay from a repeated one, and the replay tier's
+    whole claim is that the transcript's own words survive.
+    """
+    turns = []
+    for n in range(count):
+        body = ("turn %d " % n) + ("x" * size)
+        turns.append(_archived_turn("user" if n % 2 == 0 else "assistant", body, n + 1))
+    return turns
+
+
+def _archived_tool_heavy(tool_rows, size=4000):
+    """Alternating user/tool turns: the profile a replay cannot serve (§3.2).
+
+    Each tool result is costed at 2.5 characters per token, so `n` rows of
+    `size` characters are roughly ``n * size / 2.5`` tokens — the number the
+    ladder has to get right, and the one a flat chars/4 under-counts by 70%.
+    """
+    turns = []
+    for n in range(tool_rows):
+        turns.append(_archived_turn("user", "please run step %d" % n, 2 * n + 1))
+        turns.append(_archived_turn(
+            "tool", '{"rows": [%s]}' % ("x" * size), 2 * n + 2,
+            tool_names="pods_list",
+        ))
+    return turns
+
+
+class _ServerError:
+    """`urlopen` replaced by one that raises the way a broken server does.
+
+    A stand-in for the SOCKET, not for `TurnstoneClient` or for `_try_resume`:
+    the real client classifies the status, the real resume turns it into the
+    message it raises, and the chooser either propagates it or does not. Only
+    the failure is injected, so a case proves the chain rather than proving a
+    stub agreed with itself.
+
+    A 500 rather than an unreachable host on purpose: the fixture pins every
+    allowed authority (`common._mock_only_urlopen` refuses anything but the
+    mock), so pointing the connection at a dead port would make the assertion be
+    about the fixture's own `AssertionError`. A 500 is also the more realistic
+    transient failure, and the one whose misreading as "gone" would re-seed a
+    conversation Turnstone still holds.
+    """
+
+    def __init__(self, code=500, body='{"error": "upstream is unwell"}'):
+        self.code = code
+        self.body = body
+
+    def __call__(self, request, timeout=None):
+        raise urllib.error.HTTPError(
+            getattr(request, "full_url", str(request)), self.code,
+            "Internal Server Error", {}, io.BytesIO(self.body.encode()),
+        )
+
+
+@tagged("post_install", "-at_install")
+class _ChooserFixture(TurnstoneTransactionCase):
+    """A closed conversation, plus the arranging helpers every branch needs."""
+
+    def _archive(self, turns, session):
+        """Plant archived turns. `sudo()` because nobody may write there.
+
+        The same path the sync uses and the only path there is: `turnstone.turn`
+        refuses `write()` and `unlink()` for everyone, so the archive is
+        append-only by construction. `session` is required rather than defaulted
+        to `self.session`: not every chooser class builds its fixture in `setUp`,
+        and a default here would turn a forgotten fixture into an
+        `AttributeError` instead of a case that reads as the arrangement it is.
+        """
+        Turn = self.env["turnstone.turn"].sudo()
+        for turn in turns:
+            Turn.create({
+                "session_id": session.id,
+                "ws_id": session.ws_id or False,
+                "session_name": session.name,
+                "connection_id": self.connection.id,
+                "observed_seq": turn["seq"],
+                "role": turn["role"],
+                "body": turn["body"],
+                "tool_names": turn.get("tool_names") or False,
+                "body_bytes": len(turn["body"].encode()),
+                "body_truncated": turn.get("truncated") or False,
+            })
+        return turns
+
+    def _closed_session(self, ws_id, **vals):
+        """A session in the state a resume is defined against.
+
+        The remote is arranged separately and left as it is: `state='closed'`
+        locally is the question the chooser answers, and each branch's fixture
+        controls what the server holds. Written with `sudo()` because `state` is
+        a mirror field a user may not set directly.
+        """
+        session = self.make_session(name="Closed chat", ws_id=ws_id, **vals)
+        session.sudo().write({"state": "closed"})
+        return session
+
+    def _session_count(self):
+        return self.env[SESSION].sudo().search_count([])
+
+    def _workstream_ids(self):
+        return self.mock.workstream_ids()
+
+
+@tagged("post_install", "-at_install")
+class TestChooserResumes(_ChooserFixture):
+    """Rung 1: Turnstone still has it, and the SAME row carries on."""
+
+    def setUp(self):
+        super().setUp()
+        self.mock.seed_transcript(
+            CHOOSER_CLOSED_WS, CHOOSER_TRANSCRIPT, state="closed",
+            persona="researcher", skill="ask-the-desk",
+        )
+        self.session = self._closed_session(CHOOSER_CLOSED_WS)
+
+    def test_a_closed_workstream_is_resumed_on_the_same_row(self):
+        """AC 1: path `resumed`, and `session_id` is THIS row.
+
+        The row count is the assertion that matters. A per-field check ("it says
+        resumed") passes just as well for an implementation that revives and then
+        mislabels itself, which is exactly the duplicate the first rung exists to
+        avoid.
+        """
+        before = self._session_count()
+
+        result = self.session.continue_conversation()
+
+        self.assertEqual(result["path"], "resumed", result)
+        self.assertEqual(result["session_id"], self.session.id,
+                         "a resume continues the SAME conversation")
+        self.assertEqual(self._session_count(), before,
+                         "a resume created a session row; one conversation now "
+                         "has two identities")
+        self.assertEqual(self.session.state, "idle",
+                         "the conversation is usable again, not merely labelled")
+
+    def test_a_resume_is_never_condensed(self):
+        """AC 3, in the direction that would otherwise be silently wrong.
+
+        A resume replays NOTHING — the transcript is on the workstream already —
+        so there is no summary for the UI to disclose. Reporting `True` here
+        would tell the user their conversation had been condensed when the agent
+        has every word of it.
+        """
+        result = self.session.continue_conversation()
+
+        self.assertFalse(result["condensed"],
+                         "a resume replays nothing, so nothing was condensed")
+        self.assertFalse(self.session.revive_seed,
+                         "a resume seeded the archive into the row")
+
+    def test_the_result_carries_what_the_caller_needs_to_act(self):
+        """AC 3 of the ticket: which path, where to go, and what it cost.
+
+        Read as a contract rather than a bag of keys: the UI routes to
+        `session_id`, decides the disclosure from `condensed`, and shows nothing
+        from `reason` when the path is not `impossible`. The extras are named
+        here so a caller may rely on them.
+        """
+        result = self.session.continue_conversation()
+
+        for key in ("path", "session_id", "condensed", "reason",
+                    "ws_id", "resumed", "method", "tier"):
+            self.assertIn(key, result, "%s is missing from the contract" % key)
+        self.assertEqual(result["ws_id"], self.session.ws_id,
+                         "a resume keeps the workstream it now uses")
+        self.assertTrue(result["resumed"],
+                        "a CLOSED session needed carrying on, so this call did it")
+        self.assertEqual(result["method"], "forked",
+                         "a closed remote is carried on by forking it")
+        self.assertEqual(result["reason"], "",
+                         "reason is for an impossible path, and this is not one")
+        self.assertFalse(result["condensed"])
+
+    def test_a_live_workstream_resumes_without_forking_anything(self):
+        """The cheaper half of the rung: it is already usable, so nothing runs.
+
+        `resumed` and `resumable` are different facts (#5939's contract), and a
+        caller that treats "resumed" as "an act happened" would log one that did
+        not. The mock's workstream COUNT is what proves no fork was made.
+        """
+        self.mock.seed_transcript(CHOOSER_LIVE_WS, CHOOSER_TRANSCRIPT, state="idle")
+        session = self._closed_session(CHOOSER_LIVE_WS)
+        before = self._workstream_ids()
+
+        result = session.continue_conversation()
+
+        self.assertEqual(result["path"], "resumed", result)
+        self.assertEqual(result["session_id"], session.id)
+        self.assertEqual(result["ws_id"], CHOOSER_LIVE_WS)
+        self.assertEqual(sorted(self._workstream_ids()), sorted(before),
+                         "a live workstream was forked; one conversation now has "
+                         "two remote ids")
+        self.assertEqual(session.state, "idle")
+        self.assertFalse(result["condensed"])
+
+
+@tagged("post_install", "-at_install")
+class TestChooserRevives(_ChooserFixture):
+    """Rung 2: Turnstone forgot it, the archive gives it back."""
+
+    def setUp(self):
+        super().setUp()
+        # Gone on the server AND recorded as gone locally, which is the state
+        # #5939 leaves behind after a probe answered 404. The retention policy is
+        # switched on so the 404 is one the mock really produced rather than a
+        # mock that never forgets — the same arrangement the durability suite
+        # uses, for the same reason.
+        self.mock.seed_transcript(CHOOSER_GONE_WS, CHOOSER_TRANSCRIPT, state="closed")
+        self.mock.set_retention(max_workstreams=1)
+        self.assertTrue(
+            self.mock.retention()["current"]["enabled"],
+            "retention did not turn on, so this class cannot prove the server "
+            "forgot the conversation",
+        )
+        self.mock.expire_workstream(CHOOSER_GONE_WS, reason="OTI-5941 revive branch")
+        self.assertNotIn(CHOOSER_GONE_WS, self._workstream_ids(),
+                         "the workstream this class needs forgotten is still there")
+        self.session = self._closed_session(CHOOSER_GONE_WS)
+        self.session.sudo().write({"remote_gone": True})
+
+    def test_a_forgotten_conversation_is_revived_onto_a_new_row(self):
+        """AC 1: path `revived`, and `session_id` is the NEW row.
+
+        Both halves are asserted together because either alone is satisfiable
+        falsely: an implementation that returned the OLD id would still have
+        created the right workstream, and one that created no row would still
+        report a plausible id if it made one up.
+        """
+        self._archive(_archived_chat(6), self.session)
+        before = self._session_count()
+
+        result = self.session.continue_conversation()
+
+        self.assertEqual(result["path"], "revived", result)
+        self.assertNotEqual(result["session_id"], self.session.id,
+                            "a revive must not reuse the original row")
+        self.assertEqual(self._session_count(), before + 1,
+                         "a revive is exactly one new row")
+        new = self.env[SESSION].browse(result["session_id"])
+        self.assertEqual(new.continued_from_id, self.session,
+                         "the new row points at the conversation it continues")
+        self.assertEqual(new.continuation_path, "revived")
+
+    def test_a_conversation_the_server_forgot_is_revived_from_its_archive(self):
+        """The archived conversation, which is `state='error'` AND `remote_gone`.
+
+        This is the state the chat is in when Turnstone has answered 404 and Odoo
+        kept (or rebuilt) the transcript: `_record_remote_gone(
+        keep_transcript=False)` writes `state='error'`, so the row is neither
+        `closed` nor live. `_try_resume()` used to test the state before
+        `remote_gone`, which made that combination answer `already_open` — the
+        caller would then send a message to a workstream the server has deleted,
+        and the archive path (the only thing that can carry the conversation on)
+        was unreachable from exactly the state the UI puts the user in.
+
+        Asserted on the RESULT and on the new row, because either alone is
+        satisfiable falsely: `path` is what the UI acts on, and the new row's
+        lineage is what makes the revived conversation findable.
+        """
+        self._archive(_archived_chat(6), self.session)
+        self.session.sudo().write({"state": "error", "remote_gone": True})
+
+        result = self.session.continue_conversation()
+
+        self.assertEqual(result["path"], "revived", result)
+        self.assertNotEqual(result["session_id"], self.session.id)
+        new = self.env[SESSION].browse(result["session_id"])
+        self.assertEqual(new.continued_from_id, self.session)
+        self.assertEqual(self.session.state, "error",
+                         "the original is the audit record; a revive writes "
+                         "nothing on it")
+
+    def test_a_full_replay_is_not_condensed(self):
+        """AC 3: a transcript that fits is replayed, so nothing was summarised.
+
+        The window is measured from the mirrored counters (never assumed), so the
+        fixture sets them to a size where the honest answer is `replay`. If the
+        ladder had quietly fallen to a briefing, `condensed` would be True and
+        the UI would disclose a summary the user never got.
+        """
+        self._archive(_archived_chat(6), self.session)
+        self.session.write({"token_count": 20_000, "context_ratio": 0.1})
+        self.assertEqual(
+            self.session._plan_revive_seed()["tier"], "replay",
+            "the fixture must genuinely fit, or this case asserts nothing about "
+            "the replay tier",
+        )
+
+        result = self.session.continue_conversation()
+
+        self.assertEqual(result["path"], "revived", result)
+        self.assertEqual(result["tier"], "replay")
+        self.assertFalse(result["condensed"],
+                         "a replayed transcript is the whole conversation, so "
+                         "nothing was condensed")
+
+    def test_a_condensed_seed_says_so(self):
+        """AC 3, the other direction — the one a hard-coded `False` fails.
+
+        A tool-heavy transcript cannot be replayed on any realistic window
+        (§3.2's finding), so the revive composes a briefing instead. The user is
+        owed that fact before they type: the agent may not remember something,
+        and the notice (#5943) is the only place they can learn it.
+        """
+        self._archive(_archived_tool_heavy(60, size=4000), self.session)
+        # A 200k window: `tokens / ratio` = 200,000, which is the size `decisions/
+        # 002` §3.2 demonstrates the ladder on — and 60 tool rows of 4,000
+        # characters cost ~96,000 tokens against an 80,000-token budget, so this
+        # fixture genuinely does not fit. Setting it to 2M instead (ratio 0.05)
+        # would make the same transcript replay, and the case would silently
+        # assert nothing about the briefing tier.
+        self.session.write({"token_count": 20_000, "context_ratio": 0.1})
+        self.assertIn(
+            self.session._plan_revive_seed()["tier"],
+            self.env[SESSION].CONDENSED_TIERS,
+            "the fixture must genuinely not fit, or this case asserts nothing "
+            "about the briefing tier",
+        )
+
+        result = self.session.continue_conversation()
+
+        self.assertEqual(result["path"], "revived", result)
+        self.assertTrue(result["condensed"],
+                        "the seed was a briefing, so the caller MUST be able to "
+                        "say the conversation was summarised")
+        self.assertIn(result["tier"], self.env[SESSION].CONDENSED_TIERS)
+        new = self.env[SESSION].browse(result["session_id"])
+        self.assertEqual(new.revive_tier, result["tier"],
+                         "the reported tier is not the tier the new row recorded")
+
+    def test_condensed_follows_the_tier_and_not_a_constant(self):
+        """AC 3, asserted as the mapping itself.
+
+        `replay` is the only tier that is not a summary. Pinned against the tuple
+        the chooser reads, so a future tier cannot be added without a decision
+        about whether it is a compression — which is the question the UI's
+        disclosure is answering.
+        """
+        self.assertEqual(set(self.env[SESSION].CONDENSED_TIERS),
+                         {"briefing_tail", "briefing"})
+        self.assertNotIn("replay", self.env[SESSION].CONDENSED_TIERS,
+                         "a replayed transcript is not condensed, by definition")
+
+    def test_the_original_is_untouched_by_the_choice(self):
+        """The audit rule: the row a reader trusts a month later does not move.
+
+        `_revive_closed()` writes nothing on the original, and the chooser must
+        not add a write of its own "to record which path ran" — the trail is the
+        row graph plus the audit log, and a `continuation_path` stamped on the
+        original would be a false act.
+        """
+        self._archive(_archived_chat(6), self.session)
+        self.session.invalidate_recordset()
+        before = (
+            self.session.state, self.session.continuation_path,
+            self.session.continued_from_id.id, self.session.ws_id,
+            str(self.session.write_date),
+        )
+
+        result = self.session.continue_conversation()
+
+        self.session.invalidate_recordset()
+        after = (
+            self.session.state, self.session.continuation_path,
+            self.session.continued_from_id.id, self.session.ws_id,
+            str(self.session.write_date),
+        )
+        self.assertEqual(after, before,
+                         "the chooser rewrote the conversation it continued")
+        self.assertEqual(result["path"], "revived")
+
+
+@tagged("post_install", "-at_install")
+class TestChooserImpossible(_ChooserFixture):
+    """Rung 3: neither applies, and saying so plainly IS the answer."""
+
+    def test_a_forgotten_conversation_with_no_archive_cannot_be_continued(self):
+        """AC 1's third path, and the one that used to be silent.
+
+        Turnstone has forgotten it and Odoo never archived it, so there is
+        genuinely nothing to rebuild it from. The revive must not run (it would
+        raise — the wrong shape for "we know the answer"), no row may be created,
+        and the reason has to be something a person can read and act on.
+        """
+        self.mock.seed_transcript(CHOOSER_GONE_WS, CHOOSER_TRANSCRIPT, state="closed")
+        self.mock.expire_workstream(CHOOSER_GONE_WS, reason="OTI-5941 impossible")
+        session = self._closed_session(CHOOSER_GONE_WS)
+        session.sudo().write({"remote_gone": True})
+        before = self._session_count()
+
+        result = session.continue_conversation()
+
+        self.assertEqual(result["path"], "impossible", result)
+        self.assertEqual(result["session_id"], session.id,
+                         "an impossible path leaves the user in the conversation "
+                         "they are reading, not nowhere")
+        self.assertEqual(self._session_count(), before,
+                         "an impossible path created a conversation anyway")
+        self.assertFalse(result["condensed"])
+        self.assertTrue(result["reason"],
+                        "AC 1: an honest failure the UI can show a person")
+        self.assertIn("no saved transcript", result["reason"],
+                      "the reason must name the thing that is missing")
+
+    def test_a_conversation_that_never_started_is_impossible_and_says_why(self):
+        """A draft has no workstream to resume and no archive to replay.
+
+        Two different blockers (nothing remote, nothing local) happen to produce
+        the same answer here. The reason still names the remote half, because
+        "never started" is what the user will recognise — and the advice must be
+        to send a message, not to begin a new conversation as if this one were
+        lost.
+        """
+        session = self.make_session(name="Never started")
+        before = self._session_count()
+
+        result = session.continue_conversation()
+
+        self.assertEqual(result["path"], "impossible", result)
+        self.assertEqual(result["session_id"], session.id)
+        self.assertEqual(self._session_count(), before)
+        self.assertIn("never started", result["reason"])
+        self.assertIn("Send a message", result["reason"],
+                      "a draft is not lost — the reason must not send the user to "
+                      "start a second conversation")
+
+    def test_a_coordinator_with_an_archive_is_revived_rather_than_refused(self):
+        """`unsupported_kind` is a fall-through, not a dead end.
+
+        The console declares no `resume_ws`, so a coordinator cannot be resumed
+        on its workstream (#5939). It CAN still be made again from the archive,
+        and refusing would be telling the user their conversation is gone when
+        Odoo has every turn of it.
+        """
+        self.mock.seed_transcript(
+            CHOOSER_CLOSED_WS, CHOOSER_TRANSCRIPT, kind="coordinator", state="closed",
+        )
+        session = self.make_session(
+            name="Coordinator chat", ws_id=CHOOSER_CLOSED_WS, kind="coordinator",
+        )
+        session.sudo().write({"state": "closed"})
+        self._archive(_archived_chat(4), session)
+
+        result = session.continue_conversation()
+
+        self.assertEqual(result["path"], "revived", result)
+        self.assertNotEqual(result["session_id"], session.id)
+        new = self.env[SESSION].browse(result["session_id"])
+        self.assertEqual(new.kind, "coordinator",
+                         "the new conversation must be the kind the old one was")
+
+
+@tagged("post_install", "-at_install")
+class TestChooserDoesNotSwallowFailures(_ChooserFixture):
+    """A bad minute at Turnstone must not re-seed what Turnstone still holds.
+
+    `_try_resume()` reports only a 404 as a value, because a 404 is a statement
+    about the conversation. A 401, a 500 or an unreachable server is evidence
+    about the CONNECTION, and reading it as "not resumable" sends the user to the
+    archive path — a NEW row for a conversation that still exists, on a
+    transcript that would then diverge from the original. This class is the
+    reason #5939's contract splits `resumable` from an exception, and the reason
+    the chooser calls `_try_resume()` unwrapped.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.mock.seed_transcript(CHOOSER_CLOSED_WS, CHOOSER_TRANSCRIPT, state="closed")
+        self.session = self._closed_session(CHOOSER_CLOSED_WS)
+        # The archive is deliberately NOT empty: if the chooser swallowed the
+        # failure, the revive WOULD succeed and make a row. An empty archive would
+        # let a broken chooser pass by failing to revive for the wrong reason.
+        self._archive(_archived_chat(6), self.session)
+
+    def _assert_nothing_happened(self, before_sessions, before_ws):
+        """Every side effect a fall-through would have left, asserted absent."""
+        self.assertEqual(self._session_count(), before_sessions,
+                         "a failed resume was answered by reviving: the "
+                         "conversation Turnstone still has now has a second row")
+        self.assertEqual(sorted(self._workstream_ids()), sorted(before_ws),
+                         "a failed resume still created a workstream")
+        self.session.invalidate_recordset()
+        self.assertEqual(self.session.state, "closed",
+                         "a failed resume changed the conversation's state")
+        self.assertFalse(self.session.continuation_path,
+                         "a failed resume stamped a path on the row")
+
+    def test_a_server_error_raises_instead_of_reviving(self):
+        """AC 4, the case the ticket names: a 500 is not "gone".
+
+        Asserted on the raise AND on the side effects, because a raise alone
+        would pass for an implementation that revived first and then raised —
+        the worst of both worlds: the user gets an error and a duplicate
+        conversation.
+        """
+        before_sessions = self._session_count()
+        before_ws = self._workstream_ids()
+
+        with patch("urllib.request.urlopen", _ServerError()):
+            with self.assertRaises(TurnstoneError):
+                self.session.continue_conversation()
+
+        self._assert_nothing_happened(before_sessions, before_ws)
+        self.assertFalse(self.session.remote_gone,
+                         "a 500 was recorded as 'the conversation is gone'")
+
+    def test_a_rejected_token_raises_instead_of_reviving(self):
+        """A 401 is about the credential, not about the conversation.
+
+        The same rule, and the case most likely to happen in practice: an expired
+        token would otherwise quietly convert every closed conversation a user
+        opened into a re-seeded duplicate, and the damage would be invisible
+        until somebody noticed the history had forked.
+        """
+        before_sessions = self._session_count()
+        before_ws = self._workstream_ids()
+        self.connection.sudo().write({"api_token": "definitely-wrong"})
+
+        with self.assertRaises(TurnstoneError):
+            self.session.continue_conversation()
+
+        self._assert_nothing_happened(before_sessions, before_ws)
+        self.assertFalse(self.session.remote_gone,
+                         "a rejected token was recorded as 'the conversation is "
+                         "gone', which is the misreading this class exists to "
+                         "prevent")
+
+    def test_a_gone_conversation_is_the_only_failure_that_falls_through(self):
+        """The other side of the same coin, asserted positively.
+
+        `gone` is the ONE reason `_try_resume` returns rather than raises, and it
+        must reach the revive. Without this case, an implementation that raised
+        on everything (including a 404) would pass every case above while making
+        the archive path unreachable — the feature would be dead and the tests
+        green.
+        """
+        self.mock.expire_workstream(CHOOSER_CLOSED_WS, reason="OTI-5941 fall-through")
+
+        result = self.session.continue_conversation()
+
+        self.assertEqual(result["path"], "revived", result)
+        self.assertTrue(self.session.remote_gone,
+                        "a 404 must be recorded, so a second call does not probe "
+                        "again")
+
+    def test_a_failed_create_during_revive_raises_rather_than_claiming_impossible(self):
+        """A revive that cannot start is a failure, not an `impossible`.
+
+        `_ensure_started` refuses a create with no usable workstream id, and that
+        raise is the honest answer: nothing was lost, try again. Reporting
+        `impossible` instead would tell the user their conversation is
+        unrecoverable because of a transient server fault — and #5943 restores
+        the draft on an impossible path, so the user would read it as the end of
+        their history.
+        """
+        self.mock.expire_workstream(CHOOSER_CLOSED_WS, reason="OTI-5941 revive create")
+        before_sessions = self._session_count()
+
+        def no_workstream(session, first_message=None):
+            """A create with no usable id — the shape `_ensure_started` traps."""
+            raise TurnstoneError("Turnstone did not start this session.")
+
+        with patch.object(type(self.session), "_ensure_started", no_workstream):
+            with self.assertRaises(TurnstoneError):
+                self.session.continue_conversation()
+
+        # The chooser does not catch it, so whether the new row survives is the
+        # CALLER's transaction to decide — a controller's rollback removes it,
+        # and this test's savepoint does not have to. What must NOT happen is a
+        # tidy `impossible` returned instead of the failure, which #5943 would
+        # render as "this conversation is gone for good".
+        self.assertGreaterEqual(self._session_count(), before_sessions)
+
+
+@tagged("post_install", "-at_install")
+class TestChooserAccess(_ChooserFixture):
+    """Both rungs create something, so neither may run on somebody else's row."""
+
+    def test_another_users_conversation_cannot_be_continued(self):
+        """The check happens ONCE, before either path, and it is the same rule.
+
+        A resume forks a workstream onto the row and a revive copies the
+        conversation into a row the caller would own. Either one without
+        `_check_owner` is a way to read somebody else's history.
+        """
+        self.mock.seed_transcript(CHOOSER_CLOSED_WS, CHOOSER_TRANSCRIPT, state="closed")
+        session = self._closed_session(CHOOSER_CLOSED_WS)
+        self._archive(_archived_chat(4), session)
+        other = new_test_user(
+            self.env, login="chooser-other", name="Other",
+            groups="base.group_user,turnstone_integration.group_turnstone_user",
+        )
+        before_ws = self._workstream_ids()
+
+        with self.assertRaises(AccessError):
+            session.with_user(other).continue_conversation()
+
+        self.assertEqual(sorted(self._workstream_ids()), sorted(before_ws),
+                         "a refused continuation still reached the server")
+        self.assertFalse(self.env[SESSION].sudo().search([
+            ("continued_from_id", "=", session.id),
+        ]), "the refusal left a revived row behind")

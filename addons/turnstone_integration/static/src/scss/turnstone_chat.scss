@@ -1622,6 +1622,99 @@
         background-color: var(--ts-surface);
     }
 
+    // -- restoring a conversation ------------------------------------------
+
+    // "Restoring this conversation…" — the one honest wait in the resurrection
+    // flow (`design/resurrection-ux.md` §3.2), drawn as a line in the thread
+    // rather than a modal, a toast, or a spinner over the chat. Everything above
+    // it stays readable for the whole wait, which is the point: reading a
+    // revived conversation never waits on the restore.
+    //
+    // Deliberately the same weight as `.o_ts_apv_line` (the other in-flow
+    // "something is happening" line) and the same breathing dot as
+    // "Working…": one motion in the product, and it means one thing —
+    // something is happening now. Padding, not a card: a box here would draw a
+    // boundary around the wait that the wait does not have.
+    .o_ts_restoring {
+        display: flex;
+        gap: 9px;
+        align-items: center;
+        margin: 26px 0 0;
+        color: var(--ts-prose-dim);
+        font-size: 13px;
+        line-height: 1.4;
+    }
+
+    .o_ts_restoring_dot {
+        flex: none;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background-color: var(--ts-green);
+        animation: o_ts_breath 2.2s ease-in-out infinite;
+    }
+
+    .o_ts_restoring_text {
+        min-width: 0;
+    }
+
+    // What the continuation did, once it is done: "earlier conversation
+    // summarised, the full history is above", or "continued from the archived
+    // conversation", or the sentence an impossible path leaves beside the
+    // restored draft.
+    //
+    // Quiet on purpose, and the SAME shape as the guard note above it — a note
+    // attached to the thread, never an alert. Only `impossible` takes the amber
+    // rule, because only that one is a thing that did not work; a condensed
+    // seed is a completed continuation whose agent simply remembers less, and
+    // colouring it as a fault would make a working feature look broken.
+    .o_ts_cont_note {
+        display: flex;
+        gap: 8px;
+        align-items: flex-start;
+        flex-wrap: wrap;
+        margin: 18px 0 0;
+        padding: 9px 12px;
+        border: 1px solid var(--ts-rule);
+        border-left: 3px solid var(--ts-rule-dash);
+        border-radius: 8px;
+        color: var(--ts-prose-dim);
+        font-size: 12.5px;
+        line-height: 1.55;
+
+        &.o_ts_cont_note_impossible {
+            border-left-color: var(--ts-amber);
+            color: var(--ts-prose);
+        }
+    }
+
+    .o_ts_cont_note_text {
+        min-width: 0;
+    }
+
+    // "↪ Continued from ‹name›" — the design's chip (§4), in the one slot it
+    // earns: inside the sentence that tells the reader where the full history
+    // went. Underlined rather than boxed, because it is a pointer inside a
+    // note, and a second button-shaped control beside a note reads as an action
+    // the note is asking for.
+    .o_ts_cont_note_open {
+        flex: none;
+        padding: 0;
+        border: none;
+        border-bottom: 1px dashed var(--ts-rule-dash);
+        background: none;
+        color: var(--ts-prose);
+        font: inherit;
+        font-weight: 500;
+        text-align: left;
+        cursor: pointer;
+
+        &:hover {
+            color: var(--ts-ink);
+            border-bottom-style: solid;
+        }
+    }
+
     .o_ts_apv_head {
         display: flex;
         gap: 8px;
@@ -1991,9 +2084,11 @@
         background-color: var(--ts-surface);
     }
 
-    .o_ts_pill_off {
-        opacity: 0.6;
-    }
+    // A dimming rule for the composer pill used to live here: it faded the whole
+    // pill while the composer was LOCKED on a closed or archived conversation.
+    // The lock is gone (OTI-5942), so nothing reads that class any more and a
+    // rule that dims a composer nobody can disable would be a trap for the next
+    // edit. Both the selector and the template's reference to it are gone.
 
     // A FIXED 34px control, not a box sized by what is inside it. This is a
     // `<label>` wrapping an svg, an `<input type=file>` and the label's own

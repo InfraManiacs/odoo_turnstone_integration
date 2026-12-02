@@ -29,6 +29,7 @@ from . import test_session_persistence
 from . import test_session_preference
 from . import test_session_preview
 from . import test_session_rail_design
+from . import test_rail_groups_flow
 from . import test_session_rail_folding
 from . import test_session_rail_scope
 from . import test_session_rename
