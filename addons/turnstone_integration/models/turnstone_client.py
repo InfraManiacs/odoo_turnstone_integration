@@ -507,21 +507,25 @@ class TurnstoneClient:
         )
 
     def send(self, ws_id, message, kind=None):
-        """Deliver one prompt, and say what the server actually did with it.
+        """Deliver one prompt and return the server's ``SendResponse`` body.
 
-        Returns a `SendOutcome`, not the raw body. The body used to be returned
-        and dropped by every caller, which is precisely why Odoo could not tell
-        a queued send from a dispatched one and never received the ``msg_id``
-        it would need to retract one (OTI-5947 §2.4). The verb is unchanged and
-        the request is identical; what changed is that the answer is read.
+        The body is returned rather than a parsed object on purpose: this method
+        is the thin transport, and its shape is what every caller and every
+        test against the mock already reads (``body["status"]``,
+        ``body["msg_id"]``). Turning the wire fact into a verdict is a policy
+        decision, and it lives in `SendOutcome` — `_send_once` makes it, once,
+        for the one thing that has to act on it.
+
+        Before OTI-5948 that body was returned and dropped by its only caller,
+        which is exactly why Odoo could not tell a queued send from a dispatched
+        one and never received the ``msg_id`` it would need to retract one
+        (OTI-5947 §2.4). The answer was always here; nothing read it.
 
         **A refusal is still a return, not a raise.** ``queue_full`` and
         ``attachments_busy`` are answers to this call, not failures of it: the
         HTTP round trip succeeded and the server told us it would not take the
-        message. Raising would be read by `_send_once`'s caller as a transport
-        failure and would replay the whole send; the caller here is instead
-        told, so it can keep the user's text and say why (the shape
-        `failedSend` already gives the composer).
+        message. Raising here would be read as a transport failure and invite a
+        replay of the whole send.
         """
         body = self._request(
             "POST", "%s/%s/send" % (self._ws_prefix(kind), ws_id), {"message": message}
@@ -541,7 +545,7 @@ class TurnstoneClient:
                 ", deferred" if outcome.deferred else "",
                 outcome.msg_id or "none given",
             )
-        return outcome
+        return body
 
     def approve(self, ws_id, approved, feedback=None, cycle_id=None, kind=None):
         """Resolve a pending approval.

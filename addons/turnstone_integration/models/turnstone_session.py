@@ -22,6 +22,7 @@ from odoo.exceptions import AccessError, ConcurrencyError, UserError
 
 from .turnstone_client import (
     SESSION_DETAIL_MESSAGE_LIMIT,
+    SendOutcome,
     TurnstoneConflict,
     TurnstoneError,
     TurnstoneNotFound,
@@ -630,9 +631,9 @@ class TurnstoneSession(models.Model):
             self._ensure_started(first_message=body)
             outcome = None
         else:
-            outcome = self.connection_id._client().send(
+            outcome = SendOutcome.from_body(self.connection_id._client().send(
                 self.ws_id, body, kind=self.kind,
-            )
+            ))
 
         # Only a session that HAS a workstream can be working. This is a
         # backstop, not the primary check: _ensure_started raises rather than
