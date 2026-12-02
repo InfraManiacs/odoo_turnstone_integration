@@ -926,6 +926,33 @@ class TurnstoneSession(models.Model):
         self._check_owner()
         if not self.ws_id:
             raise UserError(_("This session has not started."))
+        # The DELETE is a network round trip and this session is being POLLED
+        # every couple of seconds, and a poll writes the header (`last_activity`)
+        # on every tick. At Odoo's REPEATABLE READ, a poll that commits after
+        # this transaction's snapshot makes the clear below raise
+        # `SerializationFailure`; `_no_replay` then swallows it — correctly, the
+        # DELETE already happened and must not be replayed — and the message the
+        # user just retracted stays on screen until the turn ends. Measured, not
+        # guessed: with the poll running, the clear lost that race every attempt.
+        #
+        # So the session's write lock is taken FIRST, before this method reads a
+        # field or makes the call. A poll arriving during the round trip then
+        # finds the lock held and drops its own response (`_session_write_lock`
+        # is a try-lock precisely so it can), so nothing can commit a conflicting
+        # write between the snapshot and the clear. Taking it before the reads
+        # matters: a REPEATABLE READ snapshot is fixed at the transaction's first
+        # statement, so a lock taken after them would already be too late.
+        #
+        # The cost is a poll dropped for the fraction of a second the DELETE
+        # takes. That is the right trade: the poll has nothing newer to report,
+        # the next tick picks it up, and a retraction that silently fails to
+        # record itself is exactly the wrong indicator this ticket exists for.
+        if not self._session_write_lock():
+            # A poll is applying its own response for this session right now.
+            # Sending the DELETE anyway would leave an answer this transaction
+            # could not record. Refreshing instead reports what the mirror holds
+            # and lets the click be repeated against the id actually queued.
+            return {"session": self.sync_from_server(), "queue": "busy"}
         if not self.has_queued_message:
             # Nothing to drop. Saying so beats sending a DELETE whose only
             # possible answer is `not_found`, and it keeps a stale click from

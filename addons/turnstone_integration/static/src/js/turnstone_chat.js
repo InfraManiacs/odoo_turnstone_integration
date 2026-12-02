@@ -1163,9 +1163,11 @@ export class TurnstoneChat extends RailMixin(Component) {
      *   so this says so plainly instead of raising an error over it. An error
      *   toast here would be actively misleading — it would read as "your click
      *   failed" while the person's text was, in fact, being delivered;
-     * * `stale` / `none` / `unknown` — nothing to take back, or an answer this
-     *   client does not recognise. The refreshed session says what is queued;
-     *   nothing is claimed about a message this click did not send.
+     * * `stale` / `busy` / `none` / `unknown` — nothing was retracted, and the
+     *   refreshed session is what says so. `busy` means a poll was applying a
+     *   response at that instant and the server declined to record an answer it
+     *   could not keep; `stale` means the queue moved on. Both are sayable as
+     *   "try again" without claiming anything about the message.
      */
     async removeQueued() {
         const queued = this.queuedMessage;
@@ -1204,6 +1206,17 @@ export class TurnstoneChat extends RailMixin(Component) {
                 this.notification.add(
                     _t("The queued message is taken back. The running turn was not affected."),
                     { title: _t("Turnstone") }
+                );
+            } else if (res.queue === "busy" || res.queue === "stale") {
+                // Nothing was retracted. Said as "not now", never as "done":
+                // the control is still on screen (the message is still queued)
+                // and a second click is the right next move.
+                this.notification.add(
+                    _t(
+                        "The conversation was busy for a moment, so nothing was taken back. " +
+                            "The message is still waiting — try Remove again."
+                    ),
+                    { title: _t("Turnstone"), type: "warning" }
                 );
             }
         });

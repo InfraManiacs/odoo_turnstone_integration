@@ -253,6 +253,77 @@ class TestNotFoundIsExplained(QueuedRemoveCase):
 
 
 @tagged("post_install", "-at_install")
+class TestTheClearSurvivesThePoll(QueuedRemoveCase):
+    """The defect a browser run found, pinned so it cannot come back.
+
+    The chat polls every ~2 s, and a poll writes the session's header
+    (`last_activity`) on every tick. `action_cancel_queued` makes a network
+    round trip and then writes; at Odoo's REPEATABLE READ, a poll committing in
+    that window made the write raise `SerializationFailure`, `_no_replay`
+    swallowed it — correctly, the DELETE had already happened — and the message
+    the user had just retracted stayed on screen until the turn ended.
+
+    Measured before the fix: with the poll running, the clear lost that race on
+    every attempt. The fix is that the session's write lock is taken BEFORE the
+    round trip. This case proves the ordering ("before", not "with") because
+    the ordering is the whole fix: a lock taken afterwards would already be too
+    late, the snapshot having been fixed at the transaction's first statement.
+    """
+
+    def test_the_write_lock_is_taken_before_the_remote_call(self):
+        session = self.armed_session()
+
+        # The lock is what makes the local clear safe; the DELETE is the round
+        # trip that would otherwise open the window. Order is asserted on the
+        # source, because the race itself is a timing property a single-threaded
+        # test cannot reproduce reliably.
+        import inspect
+        body = inspect.getsource(type(session).action_cancel_queued)
+        self.assertIn("_session_write_lock()", body)
+        self.assertLess(
+            body.index("_session_write_lock()"),
+            body.index("cancel_queued("),
+            "the lock must be taken BEFORE the round trip: taken after the reads "
+            "it is already too late, because a REPEATABLE READ snapshot is fixed "
+            "at the transaction's first statement",
+        )
+
+    def test_a_held_lock_reports_busy_and_sends_nothing(self):
+        """When a poll holds the lock, this click does not fire a DELETE.
+
+        Firing one would get an answer this transaction could not record, and
+        then report nothing truthful about what happened to the message. Saying
+        "busy" keeps the message on screen (it is still queued) and lets the
+        person click again.
+        """
+        session = self.armed_session()
+        # Simulate a poll holding the session's lock: take it in this
+        # transaction, then ask for it again — `pg_try_advisory_xact_lock` is
+        # re-entrant within a transaction, so a second postgres transaction is
+        # what actually holds it here.
+        import psycopg2
+        other = psycopg2.connect(
+            dbname=self.env.cr.dbname, user="odoo", password="odoo", host="db",
+        )
+        try:
+            with other.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (0x54534E53, session.id))
+                result = session.action_cancel_queued()
+                self.assertEqual(result["queue"], "busy", result)
+                self.assertEqual(self.deletes(), [],
+                                 "a DELETE was sent whose answer could not be recorded")
+                self.assertTrue(
+                    self.env["turnstone.session"].browse(session.id).has_queued_message,
+                    "reporting the message as gone while it is still queued",
+                )
+                self.assertEqual([e["msg_id"] for e in self.remote()["queue"]],
+                                 [session.queued_msg_id])
+        finally:
+            other.rollback()
+            other.close()
+
+
+@tagged("post_install", "-at_install")
 class TestTheRunningTurnIsUntouched(QueuedRemoveCase):
     """Criterion 4: this is not a second Stop, and the wire proves it."""
 
