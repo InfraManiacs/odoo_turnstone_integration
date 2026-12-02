@@ -1164,6 +1164,86 @@ def handle_approve(ctx):
 
 
 # ---------------------------------------------------------------------------
+# handler: cancelling the running turn (OTI-5961)
+#
+# The last of the five turn-control paths. `cancel`, `retry` and `close` were
+# all 501 stubs; this is `cancel`, and it is the one whose absence had a
+# user-visible cost rather than a test-visible one — the SUCCESS branch of the
+# chat's Stop button could not be produced against any mock, so OTI-5946's
+# review could only ever see the failure branch. See `state.cancel` for what
+# 1.8.3 says verbatim and which parts of the answer are this mock's assumptions.
+# ---------------------------------------------------------------------------
+
+
+def handle_cancel(ctx):
+    """POST .../workstreams/{ws_id}/cancel — end the running turn.
+
+    One handler for both surfaces, like send/approve/dequeue: 1.8.3 gives the
+    coordinator path and the route proxy the same `CancelRequest` and the same
+    `CancelResponse`, and the console/route kind split is already enforced by
+    `resolve_session`. Two handlers would be two copies of one body.
+
+    Body is 1.8.3's `CancelRequest`, `{"force": false}` — nothing is required,
+    and the coordinator path declares the whole body optional (`required:
+    false`; the proxy's is `required: true`, and an absent body is read as `{}`
+    here so both are satisfied). A body that is not an object, or a `force` that
+    is not a boolean, is **400**: the real spec declares 400 on the route surface,
+    and accepting `"force": "true"` as truthy would be the mock reading a body
+    the real server refuses.
+
+    Answer is 1.8.3's `CancelResponse`: `status` (documented default `"ok"`) and
+    `dropped` (open object, "keys are omitted when not observable"). Plus `ws_id`
+    and `state` as additive extras, the same way `approve` echoes `state`: a test
+    asserting "the turn ended" should not need a second detail call, and this
+    body is one the client ignores entirely (`TurnstoneClient.cancel` returns it
+    and `action_cancel_generation` re-reads detail).
+
+    **Off by default is not the right shape for this one** — unlike the queue arm,
+    cancel has no effect on a test that does not call it. Every existing suite
+    either never reaches this path or asserts it is a stub; nothing else changes
+    behaviour because a handler started existing.
+
+    404 for an unknown ws_id, and for the wrong surface for its kind (both from
+    `resolve_session`, which is where the split is decided).
+    """
+    record = ctx.resolve_session()
+    body = ctx.json_body()
+    if not isinstance(body, dict):
+        raise bad_request("cancel body must be a JSON object")
+    force = body.get("force", False)
+    if not isinstance(force, bool):
+        raise bad_request("force must be true or false", force=force)
+
+    try:
+        result = ctx.store.cancel(record["id"], force=force)
+    except KeyError as exc:  # deleted between resolve_session and the write
+        raise not_found("workstream not found", ws_id=record["id"]) from exc
+
+    return 200, {
+        # CancelResponse's documented default, and the only status word the spec
+        # gives this path. There is no `not_running`/`not_found` vocabulary in
+        # `CancelResponse` (unlike `DequeueRequest`'s removed/not_found), so an
+        # already-idle session answers `ok` too — see `state.cancel`.
+        "status": "ok",
+        # The documented snapshot. Empty when there was nothing to drop, which is
+        # CancelResponse's own "keys are omitted when not observable" read: the
+        # object is still present so a caller need not test for a missing key.
+        "dropped": result["dropped"],
+        "ws_id": record["id"],
+        "state": result["record"]["state"],
+        "activity": result["record"]["activity"],
+        "activity_state": result["record"]["activity_state"],
+        "pending_approval_details": result["record"]["pending_approval_details"],
+        "queued": ctx.store.queue(record["id"]),
+        # Echoed so a test can tell a real cancel from a second click without
+        # comparing timestamps; `force` so the mode asked for is visible.
+        "changed": result["changed"],
+        "previous_state": result["previous_state"],
+        "force": force,
+    }
+
+
+# ---------------------------------------------------------------------------
 # handlers: prompt submission (OTI-5738)
 #
 # One handler for both surfaces, because the console's `CoordinatorSendRequest`
@@ -1909,7 +1989,9 @@ ROUTES = [
                    note="resolves the pending cycle: approve and deny both clear "
                         "pending_approval_details and take attention to idle"),
     *both_surfaces("POST", "/v1/api/workstreams/{ws_id}/cancel",
-                   reserved("", "cancel the running turn"), owner=""),
+                   handle_cancel,
+                   note="end the running turn: state idle, activity cleared, every "
+                        "pending approval resolved and any held message dropped"),
     *both_surfaces("POST", "/v1/api/workstreams/{ws_id}/retry",
                    reserved("", "retry the last turn"), owner=""),
     *both_surfaces("POST", "/v1/api/workstreams/{ws_id}/rewind",
