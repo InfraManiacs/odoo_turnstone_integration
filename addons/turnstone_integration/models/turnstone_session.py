@@ -961,10 +961,14 @@ class TurnstoneSession(models.Model):
     # own: `_resume_closed()` is what a caller runs once it knows the
     # conversation can carry on, and `_revive_closed()` is what it runs when
     # Turnstone has forgotten it. The remote halves are `_try_resume()` for the
-    # first (probe, then fork-or-reuse, OTI-5939) and #5940 for the second (the
-    # archive seed). #5941 chooses between them. What lives here is the LOCAL
+    # first (probe, then fork-or-reuse, OTI-5939) and `_revive_from_archive()`
+    # for the second (the archive seed, OTI-5940). What lives here is the LOCAL
     # half — what Odoo records — so that both paths end in the same two fields
     # and a caller never invents its own way to say "this continues that".
+    #
+    # `continue_conversation()` is the CHOOSER (OTI-5941): it decides which of
+    # the two applies and reports an honest failure when neither can, so no
+    # caller has to know the ladder or reproduce it.
 
     def _resume_closed(self):
         """Mark a closed session usable again, on the SAME row and workstream.
@@ -1867,6 +1871,188 @@ class TurnstoneSession(models.Model):
             },
         )
         return new
+
+    # -- the chooser: which way does this conversation carry on? (OTI-5941) --
+
+    #: The revive tiers whose seed is a COMPRESSION of the transcript rather
+    #: than a replay of it: a briefing, with or without the verbatim tail.
+    #:
+    #: This is what `continue_conversation()` reports as `condensed`, and it is
+    #: read from the stored `revive_tier` rather than inferred from the seed's
+    #: length. The difference matters to the reader: a condensed seed is a claim
+    #: the agent may not be able to answer "what did you tell me earlier" from,
+    #: so the UI has to SAY it was summarised (`design/resurrection-ux.md` §3.4,
+    #: #5943). A tier this tuple does not name would make the disclosure claim a
+    #: full replay that did not happen, so the two live next to each other.
+    CONDENSED_TIERS = ("briefing_tail", "briefing")
+
+    def continue_conversation(self):
+        """Carry this conversation on, by whichever of the two ways applies.
+
+        The one entry point the UI (#5942/#5943) and the automatic trigger
+        (#5944) call. It decides nothing about WHAT either path does — it calls
+        `_try_resume()` (OTI-5939) and, only when that says the conversation
+        cannot be resumed, `_revive_from_archive()` (OTI-5940) — and returns a
+        value a caller can act on without re-reading the row or guessing which
+        branch ran.
+
+        The ladder is `decisions/002`, owner-approved, and it is strictly in
+        this order because each rung is cheaper and more faithful than the one
+        below it:
+
+        1. **Resume** — Turnstone still has the workstream (live or closed, in
+           which case it is forked). The conversation continues on the SAME
+           row: nothing is duplicated, because it is one transcript. This is
+           perfect and free, so it is always tried first.
+        2. **Revive** — Turnstone has forgotten it but Odoo archived the
+           conversation. A NEW row is seeded from the archive and linked to
+           this one; the seed may be a replay or a briefing, and the result says
+           which.
+        3. **Impossible** — neither. Said in words a person can read, because
+           the alternative is a chat that looks reopenable and answers every
+           message with an error.
+
+        Returns::
+
+            {
+                "path":       "resumed" | "revived" | "impossible",
+                "session_id": int,   # the row to be in now: THIS one for a
+                                     # resume, the NEW one for a revive, and
+                                     # for an impossible path THIS one again —
+                                     # the user stays where they are, reading
+                                     # their own history. Never null, so a
+                                     # caller may always route to it.
+                "condensed":  bool,  # was the seed a summary rather than a
+                                     # full replay? Drives the UI disclosure.
+                                     # Always False for a resume: a resume
+                                     # replays nothing.
+                "reason":     str,   # for a person. Populated only when the
+                                     # path is "impossible", and empty
+                                     # otherwise.
+
+                # Additive facts, so a caller does not have to infer them:
+                "ws_id":      str,   # the workstream the conversation now uses
+                "resumed":    bool,  # did THIS call change THIS row's state?
+                                     # False for a resume that needed nothing
+                                     # (an open session) and for every revive,
+                                     # which by design writes nothing here.
+                "method":     "reused" | "forked" | None,  # resume path only
+                "tier":       str,   # revive path only: replay /
+                                     # briefing_tail / briefing
+            }
+
+        **A failure is never converted into a fall-through.** `_try_resume()`
+        reports only a 404 as a value (`gone`), because a 404 is a statement
+        about this conversation: Turnstone does not have it. A 401, a 500 or an
+        unreachable server is evidence about the connection, and reading it as
+        "not resumable" would send the user to the archive path — re-seeding a
+        conversation Turnstone still holds, as a NEW row, because the network
+        was down for a minute. So this method calls `_try_resume()` **outside any
+        handler** and lets it raise. The same rule applies to a revive whose
+        create fails: `_ensure_started` raises, and that raise is the honest
+        answer ("the seed never arrived, nothing was lost, try again") rather
+        than an `impossible` that would tell the user their conversation is
+        unrecoverable.
+
+        **Which rung's answer is a turn count, not a guess.** The ladder's
+        second condition is "the archive has turns", so it is asked of the
+        archive (`_seed_turns()`, the same live-rows read the revive itself
+        uses) rather than inferred from the revive's failure. `_plan_revive_seed`
+        still refuses an empty archive for a caller that reaches it directly;
+        this method simply never asks it to.
+
+        Access is `_check_owner()`, once, before either path runs — both paths
+        create remote objects (a fork, or a new workstream with a new row) and
+        neither may become a way to continue somebody else's conversation.
+
+        **It is not idempotent on a repeat.** A second call on a session that a
+        revive already carried on will revive again and make a second row: this
+        method decides WHICH path applies, and the key that makes two attempts
+        at one continuation land on one act is #5944's (the same problem
+        `_client_ws_id()` solves for a first send). Deliberately not solved here
+        — a chooser that silently returned somebody's earlier continuation would
+        make "which conversation am I in?" depend on history rather than on the
+        request.
+        """
+        self.ensure_one()
+        self._check_owner()
+        result = {
+            "path": "impossible",
+            # THIS row, even on the impossible path. "The session the user
+            # should now be in" is never nowhere: when neither rung applies the
+            # user stays where they are, with their history readable, and a
+            # caller that routes to this id lands on the right page instead of
+            # having to special-case a false. `path` is what says nothing
+            # changed.
+            "session_id": self.id,
+            "condensed": False,
+            "reason": "",
+            "ws_id": self.ws_id or "",
+            "resumed": False,
+            "method": None,
+            "tier": "",
+        }
+
+        # 1. Resume. NOT wrapped in a handler on purpose — see the docstring:
+        # only a 404 comes back as `resumable: False`, and anything else must
+        # reach the user as the failure it is.
+        resume = self._try_resume()
+        if resume["resumable"]:
+            result.update(
+                path="resumed",
+                session_id=self.id,
+                # A resume replays nothing, so nothing was condensed. Said out
+                # loud rather than left to the default, because this is the key
+                # the UI's disclosure reads (#5943).
+                condensed=False,
+                ws_id=resume.get("ws_id") or self.ws_id or "",
+                resumed=bool(resume.get("resumed")),
+                method=resume.get("method"),
+            )
+            return result
+
+        # 2. Revive, but only if there is something to say. The archive is
+        # asked, not assumed, and the revive still owns what the seed IS.
+        if self._seed_turns():
+            new = self._revive_from_archive()
+            result.update(
+                path="revived",
+                session_id=new.id,
+                condensed=new.revive_tier in self.CONDENSED_TIERS,
+                ws_id=new.ws_id or "",
+                tier=new.revive_tier or "",
+            )
+            return result
+
+        # 3. Neither. The reason names BOTH halves — why Turnstone could not
+        # carry it on and why Odoo cannot rebuild it — because "start a new
+        # conversation" is only a useful thing to read once the reader knows
+        # there is nothing left to save. `resume["reason"]` is one of
+        # `_try_resume`'s four documented values; anything else would be that
+        # method growing a reason this chooser has not been taught, so it falls
+        # through to the archive-only sentence rather than inventing a cause.
+        result["reason"] = {
+            "no_workstream": _(
+                "This conversation never started, so there is no workstream to "
+                "carry on, and Odoo has no saved transcript to rebuild it "
+                "from. Send a message to start it, or begin a new conversation.",
+            ),
+            "gone": _(
+                "Turnstone no longer has this conversation's workstream, and "
+                "Odoo has no saved transcript to rebuild it from, so it cannot "
+                "be continued. Start a new conversation instead.",
+            ),
+            "unsupported_kind": _(
+                "A coordinator conversation cannot be carried on from its "
+                "existing workstream, and Odoo has no saved transcript to "
+                "rebuild it from, so it cannot be continued. Start a new "
+                "conversation instead.",
+            ),
+        }.get(resume["reason"]) or _(
+            "Odoo has no saved transcript for this conversation, so it cannot "
+            "be continued. Start a new conversation instead.",
+        )
+        return result
 
     def action_rename(self, name):
         """Give this conversation a name of the user's own (OTI-5866).
