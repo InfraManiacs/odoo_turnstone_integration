@@ -9,6 +9,7 @@ from . import test_auto_continuation
 from . import test_chat_local_state
 from . import test_common
 from . import test_composer_attach_button
+from . import test_continuation_e2e
 from . import test_conversation_design
 from . import test_durability
 from . import test_message_render
