@@ -1833,8 +1833,12 @@ class MockState:
             # and an idle session can hold a stale one left by the turn before —
             # the shape `SETTLED_STATES` was written for. A cancel is exactly when
             # they must go, so they are cleared even when the state does not move.
-            changed = bool(dropped) or record["state"] != previous \
-                or record["activity"] or record["activity_state"]
+            changed = bool(
+                dropped
+                or record["state"] != previous
+                or record["activity"]
+                or record["activity_state"]
+            )
             record["activity"] = ""
             record["activity_state"] = ""
 
