@@ -5,6 +5,7 @@ from . import test_automation_core
 from . import test_automation_launch
 from . import test_automation_ui
 from . import test_automation_worker
+from . import test_auto_continuation
 from . import test_chat_local_state
 from . import test_common
 from . import test_composer_attach_button
