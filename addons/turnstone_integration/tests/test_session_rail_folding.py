@@ -9,7 +9,9 @@ Three acceptance criteria here are about *behaviour*, not about the source:
 2. the fold survives the 2-second poll — the failure that would make the whole
    accordion useless in practice is a section that re-opens under the reader
    every two seconds;
-3. an empty section draws no header.
+3. an empty *derived* section draws no header, and an empty folder the reader
+   made does (OTI-5956 — the folder exists because they named it, not because
+   a row claims it).
 
 A static assertion cannot prove any of those: a grep for `collapsedGroups` stays
 green while `toggleRailGroup` `delete`s the key, which is exactly the shape that
@@ -129,15 +131,84 @@ const ARIA_EXPANDED = ariaExpression(XML);
 console.log(`row guard: ${ROW_GUARD}`);
 console.log(`aria-expanded: ${ARIA_EXPANDED}`);
 
-/** Evaluate a shipped template expression the way Owl would: `this` is the component. */
+/**
+ * The `t-if` guarding the "nothing filed here yet" hint inside an empty folder
+ * (OTI-5956). Read from the template for the same reason as the row guard: the
+ * assertion is about what the product draws, and a copy here would keep
+ * answering after the template moved on.
+ *
+ * Returns `null` when the marker is absent, so a case can assert it exists.
+ */
+function hintGuardExpression(xml) {
+    const at = xml.indexOf("o_ts_rail_group_none");
+    if (at < 0) {
+        return null;
+    }
+    const openAt = xml.lastIndexOf('<div t-if="', at);
+    if (openAt < 0) {
+        return null;
+    }
+    const start = openAt + '<div t-if="'.length;
+    return xml.slice(start, xml.indexOf('"', start));
+}
+
+const HINT_GUARD = hintGuardExpression(XML);
+console.log(`empty-folder hint guard: ${HINT_GUARD}`);
+
+/**
+ * The hint is only drawn under two conditions, and the second one is the fold:
+ * it lives inside the section's `<t t-if="!this.railGroupCollapsed(group)">`,
+ * so it disappears with the rows it explains. Assert the nesting rather than
+ * assume it — a hint moved outside the guard would sit under a folded header.
+ *
+ * The check: the hint sits between the fold's opening `<t t-if>` and the row
+ * iteration in the same block, with no `</t>` in between (which would close the
+ * fold before the hint).
+ */
+function hintIsInsideTheFold(xml) {
+    const hintAt = xml.indexOf("o_ts_rail_group_none");
+    const rowsAt = xml.indexOf('t-foreach="group.rows"');
+    if (hintAt < 0 || rowsAt < 0 || hintAt > rowsAt) {
+        return false;
+    }
+    const foldAt = xml.lastIndexOf('<t t-if="', rowsAt);
+    return foldAt >= 0 && foldAt < hintAt && xml.lastIndexOf("</t>", hintAt) < foldAt;
+}
+
+const HINT_INSIDE_FOLD = hintIsInsideTheFold(XML);
+
+/** Evaluate a shipped template expression the way Owl would: `this` is the component.
+ *
+ * Owl's expression language allows `and`, `or` and `not`, which JavaScript does
+ * not — the row guard happens to use `!` so it evaluates as written, but a guard
+ * written in Owl's word form would throw. Translated here rather than changing
+ * the template: the template is Owl, and `and`/`or` is what the rest of the
+ * file's guards are written in (`row.agent_name and row.message_count`).
+ */
+const toJs = (expression) =>
+    expression
+        .replace(/\band\b/g, "&&")
+        .replace(/\bor\b/g, "||")
+        .replace(/\bnot\b/g, "!");
+
 const evaluate = (expression, component, group) =>
-    new Function("group", `return (${expression});`).call(component, group);
+    new Function("group", `return (${toJs(expression)});`).call(component, group);
 
 // `t-if` renders its block when the expression is TRUE, and the guard is
 // `!this.railGroupCollapsed(group)` — so a true guard means the rows are drawn.
 const rowsDrawn = (component, group) => (evaluate(ROW_GUARD, component, group) ? group.rows : []);
 const rowsDrawnIds = (component, group) => rowsDrawn(component, group).map((row) => row.id);
 const ariaExpanded = (component, group) => String(evaluate(ARIA_EXPANDED, component, group));
+
+// What the reader actually sees: the hint's own guard AND the fold it is nested
+// in. Composing them here mirrors the template's nesting rather than a second
+// source of truth — `HINT_INSIDE_FOLD` asserts that nesting separately.
+const hintDrawn = (component, group) => {
+    if (HINT_GUARD === null || !HINT_INSIDE_FOLD) {
+        return null;
+    }
+    return !!evaluate(HINT_GUARD, component, group) && !component.railGroupCollapsed(group);
+};
 
 // -- the module's imports, replaced with stand-ins --------------------------
 //
@@ -159,8 +230,16 @@ const STUBS = {
         export const useState = (value) => value;
     `,
     "@web/core/network/rpc": `
-        export const rpc = async () => {
-            throw new Error("the folding cases never call the server");
+        // The cases that drive a sheet action route it through
+        // \`globalThis.__otiRpc\`, so a server answer can be scripted without
+        // the module under test knowing. The default throws: a fold case that
+        // unexpectedly calls the server is a fold case that is testing two
+        // things.
+        export const rpc = async (route, params) => {
+            if (!globalThis.__otiRpc) {
+                throw new Error("the folding cases never call the server");
+            }
+            return globalThis.__otiRpc(route, params);
         };
     `,
     "@web/core/l10n/translation": `
@@ -292,8 +371,12 @@ function row(slot, extra) {
  * in the ring reaches Recents only if it is not pinned, favourited or filed
  * into a group, so the rows this function mints for `recents` carry no other
  * claim. `recentAnd` below is what a case uses when it wants both.
+ *
+ * `groups` is the caller's folder list as the server sends it. `GROUPS` by
+ * default (so a folder nobody filed into is always in the picture — the case
+ * OTI-5956 is about); `[]` for a caller who has made none.
  */
-function fixture({ recents = 0, pinned = 0, favourites = 0, group7 = 0, group9 = 0, rest = 0 } = {}) {
+function fixture({ recents = 0, pinned = 0, favourites = 0, group7 = 0, group9 = 0, rest = 0, groups = GROUPS } = {}) {
     const sessions = [];
     for (let n = 0; n < pinned; n += 1) sessions.push(row(`pinned:${n}`, { pinned: true }));
     for (let n = 0; n < favourites; n += 1) sessions.push(row(`fav:${n}`, { favourite: true }));
@@ -306,7 +389,7 @@ function fixture({ recents = 0, pinned = 0, favourites = 0, group7 = 0, group9 =
         ring.push(recent.id);
         sessions.push(recent);
     }
-    return { sessions, ring, groups: GROUPS };
+    return { sessions, ring, groups };
 }
 
 /** Mount the shipped mixin over that payload. */
@@ -494,45 +577,200 @@ test("the filtered list is one section that never folds, however many hits", () 
     assert.equal(ariaExpanded(component, group), "true");
 });
 
-// -- 4. an empty section draws no header -----------------------------------
+// -- 4. what an empty section draws ----------------------------------------
+//
+// Two kinds of section, one rule each (OTI-5956).
+//
+// A **derived** section (`recents`, `pinned`, `favourites`, `rest`) exists only
+// because a row claims it, so with no rows it is not drawn at all — a label, a
+// count of 0 and a chevron that opens onto nothing is a worse shape than a long
+// list (OTI-5932).
+//
+// A **folder the reader made** is the opposite: it exists because they named it,
+// not because anything was filed into it. Dropping it while empty made a freshly
+// created group invisible — which reads as "my group did not save" — so it is
+// drawn with its name and `0` until something is filed into it, and folds like
+// any other section.
 
-test("a group with no rows draws no header", () => {
+test("a group with no rows is drawn, with a name and a count of zero", () => {
     // `Rollbacks` (id 9) is a real group the caller made; nothing is filed in it.
+    // This is the ticket: before OTI-5956 the group was not in the list at all.
     const component = mount(fixture({ recents: 2, group7: 3, rest: 0 }));
     const keys = component.railVisibleGroups.map((group) => group.key);
 
     assert.ok(keys.includes("group:7"), "the populated group's header is missing");
-    assert.ok(!keys.includes("group:9"), "an empty group drew a header with a count of 0");
+    assert.ok(keys.includes("group:9"), "an empty user group drew no header — it looks like it never saved");
+
+    const empty = section(component, "group:9");
+    assert.deepEqual(empty.rows, [], "the empty group claims rows nobody filed into it");
+    assert.equal(empty.label, "Rollbacks", "the empty group lost its name");
+    assert.equal(empty.mine, true, "the empty group is not marked as the reader's own");
     assert.equal(
         component.railEmpty,
         false,
-        "a rail with rows is claiming to be empty"
+        "a rail drawing an empty folder's header is claiming to be empty"
     );
 });
 
-test("every section empty means the empty state, not a column of headers", () => {
-    const component = mount(fixture({}));
-    assert.equal(component.railEmpty, true);
-    assert.deepEqual(component.railVisibleGroups, [], "headers were drawn over an empty rail");
+test("a derived section with no rows draws no header", () => {
+    // The rule OTI-5932 added, still in force: these sections are computed from
+    // the rows, so one with no rows is a header over nothing.
+    const component = mount(fixture({ recents: 2, group7: 3 }));
+    const keys = component.railVisibleGroups.map((group) => group.key);
+
+    for (const derived of ["pinned", "favourites", "rest"]) {
+        assert.ok(!keys.includes(derived), `the empty \`${derived}\` section drew a header`);
+    }
+    assert.ok(keys.includes("recents"), "the fixture's populated Recents section is missing");
 });
 
-test("railVisibleGroups drops an empty section even if one is handed to it", () => {
-    // `railGroups` only emits non-empty sections today, so this is the second
-    // line of defence the template relies on: whatever a future `take()` does,
-    // an empty section never reaches a header.
-    const component = mount(fixture({ rest: 2 }));
+test("every section empty, no folders made: the empty state, not a column of headers", () => {
+    // A caller who has made no folders and has no conversations: nothing to
+    // draw, so the empty state is the whole rail.
+    const component = mount(fixture({ groups: [] }));
+    assert.equal(component.railEmpty, true);
+    assert.deepEqual(component.railVisibleGroups, [], "headers were drawn over an empty rail");
+    assert.ok(
+        !component.railFilteredEmpty,
+        "an empty rail with no filter typed is claiming the filter hid something"
+    );
+});
+
+test("every row gone but a folder made: the folder's header, not the empty state", () => {
+    // The state the reader lands in right after creating their first folder on
+    // a rail with nothing in it. Before OTI-5956 they saw "No conversations yet"
+    // and no folder: the group had not saved.
+    const component = mount(fixture({ groups: [{ id: 7, name: "Patch window" }] }));
+
+    assert.equal(component.railEmpty, false, "the empty state is drawn over a folder's header");
+    assert.deepEqual(
+        component.railVisibleGroups.map((group) => group.key),
+        ["group:7"],
+        "the caller's only folder is not what the rail draws"
+    );
+});
+
+test("the section filter keeps a folder and drops a derived section", () => {
+    // The rule, isolated from `railGroups`: whatever is handed to
+    // `railVisibleGroups`, a folder the reader made survives with no rows and a
+    // derived section without rows does not. Reinstating OTI-5932's
+    // `rows.length > 0` for both fails the first assertion; dropping the filter
+    // for derived sections fails the second.
+    const component = mount(fixture({ recents: 2 }));
+    assert.ok(
+        component.railVisibleGroups.some((group) => group.key === "group:9"),
+        "an empty folder is already being dropped — check `railGroups`/`railVisibleGroups`"
+    );
     Object.defineProperty(component, "railGroups", {
         configurable: true,
         get: () => [
-            { key: "group:9", label: "Rollbacks", rows: [] },
-            { key: "rest", label: "Everything else", rows: [{ id: 1 }] },
+            { key: "pinned", label: "Pinned", rows: [] },
+            { key: "group:9", label: "Rollbacks", rows: [], mine: true },
+            { key: "group:7", label: "Patch window", rows: [{ id: 1 }], mine: true },
+            { key: "rest", label: "Everything else", rows: [] },
         ],
     });
     assert.deepEqual(
         component.railVisibleGroups.map((group) => group.key),
-        ["rest"],
-        "railVisibleGroups no longer filters out sections with no rows"
+        ["group:9", "group:7"],
+        "the section filter no longer separates a folder the reader made from a derived section"
     );
+
+    // The same through the shipped `take()`: an empty `Everything else` must not
+    // be emitted at all, even though `railVisibleGroups` would drop it. The two
+    // rules are belt and braces on purpose — `railGroups` decides what exists,
+    // `railVisibleGroups` decides what is drawn — so a change to either is
+    // caught here rather than only in the other one.
+    const bare = mount(fixture({ recents: 2, groups: [] }));
+    assert.deepEqual(
+        bare.railGroups.map((group) => group.key),
+        ["recents"],
+        "`railGroups` emitted a derived section with no rows in it"
+    );
+});
+
+// -- 4b. the empty folder folds, and survives the poll ---------------------
+
+test("an empty group collapses and expands like any other section", () => {
+    // "It is visibly empty rather than invisible, and still collapses" — the
+    // fold is the one control every section has, and adding an empty state to
+    // the row list must not put an empty folder outside it.
+    const component = mount(fixture({ recents: 3, group7: 2 }));
+    const empty = section(component, "group:9");
+
+    assert.equal(component.railGroupCollapsed(empty), false, "an empty folder should start open");
+    assert.equal(ariaExpanded(component, empty), "true");
+
+    component.toggleRailGroup("group:9");
+
+    assert.equal(component.railGroupCollapsed(section(component, "group:9")), true, "the click did not collapse it");
+    assert.equal(ariaExpanded(component, section(component, "group:9")), "false");
+    assert.deepEqual(
+        rowsDrawnIds(component, section(component, "group:9")),
+        [],
+        "a folded empty folder drew its rows"
+    );
+
+    // The hint belongs to the opened section, so a folded one is a bare header.
+    assert.equal(
+        hintDrawn(component, section(component, "group:9")),
+        false,
+        "a folded empty folder still draws the \"nothing filed here\" hint"
+    );
+    assert.equal(
+        hintDrawn(component, section(component, "group:7")),
+        false,
+        "a populated folder draws the empty hint"
+    );
+
+    component.toggleRailGroup("group:9");
+    assert.equal(component.railGroupCollapsed(section(component, "group:9")), false);
+    assert.equal(ariaExpanded(component, section(component, "group:9")), "true");
+    assert.equal(
+        hintDrawn(component, section(component, "group:9")),
+        true,
+        "an opened empty folder draws nothing at all under its header"
+    );
+});
+
+test("an empty group's fold survives the poll that fills it", () => {
+    // The reader closes the empty folder, then files something into it: the
+    // section must stay closed (a poll never overrides the reader), and the
+    // count it now carries has to be the new one.
+    const component = mount(fixture({ recents: 3, group7: 2 }));
+    component.toggleRailGroup("group:9");
+    assert.equal(component.railGroupCollapsed(section(component, "group:9")), true);
+
+    poll(component, { sessions: fixture({ recents: 3, group7: 2, group9: 2 }).sessions });
+
+    const filled = section(component, "group:9");
+    assert.equal(filled.rows.length, 2, "the poll did not fill the folder");
+    assert.equal(component.railGroupCollapsed(filled), true, "the poll re-opened a folder the reader closed");
+    assert.deepEqual(rowsDrawnIds(component, filled), [], "a closed folder drew rows after the poll");
+});
+
+test("creating a group from the sheet puts it on the rail empty", async () => {
+    // The reader's actual path, end to end through the shipped handler: the
+    // route answers with the folder it created (no session filed yet), and the
+    // rail has to draw it before anything is filed into it. Without opening the
+    // sheet on a row, `commitNewGroup` names the folder and files nothing.
+    const component = mount(fixture({ recents: 2 }));
+    globalThis.__otiRpc = async (route, params) => {
+        assert.equal(route, "/turnstone/session/groups");
+        assert.equal(params.name, "Night shifts");
+        return { groups: [...GROUPS, { id: 11, name: "Night shifts" }], group: { id: 11, name: "Night shifts" } };
+    };
+
+    await component.commitNewGroup("  Night shifts  ");
+
+    assert.deepEqual(
+        component.rail.groups.map((group) => group.name),
+        ["Patch window", "Rollbacks", "Night shifts"],
+        "the created folder was not adopted from the route's answer"
+    );
+    const created = section(component, "group:11");
+    assert.equal(created.rows.length, 0, "the newly created folder claims rows");
+    assert.equal(created.label, "Night shifts");
 });
 
 // -- 5. the precedence: an explicit filing beats an implicit record ---------
@@ -686,14 +924,19 @@ test("the default is re-derived, not stored: reading it writes nothing", () => {
 
 // -- the run ---------------------------------------------------------------
 
+// Cases may be async (one drives a sheet action, which awaits the route);
+// everything else returns synchronously and is awaited all the same, so there
+// is one code path for both.
 let failed = 0;
 for (const [name, fn] of cases) {
     try {
-        fn();
+        await fn();
         console.log(`ok - ${name}`);
     } catch (error) {
         failed += 1;
         console.error(`FAIL: ${name}\n${error && error.stack ? error.stack : error}`);
+    } finally {
+        globalThis.__otiRpc = null;
     }
 }
 console.log(`ran ${cases.length} cases, ${failed} failed`);
@@ -868,17 +1111,58 @@ class TestSessionRailFoldingMarkup(TransactionCase):
         self.assertIn("'Collapsed' : 'Expanded'", group_block, "the state has no word for a screen reader")
         self.assertIn('aria-hidden="true"', group_block, "the chevron is a second name for the button")
 
-    def test_the_sections_drawn_are_the_ones_with_rows(self):
-        """The template iterates `railVisibleGroups`, so a header cannot be left
-        over nothing. Reverting to `railGroups` would draw a `0` header for every
-        group a caller made and never filled — the one shape worse than a long
-        list, because it opens onto emptiness."""
+    def test_the_sections_drawn_are_the_ones_with_rows_and_the_callers_folders(self):
+        """The template iterates `railVisibleGroups`, and that list keeps a
+        section when it has rows **or** when it is a folder the caller made
+        (OTI-5956).
+
+        Reverting it to `railGroups` would draw the `filter` section's empty
+        header; reverting it to a bare `rows.length > 0` filter would drop a
+        freshly created folder — the reader's group looking like it never
+        saved. Both halves are asserted, because the two rules now differ.
+        """
         self.assertIn('t-foreach="this.railVisibleGroups"', self.xml)
         self.assertIn(
-            "return this.railGroups.filter((group) => group.rows.length > 0)",
+            "return this.railGroups.filter((group) => group.mine || group.rows.length > 0)",
             self.rail,
-            "railVisibleGroups no longer drops empty sections",
+            "railVisibleGroups no longer keeps the caller's folders, or no longer drops empty "
+            "derived sections",
         )
+        # The folder marker comes from `railGroups`, where the difference between
+        # a derived section and the reader's own folder is decided.
+        self.assertIn(
+            "take(`group:${group.id}`, group.name, { mine: true })",
+            self.rail,
+            "a user-made group is no longer marked as the caller's own",
+        )
+
+    def test_an_empty_folder_says_what_fills_it(self):
+        """A header with a name, a `0` and a chevron that opens onto nothing is
+        the shape OTI-5932 called worse than a long list. OTI-5956 keeps the
+        empty folder — it is how the reader knows their group saved — and pays
+        for it: opened onto nothing, it says what goes there.
+
+        Only a folder the reader made, and only while it is empty: a derived
+        section is not drawn empty at all, and a filled folder has rows.
+        """
+        block_at = self.xml.find('class="o_ts_rail_group_none"')
+        self.assertGreater(block_at, 0, "the empty folder's own line is gone")
+        guard_at = self.xml.rfind('<div t-if="', 0, block_at)
+        self.assertGreater(guard_at, 0, "the empty folder's line is not guarded")
+        guard = self.xml[guard_at : guard_at + 80]
+        self.assertIn("group.mine", guard, "the line is not restricted to the caller's folders:" + guard)
+        self.assertIn("!group.rows.length", guard, "the line is not restricted to an empty folder:" + guard)
+        self.assertIn("File in a group", self.xml, "the line does not say how to fill the folder")
+        # Inside the fold's block, so a folder the reader closed is a bare header:
+        # the line sits after the fold's own `<t t-if>` and before the rows it
+        # precedes (both inside that block).
+        fold_at = self.xml.rfind('<t t-if="', 0, block_at)
+        rows_at = self.xml.find('t-foreach="group.rows"', block_at)
+        self.assertGreater(fold_at, 0, "the empty folder's line is not inside the fold's block")
+        self.assertIn("!this.railGroupCollapsed(group)", self.xml[fold_at : fold_at + 60])
+        self.assertGreater(rows_at, block_at, "the empty folder's line is not inside the rows' block")
+        # ...and it has a rule, so it does not arrive unstyled at the reader.
+        self.assertIn(".o_ts_rail_group_none", self.scss, "the empty folder's line has no styling")
 
     def test_the_fold_is_component_state_not_polled_state(self):
         """`collapsedGroups` lives in the rail's own `useState`, and the 2s poll

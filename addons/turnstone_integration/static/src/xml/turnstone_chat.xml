@@ -243,12 +243,14 @@
                 </div>
 
                 <t t-else="">
-                    <!-- `railVisibleGroups`, not `railGroups`: any section with
-                         no rows is dropped before a header is drawn for it
-                         (OTI-5932). A label, a count of 0 and a chevron that
-                         opens onto nothing is the one shape worse than a long
-                         list — and a group the caller made and never filled is
-                         a normal thing to have. -->
+                    <!-- `railVisibleGroups`: a section with nothing under it is not
+                         drawn — a label with a count of 0 and a chevron that opens
+                         onto nothing is the one shape worse than a long list
+                         (OTI-5932). The exception is a folder the caller made:
+                         it exists because they created it, not because a row
+                         claims it, so it is drawn empty, with its `0`, until
+                         something is filed into it (OTI-5956). `railVisibleGroups`
+                         is where that distinction lives, not here. -->
                     <t t-foreach="this.railVisibleGroups" t-as="group" t-key="group.key">
                         <div class="o_ts_rail_group">
                             <!-- The label is the section's control, so it is a
@@ -278,12 +280,15 @@
                                       t-out="this.railGroupCollapsed(group) ? 'Collapsed' : 'Expanded'"/>
                                 <span class="o_ts_rail_group_name" t-out="group.label"/>
                                 <!-- The count stays while the section is
-                                     folded, and it is why a folded section
-                                     cannot be mistaken for an empty one: a
-                                     heading that says "238" is a list you can
-                                     open. Same reason it never reads "0" — a
-                                     section with no rows has no header at all
-                                     (`railVisibleGroups`). -->
+                                     folded, and it is what a folded section
+                                     is legible by: a heading that says "238"
+                                     is a list you can open. It reads `0` on one
+                                     kind of section only — a folder the caller
+                                     made and has not filled yet — which is how
+                                     an empty folder says "nothing filed here"
+                                     instead of vanishing (OTI-5956). Every
+                                     derived section with no rows is not drawn
+                                     at all (`railVisibleGroups`). -->
                                 <span class="o_ts_rail_count" t-out="group.rows.length"/>
                                 <!-- The mockup's badge, and the whole point of it:
                                      this list is a note this browser keeps, not a
@@ -295,6 +300,17 @@
                             </button>
 
                             <t t-if="!this.railGroupCollapsed(group)">
+                                <!-- An empty folder opened onto nothing is a
+                                     dead end; say what fills it, in the section
+                                     it belongs to and only while there is
+                                     nothing to list (OTI-5956). A derived
+                                     section never reaches this: it is not drawn
+                                     empty at all. -->
+                                <div t-if="group.mine and !group.rows.length"
+                                     class="o_ts_rail_group_none">
+                                    Nothing filed here yet — open a conversation's
+                                    ··· menu and choose <b>File in a group</b>.
+                                </div>
                                 <t t-foreach="group.rows" t-as="row" t-key="row.id">
                                     <!-- The row is a list item, not a button: a
                                          button cannot contain the kebab button, and
