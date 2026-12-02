@@ -37,6 +37,8 @@ import json
 import os
 import re
 
+from unittest.mock import patch
+
 from odoo.modules.module import get_module_path
 from odoo.tests import tagged
 from odoo.tests.common import TransactionCase
@@ -270,22 +272,55 @@ class TestTheClearSurvivesThePoll(QueuedRemoveCase):
     late, the snapshot having been fixed at the transaction's first statement.
     """
 
-    def test_the_write_lock_is_taken_before_the_remote_call(self):
-        session = self.armed_session()
+    def _holds_the_session_lock(self, session):
+        """Does THIS transaction hold the session's advisory lock right now?
 
-        # The lock is what makes the local clear safe; the DELETE is the round
-        # trip that would otherwise open the window. Order is asserted on the
-        # source, because the race itself is a timing property a single-threaded
-        # test cannot reproduce reliably.
-        import inspect
-        body = inspect.getsource(type(session).action_cancel_queued)
-        self.assertIn("_session_write_lock()", body)
-        self.assertLess(
-            body.index("_session_write_lock()"),
-            body.index("cancel_queued("),
-            "the lock must be taken BEFORE the round trip: taken after the reads "
-            "it is already too late, because a REPEATABLE READ snapshot is fixed "
-            "at the transaction's first statement",
+        Asked of Postgres rather than of the code: `pg_locks` is the only
+        witness that says what a backend actually holds, and re-taking a
+        transaction-scoped advisory lock succeeds whether or not it was already
+        held, so a second `pg_try_…` call cannot tell the two apart.
+        """
+        self.env.cr.execute(
+            """
+            SELECT count(*) FROM pg_locks
+             WHERE locktype = 'advisory'
+               AND pid = pg_backend_pid()
+               AND granted
+               AND classid = %s
+               AND objid = %s
+            """,
+            (0x54534E53, session.id),
+        )
+        return self.env.cr.fetchone()[0] > 0
+
+    def test_the_write_lock_is_taken_before_the_remote_call(self):
+        """The ordering IS the fix, so it is asserted at the moment it matters.
+
+        A lock taken after the round trip is already too late: a REPEATABLE
+        READ snapshot is fixed at the transaction's first statement, so a poll
+        committing during the DELETE still makes the later clear conflict.
+        Asserted inside a stand-in for the round trip, because that is the only
+        point at which "before" and "after" differ.
+        """
+        session = self.armed_session()
+        client = session.connection_id._client()
+        held_during_the_call = []
+
+        original = type(client).cancel_queued
+
+        def watching_cancel_queued(*args, **kwargs):
+            held_during_the_call.append(self._holds_the_session_lock(session))
+            return original(*args, **kwargs)
+
+        with patch.object(type(client), "cancel_queued", watching_cancel_queued):
+            result = session.action_cancel_queued()
+
+        self.assertEqual(result["queue"], "removed", result)
+        self.assertEqual(
+            held_during_the_call, [True],
+            "the session lock must already be held when the DELETE is sent: "
+            "taken afterwards it is too late, because the snapshot that makes "
+            "the local clear conflict is fixed at the first statement",
         )
 
     def test_a_held_lock_reports_busy_and_sends_nothing(self):
@@ -295,32 +330,28 @@ class TestTheClearSurvivesThePoll(QueuedRemoveCase):
         then report nothing truthful about what happened to the message. Saying
         "busy" keeps the message on screen (it is still queued) and lets the
         person click again.
+
+        The held lock is simulated by patching the try-lock to lose, not by a
+        second connection: this test's own transaction still holds the session
+        lock (``action_send`` took it and the test transaction has not
+        committed), so a second connection asking for it with the BLOCKING
+        ``pg_advisory_xact_lock`` would wait on this test forever — which is
+        exactly how the first version of this case hung the suite.
         """
         session = self.armed_session()
-        # Simulate a poll holding the session's lock: take it in this
-        # transaction, then ask for it again — `pg_try_advisory_xact_lock` is
-        # re-entrant within a transaction, so a second postgres transaction is
-        # what actually holds it here.
-        import psycopg2
-        other = psycopg2.connect(
-            dbname=self.env.cr.dbname, user="odoo", password="odoo", host="db",
+
+        with patch.object(type(session), "_session_write_lock", lambda self: False):
+            result = session.action_cancel_queued()
+
+        self.assertEqual(result["queue"], "busy", result)
+        self.assertEqual(self.deletes(), [],
+                         "a DELETE was sent whose answer could not be recorded")
+        self.assertTrue(
+            self.env["turnstone.session"].browse(session.id).has_queued_message,
+            "reporting the message as gone while it is still queued",
         )
-        try:
-            with other.cursor() as cur:
-                cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (0x54534E53, session.id))
-                result = session.action_cancel_queued()
-                self.assertEqual(result["queue"], "busy", result)
-                self.assertEqual(self.deletes(), [],
-                                 "a DELETE was sent whose answer could not be recorded")
-                self.assertTrue(
-                    self.env["turnstone.session"].browse(session.id).has_queued_message,
-                    "reporting the message as gone while it is still queued",
-                )
-                self.assertEqual([e["msg_id"] for e in self.remote()["queue"]],
-                                 [session.queued_msg_id])
-        finally:
-            other.rollback()
-            other.close()
+        self.assertEqual([e["msg_id"] for e in self.remote()["queue"]],
+                         [session.queued_msg_id])
 
 
 @tagged("post_install", "-at_install")
