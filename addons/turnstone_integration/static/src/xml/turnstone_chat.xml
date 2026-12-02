@@ -858,6 +858,52 @@
                             </div>
                         </t>
                     </div>
+
+                    <!-- The message that is WAITING, as a turn of its own.
+                         Its own element, not a `.o_ts_turn_user` with a badge:
+                         a delivered turn and a waiting one must not be the
+                         same object in the transcript, because a person must
+                         never believe a message was acted on while it is still
+                         waiting. No bubble and no card on the text — the
+                         caption around it is the status, drawn quietly the way
+                         the "Working…" well is: this is something the system
+                         is holding, not something the agent said.
+
+                         `queuedMessage` returns null the moment the payload's
+                         `has_queued_message` goes false, and this block goes
+                         with it — this row and the strip above the composer
+                         are the same fact, so they cannot disagree and
+                         neither can outlive the queue. -->
+                    <t t-if="this.queuedMessage">
+                        <t t-set="queued" t-value="this.queuedMessage"/>
+                        <div class="o_ts_queued_turn">
+                            <div class="o_ts_queued_head">
+                                <span class="o_ts_queued_pill"
+                                      t-att-class="'o_ts_queued_pill_' + (queued.deferred ? 'deferred' : 'folded')"
+                                      t-out="queued.deferred ? 'QUEUED · DEFERRED' : 'QUEUED'"/>
+                                <span class="o_ts_queued_head_text" t-out="queued.title"/>
+                            </div>
+                            <div t-if="queued.text" class="o_ts_queued_said"
+                                 t-out="queued.text"/>
+                            <div t-else="" class="o_ts_queued_said o_ts_queued_said_none">
+                                Your message is waiting here. This browser did not send it (another
+                                tab or window did), so it cannot show the text.
+                            </div>
+                            <!-- The cut, said on the thing it happened to. -->
+                            <div t-if="queued.cut" class="o_ts_queued_cut">
+                                Shown to 2,000 characters — that is where a queued message is
+                                cut, whatever the rest of it said.
+                            </div>
+                            <div class="o_ts_queued_promise" t-out="queued.promise"/>
+                            <div t-if="queued.merge" class="o_ts_queued_promise"
+                                 t-out="queued.merge"/>
+                            <div class="o_ts_queued_promise" t-out="queued.truncation"/>
+                            <!-- No Remove here: retracting a queued message is #5951,
+                                 which needs the payload's `queued_msg_id`. Until
+                                 it ships, the one true thing is that the message
+                                 goes when the turn ends. -->
+                        </div>
+                    </t>
                 </div>
 
                 <!-- Subagents. A coordinator delegates; this is where the work
@@ -938,6 +984,33 @@
                      restyled into one pill. No mic (no speech capture exists)
                      and no suggestion chips (nothing produces them). The
                      textarea stays a textarea: Shift+Enter must not send. -->
+
+                <!-- What you sent is WAITING, said where you are looking after
+                     sending rather than only in the thread above: the transcript
+                     scrolls and the composer does not, so this is the copy that
+                     is always in the same place. Drawn from
+                     `has_queued_message` alone — the flag #5948 made real and
+                     the sync clears when the turn ends — so it cannot get stuck
+                     and there is no second badge that could.
+
+                     No Remove: that is #5951. This says what the promise is,
+                     not how to withdraw from it. -->
+                <t t-if="this.queuedMessage">
+                    <t t-set="queuedStrip" t-value="this.queuedMessage"/>
+                    <div class="o_ts_queued_strip" role="status">
+                        <div class="o_ts_queued_strip_line">
+                            <span class="o_ts_queued_pill"
+                                  t-att-class="'o_ts_queued_pill_' + (queuedStrip.deferred ? 'deferred' : 'folded')"
+                                  t-out="queuedStrip.deferred ? 'QUEUED · DEFERRED' : 'QUEUED'"/>
+                            <span class="o_ts_queued_strip_title" t-out="queuedStrip.title"/>
+                        </div>
+                        <div class="o_ts_queued_strip_truth" t-out="queuedStrip.promise"/>
+                        <div t-if="queuedStrip.merge" class="o_ts_queued_strip_truth"
+                             t-out="queuedStrip.merge"/>
+                        <div class="o_ts_queued_strip_truth" t-out="queuedStrip.truncation"/>
+                    </div>
+                </t>
+
                 <footer class="o_ts_composer">
                     <div class="o_ts_pill"
                          t-att-class="{ 'o_ts_pill_off': this.composerLocked }">
