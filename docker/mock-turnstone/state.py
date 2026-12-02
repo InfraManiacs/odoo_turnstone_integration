@@ -1507,6 +1507,10 @@ class MockState:
             raise ValueError("message must be a non-empty string")
         if not isinstance(deferred, bool):
             raise ValueError("deferred must be true or false")
+        if attachment_ids is None:
+            # A direct caller (a test importing this module) has no request body
+            # to default it from, and "no attachments" is the ordinary case.
+            attachment_ids = []
         if not isinstance(attachment_ids, list) or not all(
             isinstance(a, str) for a in attachment_ids
         ):
