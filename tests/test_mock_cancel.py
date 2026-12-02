@@ -450,6 +450,25 @@ class TestOffByDefault(MockServerCase):
         self.assertEqual(body["status"], "ok")
         self.assertEqual(len(body["turns"]), 2)
 
+    def test_the_flag_is_a_boolean_not_the_leftover_string(self):
+        """`changed` must be a BOOLEAN even when the only thing that moved was a
+        stale activity string.
+
+        A `bool(a) or b or c` chain returns the first TRUTHY OPERAND, not `True`,
+        so an idle session holding "Reading invoice lines" reported
+        `changed: "Reading invoice lines"` — truthy, and therefore invisible to
+        every `assertTrue`. It was found by probing this exact case. The assertion
+        is `is True` rather than `assertTrue` on purpose: that is the difference
+        the bug lived in.
+        """
+        self.seed(state="idle", activity="Reading invoice lines",
+                  activity_state="thinking")
+        status, body = self.cancel()
+        self.assertEqual(status, 200, body)
+        self.assertIs(body["changed"], True)
+        self.assertEqual(body["activity"], "", "the stale string is gone")
+        self.assertEqual(body["activity_state"], "")
+
     def test_cancel_does_not_run_unless_it_is_called(self):
         """A session nobody cancels keeps its state and its held queue.
 
