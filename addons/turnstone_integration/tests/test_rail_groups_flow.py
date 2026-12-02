@@ -87,6 +87,7 @@ from unittest.mock import patch
 
 from odoo.modules.module import get_module_path
 from odoo.tests import HttpCase, new_test_user, tagged
+from odoo.tests.common import TEST_CURSOR_COOKIE_NAME
 
 RAIL_JS = "static/src/js/turnstone_rail.js"
 CHAT_JS = "static/src/js/turnstone_chat.js"
@@ -130,6 +131,8 @@ const XML = read("static/src/xml/turnstone_chat.xml");
 
 const BASE_URL = process.env.OTI_FLOW_BASE_URL;
 const SESSION_SID = process.env.OTI_FLOW_SESSION_SID;
+//: The cookie that lets a request open a cursor while a test is running.
+const TEST_COOKIE = `${process.env.OTI_FLOW_COOKIE_NAME}=${process.env.OTI_FLOW_COOKIE_KEY}`;
 const UID = Number(process.env.OTI_FLOW_UID);
 const SESSION_ID = Number(process.env.OTI_FLOW_SESSION_ID);
 //: The caller's other conversation: nothing but recent, the control step 5 reads.
@@ -144,7 +147,7 @@ async function post(route, params) {
         method: "POST",
         headers: {
             "Content-Type": "application/json",
-            Cookie: `session_id=${SESSION_SID}`,
+            Cookie: `session_id=${SESSION_SID}; ${TEST_COOKIE}`,
         },
         body: JSON.stringify({ jsonrpc: "2.0", method: "call", id: 1, params: params || {} }),
     });
@@ -506,7 +509,9 @@ await step("2. a conversation is filed into it through /turnstone/session/group"
     const group = globalThis.__group;
     const before = ROUTES.length;
     // The reader's path: open the row's sheet, then click the folder's button.
-    chat.openRowSheet(chat.state.sessions[0]);
+    // The row is found by id, not by position: the listing's order is the
+    // server's (newest activity first), and the sheet is opened on a row.
+    chat.openRowSheet(rows.get(SESSION_ID));
     assert.equal(chat.sheetRow.id, SESSION_ID, "the sheet is not open on the fixture's conversation");
     await chat.fileInGroup(group);
     const filed = ROUTES.slice(before);
@@ -698,7 +703,7 @@ class TestRailGroupsFlow(HttpCase):
             "api_token": "rail-flow-token",
             "is_default": True,
         })
-        cls.session = cls.env["turnstone.session"].sudo().create({
+        cls.flow_record = cls.env["turnstone.session"].sudo().create({
             "name": "A conversation to file",
             "connection_id": connection.id,
             "user_id": cls.user.id,
@@ -708,7 +713,7 @@ class TestRailGroupsFlow(HttpCase):
         #: no claim (no pin, no star, no folder), so it is a Recents row — the
         #: section step 5 has to see something in before "the filed chat is not
         #: in it" says anything.
-        cls.other_session = cls.env["turnstone.session"].sudo().create({
+        cls.control_record = cls.env["turnstone.session"].sudo().create({
             "name": "A conversation with nothing filed",
             "connection_id": connection.id,
             "user_id": cls.user.id,
@@ -732,23 +737,39 @@ class TestRailGroupsFlow(HttpCase):
         self.authenticate(FLOW_USER, FLOW_USER)
         self.assertTrue(self.session.sid, "the authenticated session has no id")
 
-        return subprocess.run(
-            [node, "--input-type=module", "-"],
-            input=HARNESS,
-            capture_output=True,
-            text=True,
-            timeout=180,
-            env={
-                "OTI_MODULE_ROOT": module_root,
-                "OTI_FLOW_BASE_URL": self.base_url(),
-                "OTI_FLOW_SESSION_SID": self.session.sid,
-                "OTI_FLOW_UID": str(self.user.id),
-                "OTI_FLOW_SESSION_ID": str(self.session.id),
-                "OTI_FLOW_OTHER_SESSION_ID": str(self.other_session.id),
-                "OTI_FLOW_GROUP_NAME": GROUP_NAME,
-                "PATH": "/usr/local/bin:/usr/bin:/bin",
-            },
-        )
+        # The fixture's rows have to be on the database before another thread can
+        # read them: `node` calls the server over a socket, and the server runs
+        # the request in its own thread.
+        self.env.flush_all()
+
+        # `allow_requests()` is what lets a request open a test cursor at all,
+        # and it hands out the cookie that says so (`HttpCase.url_open` does
+        # the same for its own opener). `node` is a separate browser here, so it
+        # carries the cookie itself instead of sharing the opener's.
+        # `allow_requests()` yields nothing; it sets `http_request_key` on the
+        # case, and that is the key a request must present.
+        with self.allow_requests():
+            key = self.http_request_key
+            self.assertTrue(key, "allow_requests() set no request key")
+            return subprocess.run(
+                [node, "--input-type=module", "-"],
+                input=HARNESS,
+                capture_output=True,
+                text=True,
+                timeout=240,
+                env={
+                    "OTI_MODULE_ROOT": module_root,
+                    "OTI_FLOW_BASE_URL": self.base_url(),
+                    "OTI_FLOW_SESSION_SID": self.session.sid,
+                    "OTI_FLOW_COOKIE_NAME": TEST_CURSOR_COOKIE_NAME,
+                    "OTI_FLOW_COOKIE_KEY": key,
+                    "OTI_FLOW_UID": str(self.user.id),
+                    "OTI_FLOW_SESSION_ID": str(self.flow_record.id),
+                    "OTI_FLOW_OTHER_SESSION_ID": str(self.control_record.id),
+                    "OTI_FLOW_GROUP_NAME": GROUP_NAME,
+                    "PATH": "/usr/local/bin:/usr/bin:/bin",
+                },
+            )
 
     def _mutant_root(self, old, new):
         """A copy of the addon with `old` replaced by `new` in `turnstone_rail.js`.
@@ -771,8 +792,13 @@ class TestRailGroupsFlow(HttpCase):
 
     @staticmethod
     def _tail(text, limit=5000):
-        """The last `limit` characters — base64 data URLs make a traceback huge."""
-        text = text or ""
+        """The end of `text`, with the module URLs collapsed.
+
+        Every module the harness loads is handed to `node` as a base64 data URL,
+        and a stack from inside one prints the whole module: one blob of tens of
+        kilobytes. Left in, it is all a reader of the log ever sees.
+        """
+        text = re.sub(r"data:text/javascript;base64,[A-Za-z0-9+/=]+", "<module>", text or "")
         if len(text) <= limit:
             return text
         return "…(%d bytes elided)…\n%s" % (len(text) - limit, text[-limit:])
@@ -889,7 +915,7 @@ class TestRailGroupsFlow(HttpCase):
         self.assertEqual(groups.user_id, self.user, "the group does not belong to its creator")
 
         pref = self.env["turnstone.session.preference"].sudo().search([
-            ("session_id", "=", self.session.id),
+            ("session_id", "=", self.flow_record.id),
             ("user_id", "=", self.user.id),
         ])
         self.assertTrue(pref, "the flow did not leave a preference row")
