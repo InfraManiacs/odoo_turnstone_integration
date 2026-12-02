@@ -767,6 +767,35 @@ class TestChooserRevives(_ChooserFixture):
                          "the new row points at the conversation it continues")
         self.assertEqual(new.continuation_path, "revived")
 
+    def test_a_conversation_the_server_forgot_is_revived_from_its_archive(self):
+        """The archived conversation, which is `state='error'` AND `remote_gone`.
+
+        This is the state the chat is in when Turnstone has answered 404 and Odoo
+        kept (or rebuilt) the transcript: `_record_remote_gone(
+        keep_transcript=False)` writes `state='error'`, so the row is neither
+        `closed` nor live. `_try_resume()` used to test the state before
+        `remote_gone`, which made that combination answer `already_open` — the
+        caller would then send a message to a workstream the server has deleted,
+        and the archive path (the only thing that can carry the conversation on)
+        was unreachable from exactly the state the UI puts the user in.
+
+        Asserted on the RESULT and on the new row, because either alone is
+        satisfiable falsely: `path` is what the UI acts on, and the new row's
+        lineage is what makes the revived conversation findable.
+        """
+        self._archive(_archived_chat(6), self.session)
+        self.session.sudo().write({"state": "error", "remote_gone": True})
+
+        result = self.session.continue_conversation()
+
+        self.assertEqual(result["path"], "revived", result)
+        self.assertNotEqual(result["session_id"], self.session.id)
+        new = self.env[SESSION].browse(result["session_id"])
+        self.assertEqual(new.continued_from_id, self.session)
+        self.assertEqual(self.session.state, "error",
+                         "the original is the audit record; a revive writes "
+                         "nothing on it")
+
     def test_a_full_replay_is_not_condensed(self):
         """AC 3: a transcript that fits is replayed, so nothing was summarised.
 

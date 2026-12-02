@@ -15,6 +15,12 @@
 # test database in the development project.
 name: ${OTI_TEST_PROJECT:?scripts/test-odoo.sh sets OTI_TEST_PROJECT; do not run this file directly}
 
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${OTI_TEST_SUBNET:-10.99.0.0/24}
+
 services:
   db:
     image: postgres:16
