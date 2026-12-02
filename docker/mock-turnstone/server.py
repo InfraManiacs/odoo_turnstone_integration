@@ -954,6 +954,141 @@ def handle_session_rewind(ctx):
 
 
 # ---------------------------------------------------------------------------
+# handlers: approval resolution (OTI-5934)
+# ---------------------------------------------------------------------------
+
+def _approval_bool(body, name, default=None):
+    """A required/optional boolean request field.
+
+    `isinstance(x, bool)` rather than truthiness: `"approved": "false"` is a
+    string, and a mock that read it as True would record the opposite of what
+    was sent. The real schema types this field `boolean`, and FastAPI answers
+    422/400 for a string, so refusing here is the faithful behaviour rather
+    than a strictness the mock invented.
+    """
+    value = body.get(name, default)
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise bad_request("%s must be true or false" % name, **{name: value})
+    return value
+
+
+def handle_approve(ctx):
+    """POST .../workstreams/{ws_id}/approve — resolve the pending tool approval.
+
+    The real endpoint (1.8.3 `CoordinatorApproveRequest` on the console,
+    `ApproveRequest` on the route proxy — the same five fields) takes
+    `approved` (required), `feedback`, `always`, `cycle_id` and `call_id`, and
+    answers `ApproveResponse`: `{"status": "ok", "cycle_id": <str|null>}`. That
+    is the whole published response; there is no per-item body to reproduce.
+
+    Why this exists at all (OTI-5934): it was a 501 stub, so every approval run
+    stopped at "the click reached the server". The chat could not be shown to
+    clear a prompt, and the addon's `already_resolved` handling could not be
+    exercised at all, because a mock that never resolves anything never has a
+    second click land on a stale cycle.
+
+    What a decision does to the record is `state.resolve_approval`'s contract:
+    the named cycle leaves `pending_approval_details`, `attention` goes to
+    `idle`, and the activity strings stop saying "waiting for approval".
+    Approve and deny are the same state change — the difference is only what
+    the agent is told, and this server has no agent to tell. Inventing a
+    difference (e.g. leaving a denied session in `attention`) would make the
+    mock disagree with the only thing a client can observe.
+
+    Statuses, from the spec's own list for this path:
+
+    * **200** a cycle was resolved (`cycle_id` echoed).
+    * **200, `cycle_id: null`** nothing was pending. `ApproveResponse`
+      documents the null for exactly this, so it is not an error.
+    * **409** the named cycle is not pending — the real server's "stale
+      cycle_id". `TurnstoneClient.approve` turns that into
+      `{"already_resolved": True}` rather than raising, so a double click in
+      the chat is a no-op; the mock has to answer 409 with that wording or
+      that path can never be tested.
+    * **400** `approved` missing or not a boolean, or `feedback`/`cycle_id` of
+      the wrong type.
+    * **404** unknown ws_id, or the wrong surface for its kind (both decided in
+      `resolve_session`).
+
+    `always` is accepted and only recorded in the response's request log: it
+    adds the tool to an execution principal's auto-approve set, and this server
+    has no principals and no tool execution, so granting it would be a promise
+    it cannot keep. It is validated as a boolean all the same, so a caller that
+    sends nonsense is told.
+    """
+    record = ctx.resolve_session()
+    body = ctx.json_body()
+    if not isinstance(body, dict):
+        raise bad_request("approve body must be a JSON object")
+
+    approved = _approval_bool(body, "approved")
+    if approved is None:
+        raise bad_request(
+            "approved is required and must be true or false",
+            detail='{"approved": true} approves, {"approved": false} denies',
+        )
+    always = _approval_bool(body, "always", default=False)
+    feedback = body.get("feedback")
+    if feedback is not None and not isinstance(feedback, str):
+        raise bad_request("feedback must be a string", feedback=feedback)
+    cycle_id = body.get("cycle_id")
+    if cycle_id is not None and not isinstance(cycle_id, (str, int)):
+        raise bad_request("cycle_id must be a string", cycle_id=cycle_id)
+    call_id = body.get("call_id")
+    if call_id is not None and not isinstance(call_id, (str, int)):
+        raise bad_request("call_id must be a string", call_id=call_id)
+
+    if record.get("closed") or record.get("state") == "closed":
+        # A closed workstream has no live cycle to resolve. 409 is the status
+        # the spec declares here (it is the one it uses for a decision that
+        # does not apply to the session as it stands), and it keeps the "not
+        # found" 404 meaning "this ws_id is not mine to serve".
+        raise conflict(
+            "workstream is closed",
+            ws_id=record["id"],
+            detail="a closed session has no pending approval to resolve",
+        )
+
+    try:
+        result = ctx.store.resolve_approval(
+            record["id"], bool(approved),
+            feedback=feedback, cycle_id=cycle_id, call_id=call_id,
+        )
+    except state.StaleApproval as exc:
+        # The real server's wording, because the client keys on it: see
+        # `TurnstoneClient.approve`, which reports this as already_resolved.
+        raise conflict(str(exc), ws_id=record["id"], approved=approved,
+                       cycle_id=cycle_id, call_id=call_id) from exc
+    except KeyError as exc:  # deleted between resolve_session and the write
+        raise not_found("workstream not found", ws_id=record["id"]) from exc
+
+    payload = {
+        # ApproveResponse's required key, and its documented null for "none was
+        # pending". Echoing the resolved cycle is what lets a caller match the
+        # answer to the prompt it clicked without a second read.
+        "status": "ok",
+        "cycle_id": result["cycle_id"],
+        "ws_id": record["id"],
+        # Additive extras on a body nothing parses strictly: an assertion can
+        # then say "that cycle resolved, the session is idle, nothing is left
+        # pending" without a follow-up detail call — the same reason `send`
+        # returns its turns and counters.
+        "approved": approved,
+        "always": bool(always),
+        "resolved": result["resolved"],
+        "state": result["record"]["state"],
+        "pending_approval_details": result["record"]["pending_approval_details"],
+    }
+    if feedback is not None:
+        # Echoed only when sent, so an assertion can tell "no feedback" from
+        # "feedback that happened to match the default".
+        payload["feedback"] = feedback
+    return 200, payload
+
+
+# ---------------------------------------------------------------------------
 # handlers: prompt submission (OTI-5738)
 #
 # One handler for both surfaces, because the console's `CoordinatorSendRequest`
@@ -968,6 +1103,77 @@ def handle_session_rewind(ctx):
 # object or a 500-character id is making a mistake the real server would answer
 # 400 for, and a mock that accepted it would teach the wrong body.
 _CLIENT_SEND_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+# ---------------------------------------------------------------------------
+# the send queue's fixture knobs (OTI-5954)
+#
+# Both are recorded on the SESSION (`record["meta"]`) by the seed call, for the
+# same reason `force_approval` is: a field on the send body would be a body the
+# real server rejects, and a test could then pass against an API Turnstone does
+# not have. Neither is on by default, so every suite written before this ticket
+# sees exactly the `ok` it always saw.
+#
+#   meta.force_queued: true   the one-line form. Every send answers `queued` and
+#                             is held. Shorthand for queue_status="queued".
+#   meta.queue_status: <s>    the general form, one of
+#                               "ok"             (the default; nothing changes)
+#                               "queued"         the interjection queue
+#                               "deferred"       `queued` + deferred: true — a
+#                                                DIFFERENT promise, and what a
+#                                                slash-command window produces
+#                               "queue_full"     refused, nothing accepted
+#                               "attachments_busy" refused, files cannot ride a
+#                                                queued turn
+#                             and one arming form for the release path below:
+#                               "auto"           held and released in the same
+#                                                request, by `state.release_queue`
+#
+# `ok` is the default and is the only value that produces the old behaviour. It
+# is not a value in `meta.queue_status` that a test ever needs to write, but
+# writing it clears an arm, which is how a test stops queueing without a reseed.
+_QUEUE_ARM = "queue_status"
+_QUEUE_FORCE = "force_queued"
+
+#: Every value `meta.queue_status` accepts, in the order README lists them.
+QUEUE_STATUSES = ("ok", "queued", "deferred", "queue_full", "attachments_busy", "auto")
+
+#: The ones that hold the message. `auto` holds it too, then dispatches it.
+_QUEUE_HOLDS = ("queued", "deferred", "queue_full", "attachments_busy", "auto")
+
+#: The ones that hold it under the `status` the arm names (the refusals are
+#: reported as themselves but still held, because the client is the one that
+#: retries and `DELETE .../send` has to be able to take the message back).
+_QUEUE_STATUS_FOR = {
+    "queued": "queued",
+    "deferred": "queued",
+    "auto": "queued",
+    "queue_full": "queue_full",
+    "attachments_busy": "attachments_busy",
+}
+
+
+def _queue_arm(record):
+    """What this session's seed asked a send to answer: one of QUEUE_STATUSES.
+
+    `meta.force_queued: true` and `meta.queue_status` are the same switch in two
+    shapes: the boolean is the shorthand `docs/testing/mock-turnstone-prompts-
+    and-replies.md` promised a queue ticket would add, and the string is what the
+    other four statuses need. A session with neither — which is every session
+    every existing suite creates — answers `ok`, exactly as before.
+
+    A `queue_status` wins over the boolean, so a test can go from `force_queued`
+    to a specific status without a reseed. An unrecognised value is not refused
+    here: the seed already validated it, and a record edited by hand should
+    answer `ok` rather than take the whole send path down.
+    """
+    meta = record.get("meta") or {}
+    status = meta.get(_QUEUE_ARM)
+    if isinstance(status, str) and status in QUEUE_STATUSES:
+        return status
+    if status not in (None, ""):
+        return "ok"
+    return "queued" if meta.get(_QUEUE_FORCE) else "ok"
 
 
 def handle_send(ctx):
@@ -1003,6 +1209,13 @@ def handle_send(ctx):
     id a caller can name is one this server holds, and
     `dropped_attachment_ids` is exactly the real field for "requested, could not
     reserve". Pretending to attach them would be the harness lying about a turn.
+
+    **Queue-path tests (OTI-5954).** A session armed with `meta.force_queued` (or
+    `meta.queue_status`, for the other four documented answers) does not dispatch
+    this prompt: it holds it, answers the status the arm names with a real
+    `msg_id`, and leaves the session exactly as working as it found it — nothing
+    in the transcript moves and `state` is untouched. `DELETE .../send` then
+    retracts it by that id. Off by default; see README "Queueing a send".
     """
     record = ctx.resolve_session()
     body = ctx.json_body()
@@ -1041,6 +1254,10 @@ def handle_send(ctx):
             detail="a closed session cannot take a prompt; start a new one",
         )
 
+    arm = _queue_arm(record)
+    if arm != "ok":
+        return _send_queued(ctx, record, arm, message, client_send_id, attachment_ids)
+
     force_approval = bool((record.get("meta") or {}).get("force_approval"))
     try:
         result = ctx.store.send_turn(
@@ -1072,6 +1289,124 @@ def handle_send(ctx):
         "tool_calls": result["tool_calls"],
         "state": result["state"],
         "pending_approval_details": result["pending_approval_details"],
+    }
+
+
+def _send_queued(ctx, record, arm, message, client_send_id, attachment_ids):
+    """Answer one send from an armed session without dispatching it.
+
+    Five documented answers, one branch each (`arm`, from `_queue_arm`):
+
+    * `queued` — held on the interjection queue. The session keeps working and
+      the transcript does not move; `state.release_queue` later folds it into
+      the turn it was queued behind, as ONE user row joined by "\\n\\n" (what
+      OTI-5828 measured a real server doing with two follow-ups).
+    * `deferred` — the same `queued` status with `deferred: true`, held on the
+      deferred-send list instead. Released as an ordinary send of its own, not
+      folded into anybody's interjection queue: a different promise.
+    * `queue_full` / `attachments_busy` — refused, and the `msg_id` is still real
+      because the message IS held on the mock's queue: 1.8.3 tells the client to
+      back off and retry, and a test of that retry needs something to retract.
+      Nothing else changes — no row, no counter, no state.
+    * `auto` — held and released in the same request. The whole queue path runs
+      (a `msg_id` is issued and the entry is written) and then the release
+      dispatches it, which is the sequence a correct client drives by hand and
+      the one a test compares against: one turn in, one user row and one reply
+      out. A release folds every held message, so `auto` on a session that also
+      has a held one is how the coalescing is observed.
+
+    Nothing here writes the transcript, so a poll during any of these still sees
+    the session working with the same turns it had — which is what makes "the
+    message did NOT appear yet" assertable at all.
+    """
+    status = _QUEUE_STATUS_FOR[arm]
+    deferred = arm == "deferred"
+    try:
+        entry = ctx.store.enqueue(
+            record["id"],
+            message,
+            status=status,
+            deferred=deferred,
+            client_send_id=client_send_id,
+            attachment_ids=attachment_ids,
+        )
+    except KeyError as exc:  # deleted between resolve_session and the write
+        raise not_found("workstream not found", ws_id=record["id"]) from exc
+
+    released = None
+    if arm == "auto":
+        released = ctx.store.release_queue(record["id"], reply=ctx.config.reply)
+
+    payload = {
+        "status": status,
+        "deferred": deferred,
+        "ws_id": record["id"],
+        "msg_id": entry["msg_id"],
+        "client_send_id": client_send_id,
+        "attached_ids": [],
+        "dropped_attachment_ids": list(attachment_ids),
+        "priority": None,
+        # The whole queue, so an assertion can say "two held" without a second
+        # read. Additive on a body nothing parses strictly, exactly like `turns`.
+        "queued": ctx.store.queue(record["id"]),
+        "state": (ctx.store.get(record["id"]) or record)["state"],
+        "turns": [],
+        "message_count": len((ctx.store.get(record["id"]) or record).get("messages") or []),
+    }
+    if released:
+        # Only on `auto`, where the queue DID dispatch: the rows it appended, so
+        # a test can assert "queued and dispatched in one request" from one body.
+        payload["released"] = released["released"]
+        payload["turns"] = released["turns"]
+        payload["message_count"] = released["message_count"]
+        payload["tokens"] = released["tokens"]
+    return 200, payload
+
+
+def handle_dequeue(ctx):
+    """DELETE .../workstreams/{ws_id}/send — retract a queued message.
+
+    The other half of `queued`, and the one the addon has been calling with an
+    empty body against a 501 stub (`turnstone_client.cancel_queued` sends `{}`,
+    which 1.8.3's `DequeueRequest` declares as a required `msg_id` — so that call
+    is already wrong, and this endpoint is what makes it visible).
+
+    Body: 1.8.3's `DequeueRequest`, `{"msg_id": "..."}` — the id a `queued` send
+    answered with. A missing/blank/non-string `msg_id` is **400**, the status the
+    real spec declares for a body it cannot read.
+
+    Answer: `200 {"status": "removed"}` when the queue had that entry, and
+    `200 {"status": "not_found"}` when it did not. Both 200s on purpose —
+    `not_found` is "the queue does not have it", not "your request was bad" — and
+    the extras (`ws_id`, `msg_id`, `queued`, `state`) are additive so a test can
+    check WHICH message went and that the rest still wait. A `msg_id` that
+    belongs to another session is `not_found` here: ids are scoped to the
+    workstream in the path.
+
+    The session's `state` is not touched. Dequeueing a message does not stop the
+    turn it was queued behind, so a `thinking` session stays `thinking` with one
+    message fewer to deliver.
+    """
+    record = ctx.resolve_session()
+    body = ctx.json_body()
+    if not isinstance(body, dict):
+        raise bad_request("dequeue body must be a JSON object")
+    msg_id = body.get("msg_id")
+    if not isinstance(msg_id, str) or not msg_id.strip():
+        raise bad_request(
+            "msg_id is required and must be a non-empty string",
+            detail='{"msg_id": "<the id a queued send answered with>"}',
+        )
+    try:
+        result = ctx.store.dequeue(record["id"], msg_id)
+    except KeyError as exc:
+        raise not_found("workstream not found", ws_id=record["id"]) from exc
+    return 200, {
+        "status": result["status"],
+        "ws_id": record["id"],
+        "msg_id": result["msg_id"],
+        "queued": ctx.store.queue(record["id"]),
+        "state": result["state"],
     }
 
 
@@ -1140,6 +1475,31 @@ def handle_mock_seed(ctx):
     if force_approval is not None and not isinstance(force_approval, bool):
         raise bad_request("force_approval must be true or false")
 
+    # -- the queue arm (OTI-5954) ------------------------------------------
+    # Same rule as `force_approval`: a knob on the SESSION, chosen at seed time,
+    # never a field on the send body. `force_queued` is the shorthand the queue
+    # how-to names; `queue_status` is how the other four documented answers are
+    # produced (`queued` and `deferred` being two different promises). Both
+    # default to OFF, so an unarmed session answers `ok` exactly as it always
+    # did.
+    force_queued = body.get(_QUEUE_FORCE)
+    if force_queued is not None and not isinstance(force_queued, bool):
+        raise bad_request("force_queued must be true or false")
+    queue_status = body.get(_QUEUE_ARM)
+    if queue_status is not None:
+        if not isinstance(queue_status, str) or queue_status not in QUEUE_STATUSES:
+            raise bad_request(
+                "queue_status must be one of: %s" % ", ".join(QUEUE_STATUSES),
+                queue_status=queue_status,
+            )
+    queue_meta = {}
+    if force_queued is not None:
+        queue_meta[_QUEUE_FORCE] = force_queued
+    if queue_status is not None:
+        # Written even when it is "ok": clearing an arm with "ok" is how a test
+        # stops queueing mid-suite without a reseed.
+        queue_meta[_QUEUE_ARM] = queue_status
+
     if body.get("append"):
         target = body.get("ws_id")
         if not target:
@@ -1151,6 +1511,13 @@ def handle_mock_seed(ctx):
                 updated = state.STORE.get(target)
                 updated["meta"] = dict(updated.get("meta") or {},
                                        force_approval=force_approval)
+                state.STORE.save(updated)
+            if queue_meta:
+                # Separate from the approval arm on purpose: a test may arm one
+                # without the other, and one save that named only the field it
+                # was given would clear the other.
+                updated = state.STORE.get(target)
+                updated["meta"] = dict(updated.get("meta") or {}, **queue_meta)
                 state.STORE.save(updated)
         except KeyError as exc:
             raise not_found("workstream not found", ws_id=target) from exc
@@ -1207,9 +1574,39 @@ def handle_mock_seed(ctx):
         # approval is being seeded now, because a test that resolves one and
         # sends again expects the next turn to gate too.
         record["meta"] = dict(record.get("meta") or {}, force_approval=force_approval)
-    if pending or force_approval is not None:
+    if queue_meta:
+        record["meta"] = dict(record.get("meta") or {}, **queue_meta)
+    if pending or force_approval is not None or queue_meta:
         record = state.STORE.save(record)
     return 201, record
+
+
+def handle_mock_release(ctx):
+    """POST /v1/api/admin/mock/queue/{ws_id}/release — deliver what is held.
+
+    The end of the running turn, on demand. A queued message is only half of the
+    promise: *"queued (folded into the live turn's interjection queue)"* also
+    says it arrives when that turn finishes, and a test that can watch a message
+    be held but never see it land cannot tell a client that shows it afterwards
+    from one that drops it.
+
+    Interjected messages are released as ONE turn (the real coalescing OTI-5828
+    measured); deferred ones go one each, in order, as ordinary sends — see
+    `state.release_queue`. The session goes `idle` in the same write.
+
+    Answers what landed: `released` (messages dispatched), `turns` (the rows
+    appended), `message_count`, `tokens`, `state` and the now-empty `queued`.
+    404 for an id the store does not hold. Works on a session that was never
+    armed: a release with nothing held is `released: 0`, which is the honest
+    answer rather than an error.
+    """
+    ws_id = ctx.ws_id()
+    try:
+        result = state.STORE.release_queue(ws_id, reply=ctx.config.reply)
+    except KeyError as exc:
+        raise not_found("workstream not found", ws_id=ws_id) from exc
+    return 200, dict(result, status="ok", ws_id=ws_id,
+                     queued=state.STORE.queue(ws_id))
 
 
 def handle_mock_requests(ctx):
@@ -1430,11 +1827,12 @@ ROUTES = [
                    note="appends the user turn and one canned assistant reply, from "
                         "MOCK_TURNSTONE_REPLY; no model is called"),
     *both_surfaces("DELETE", "/v1/api/workstreams/{ws_id}/send",
-                   reserved("", "cancel a queued message"), owner="",
-                   note="client has the method; no ticket claims it yet"),
+                   handle_dequeue,
+                   note="retract a queued message by msg_id: 200 removed / 200 not_found"),
     *both_surfaces("POST", "/v1/api/workstreams/{ws_id}/approve",
-                   reserved("", "approval resolution"), owner="",
-                   note="needed by approval-path tests; no ticket claims it yet"),
+                   handle_approve,
+                   note="resolves the pending cycle: approve and deny both clear "
+                        "pending_approval_details and take attention to idle"),
     *both_surfaces("POST", "/v1/api/workstreams/{ws_id}/cancel",
                    reserved("", "cancel the running turn"), owner=""),
     *both_surfaces("POST", "/v1/api/workstreams/{ws_id}/retry",
@@ -1479,6 +1877,8 @@ ROUTES = [
           note="MOCK ONLY: the retention policy in force and what it has expired"),
     Route("POST", "/v1/api/admin/mock/retention", handle_mock_retention_set,
           note="MOCK ONLY: change the retention policy at runtime"),
+    Route("POST", "/v1/api/admin/mock/queue/{ws_id}/release", handle_mock_release,
+          note="MOCK ONLY: dispatch what a send was told it had queued"),
     Route("GET", "/v1/api/admin/mock/routes", handle_mock_routes,
           note="MOCK ONLY: this table, with which entries are stubs and who owns them"),
 ]

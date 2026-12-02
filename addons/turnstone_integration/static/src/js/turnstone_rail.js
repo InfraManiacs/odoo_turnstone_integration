@@ -255,17 +255,39 @@ export function RailMixin(Base) {
         /**
          * Classify one row into the group it belongs to.
          *
-         * Top-most claim wins, and the claim order is the mockup's section
-         * order: Recents, then Pinned, then Favourites, then the user's own
-         * groups, then Everything else. A session is in exactly one section —
-         * the mockup draws the same chat under "Recents" and "Pinned" only
-         * because it is a static picture; in a live list a duplicate row is
-         * two handles on one conversation that can disagree about selection.
+         * **The precedence, highest claim first (OTI-5955):**
+         *
+         *     1. pinned        — the strongest explicit act: "keep this at hand",
+         *                        wherever else it is filed
+         *     2. favourite     — an explicit mark too, a list the reader built
+         *     3. group:<id>    — the reader's own folder: an explicit filing
+         *     4. recents       — NOT a decision by the reader; a record of what
+         *                        this browser happened to open
+         *     5. rest          — Everything else
+         *
+         * The rule behind it: **an explicit filing beats an implicit record.**
+         * Recents is written by the act of opening a conversation (and
+         * `railRecents` puts the currently-open one first), so while it won over
+         * everything, filing a chat into a group could never show: the chat
+         * stayed in Recents, and opening it to check moved it to the top of
+         * Recents. Groups then drew no header at all (an empty section is not
+         * rendered), which read as "the groups never show up".
+         *
+         * Pinned and Favourite stay above a group because both are single
+         * deliberate flags on the row that would otherwise be *unobservable* —
+         * a favourited chat filed into a folder would never appear in the list
+         * the reader starred it into — while a filed chat is still visibly in
+         * Recents' sibling section either way.
+         *
+         * This is classification only. The order the sections are *drawn* in is
+         * `railGroups`', and it is unchanged.
+         *
+         * A session is in exactly one section — the mockup draws the same chat
+         * under "Recents" and "Pinned" only because it is a static picture; in
+         * a live list a duplicate row is two handles on one conversation that
+         * can disagree about selection.
          */
         railSectionOf(row, recents) {
-            if (recents.includes(row.id)) {
-                return "recents";
-            }
             if (hasField(row, "pinned") && row.pinned) {
                 return "pinned";
             }
@@ -274,6 +296,9 @@ export function RailMixin(Base) {
             }
             if (hasField(row, "group_id") && row.group_id) {
                 return `group:${row.group_id}`;
+            }
+            if (recents.includes(row.id)) {
+                return "recents";
             }
             return "rest";
         }
