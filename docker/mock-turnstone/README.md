@@ -113,8 +113,8 @@ exactly as the handler wrote them: a top-level JSON list stays a list, because
 
 ## Implemented paths
 
-Route table as of OTI-5908: **24 of 40 declared paths do something, the rest
-answer 501 naming their owner** (all 16 remaining are unclaimed; no ticket in
+Route table as of OTI-5934: **26 of 40 declared paths do something, the rest
+answer 501 naming their owner** (all 14 remaining are unclaimed; no ticket in
 this story owns a stub any more). The live table is always available from the
 running process:
 
@@ -140,6 +140,7 @@ curl -H 'Authorization: Bearer mock-token' http://localhost:8099/v1/api/admin/mo
 | GET | `/v1/api/route/workstreams/{ws_id}/history` | The same transcript for an **interactive** session, through its own surface. Identical body |
 | POST | `/v1/api/workstreams/{ws_id}/rewind` (+ `/route/` twin) | Drop the last N **user turns** and everything answering them: `{"turns": N}`, clamped to what the session has. Answers `{"status":"ok","dropped":…,"remaining":…}` |
 | POST | `/v1/api/workstreams/{ws_id}/send` (+ `/route/` twin) | **A prompt, and its canned reply.** Body `{"message": …}` (required; optional `client_send_id`, `attachment_ids`). Appends **exactly two** rows — the user turn and one assistant turn from `MOCK_TURNSTONE_REPLY` — moves the token counter, and leaves the session `idle`. No model is called and nothing is timed. Answers 1.8.3's `SendResponse` (`status: "ok"`), plus the two appended rows and the post-send counters. A closed session is `409`; a session seeded with `force_approval` parks in `attention` instead of returning to idle |
+| POST | `/v1/api/workstreams/{ws_id}/approve` (+ `/route/` twin) | **Resolve the pending approval.** Body is 1.8.3's `CoordinatorApproveRequest` / `ApproveRequest`: `approved` (required bool), `feedback`, `always`, `cycle_id`, `call_id`. Answers `ApproveResponse` — `{"status":"ok","cycle_id":<str|null>}` — plus `state`, `resolved`, `approved` and the post-decision pending list, so an assertion needs no second read. The named (or first) cycle leaves `pending_approval_details`; a session with nothing left pending goes `idle` (**including one seeded `thinking`**, which is how `scripts/dev-seed.py` seeds `ws-dev-3`), keeps its departure from `error`/`closed`, and has its activity strings cleared. Approve and deny do the same thing to the record — the verb is only what the agent is told, and there is no agent here. **409 "stale cycle_id"** for a cycle that is not pending (the wording `TurnstoneClient.approve` reads as `already_resolved`), **200 + `cycle_id: null`** when none was pending, 400 for a bad body, 409 on a closed session |
 | POST | `/v1/api/admin/mock/reset` | **mock only.** Back to the post-startup shape: no workstreams, ids restart at `ws-000001`, catalogue re-seeded, request log cleared |
 | GET | `/v1/api/admin/mock/state` | **mock only.** Full state snapshot for assertions |
 | POST | `/v1/api/admin/mock/seed` | **mock only.** Create a workstream directly, with any state, transcript, counters and a pinned `ws_id`. `append: true` instead plants `messages` onto an existing `ws_id` |
@@ -159,7 +160,6 @@ reshaping URLs. The `owner` in the 501 body is the ticket.
 | GET | `/v1/api/admin/schedules` | unclaimed — Schedules screen, no ticket yet |
 | GET | `/v1/api/admin/schedules/{task_id}/runs` | unclaimed |
 | DELETE | `/v1/api/workstreams/{ws_id}/send` (+ `/route/`) | unclaimed — cancel a queued message |
-| POST | `/v1/api/workstreams/{ws_id}/approve` (+ `/route/`) | unclaimed — approval resolution |
 | POST | `/v1/api/workstreams/{ws_id}/cancel` (+ `/route/`) | unclaimed |
 | POST | `/v1/api/workstreams/{ws_id}/retry` (+ `/route/`) | unclaimed |
 | POST | `/v1/api/workstreams/{ws_id}/close` (+ `/route/`) | unclaimed |
@@ -361,6 +361,30 @@ the real server rejects, so a test could pass against an API Turnstone does not
 have. In-process, the same thing is `state.STORE.force_approval(ws_id)` and
 `state.STORE.clear_approval(ws_id)`; `state.STORE.send_turn(ws_id, text,
 force_approval=True)` gates a single turn without changing the session.
+
+**Resolving one is `POST .../approve`** (OTI-5934), or `state.STORE.resolve_approval(ws_id,
+approved, cycle_id=…)` in-process:
+
+```sh
+curl -X POST -H "$T" $B/v1/api/workstreams/ws-approval/approve \
+  -d '{"approved":true,"cycle_id":"cycle-mock-1"}'
+# {"status":"ok","cycle_id":"cycle-mock-1","state":"idle",...}
+curl -H "$T" $B/v1/api/cluster/ws/ws-approval/detail
+# live.state == "idle", live.pending_approval_details == []
+
+# A second click on the same cycle is the real server's stale-cycle 409, which
+# TurnstoneClient.approve reports as {"already_resolved": true}:
+curl -X POST -H "$T" $B/v1/api/workstreams/ws-approval/approve \
+  -d '{"approved":true,"cycle_id":"cycle-mock-1"}'
+# HTTP 409 {"error":"stale cycle_id: cycle-mock-1 is not pending on ws-approval"}
+```
+
+`approved: false` (Deny) resolves the cycle the same way. That is not a
+simplification: a real server records the decision either way and stops waiting,
+and nothing in the session's *observable* state distinguishes approve from deny —
+the difference is what the agent is told, and this server has no agent to tell.
+A mock that left a denied session in `attention` would leave the prompt on
+screen forever.
 
 The forced payload is shaped like the real `PendingApprovalDetail` from 1.8.3's
 spec — an envelope per cycle with the tool call nested under `items[]` — because
@@ -598,6 +622,7 @@ it.
 | **One node, no cluster.** No routing proxy, no eviction under `coordinator.max_active`, no schedules | Out of scope for every ticket so far | Anything about multi-node behaviour or `/route` failover is untestable |
 | **A created session's title is derived from its first turn**, `initial_message` included | The real server does the same (it retitles "Ack One" from the conversation, OTI-5911) | Close enough to be useful; the exact text is not the server's |
 | **No agent behaviour, ever.** No model call, no tools, no approvals unless forced | A predictable reply is what makes a transcript assertion possible | Anything about tool calls or real approval flows needs `force_approval` or a seed |
+| **A resolved approval goes `idle`, and nothing runs afterwards.** No turn is resumed, no `tool_calls` moves, no transcript row is appended | There is no agent to resume, so a mock that reported `thinking` would be claiming work it will never do | A test cannot use this mock to check what the agent does *after* a tool is approved — only that the decision was recorded and the prompt cleared (OTI-5934) |
 | **No auth beyond one bearer token.** No scopes per endpoint, no `admin.coordinator` gating | One token is enough to test the client | A test of "this endpoint needs a permission" cannot be written against this mock (except via `MOCK_TURNSTONE_PERMISSIONS`, which only changes `/whoami`) |
 
 When a divergence closes, delete its row rather than leaving a stale apology in
@@ -634,3 +659,7 @@ This ticket (OTI-5733) is the core: bind/auth/404/route table. Then:
 * **OTI-5908** — **Done**: retention, so the mock can forget. See "Retention"
   above for the policy, the on-demand "forget this one" endpoint, and the
   caveat that the real server documents no workstream TTL at all.
+* **OTI-5934** — **Done**: approval resolution. `POST .../approve` (both
+  surfaces) resolves the pending cycle instead of answering 501, so an approval
+  click can be followed all the way through. See "Prompts, replies, and the
+  approval switch" above. `cancel`, `retry` and `close` are still stubs.
