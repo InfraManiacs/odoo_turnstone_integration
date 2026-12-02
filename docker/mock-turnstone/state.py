@@ -137,7 +137,6 @@ import itertools
 import json
 import threading
 import time
-from collections import namedtuple
 
 # The single node this mock pretends to be. Real Turnstone is a cluster and
 # every workstream carries the node that hosts it; the Odoo client stores the
@@ -399,17 +398,16 @@ def estimate_tokens(text):
 #
 # The mock answers `ok` for everything unless a test arms it, because before this
 # there was no queue at all and every suite written against the mock assumes a
-# send that lands immediately. `QueueEntry.status` is what a held message will
-# answer when it is released, `MockState.enqueue` puts one on the hold list and
-# `MockState.release_queue` turns every held message into the turn it promised.
+# send that lands immediately. `MockState.enqueue` puts a message on the hold
+# list, `MockState.dequeue` takes one back, and `MockState.release_queue` turns
+# every held message into the turn it promised. The statuses themselves are
+# answered by `server._QUEUE_STATUS_FOR`, which owns the arm.
 # See README.md "Queueing a send, for queue-path tests".
 
-#: The `status` values `POST .../send` can answer, in the order 1.8.3 lists them.
+#: The `status` values a queued send can answer, in the order 1.8.3 lists them.
+#: `ok` is in the tuple because it is a documented value of the same field, but
+#: it is the one a queue never answers — `enqueue` refuses it.
 SEND_STATUSES = ("ok", "queued", "queue_full", "attachments_busy")
-
-#: The `status` values `DELETE .../send` can answer. Both are 200s on a real
-#: server: `not_found` is "the queue did not have it", not "your request failed".
-DEQUEUE_STATUSES = ("removed", "not_found")
 
 
 def _find_cycle(pending, cycle_id=None, call_id=None):
@@ -631,41 +629,6 @@ def _message_text(row):
     if isinstance(body, list):
         return " ".join(str(part.get("text") or "") for part in body).strip()
     return str(body or "").strip()
-
-
-#: What a queued message is, before anything has been released.
-#:
-#: A queued send is held as the *request*, not as a transcript row: on a real
-#: server a queued interjection does not appear in history until it dispatches
-#: (and then as a coalesced user row — OTI-5828 measured two follow-ups arriving
-#: as one row joined by "\n\n"). Storing it as the request keeps that true here,
-#: so a test can assert "held at send time, one row after release" instead of
-#: the mock pre-empting a decision the client has to make.
-QueueEntry = namedtuple(
-    "QueueEntry",
-    "msg_id message deferred priority client_send_id attachment_ids status queued_at",
-)
-
-
-#: The answer for a queued send, as `SendResponse` shapes it.
-#:
-#: `status` is `queued` for both the interjection queue and the deferred list —
-#: `deferred` is what tells the two promises apart — and `msg_id` is set on both,
-#: because `DELETE .../send` retracts either kind. `priority` (also documented as
-#: "set on `queued` responses") is left out rather than guessed: nothing in the
-#: mock has an opinion about relative priority, and a made-up value would be a
-#: claim a test could assert that the real server never made.
-def queued_response(status="queued", deferred=False, msg_id=None):
-    """The body a held send answers.
-
-    `status` is one of `SEND_STATUSES` other than `ok`: a turn that ran has no
-    `msg_id` and nothing to retract, so that value is refused here rather than
-    answered with something no caller reads.
-    """
-    if status not in SEND_STATUSES or status == "ok":
-        raise ValueError("a held send answers %s, not %r"
-                         % ("/".join(s for s in SEND_STATUSES if s != "ok"), status))
-    return {"status": status, "deferred": bool(deferred), "msg_id": msg_id}
 
 
 def _derived_title(row, limit=60):
