@@ -383,10 +383,18 @@ export function RailMixin(Base) {
             }
 
             const out = [];
-            const take = (key, label, note, noteTitle, footer) => {
+            // `mine` is the whole difference between a derived section and the
+            // reader's own folder (OTI-5956): a folder they created is a thing
+            // they made, so it is drawn whether or not anything is filed into
+            // it — the alternative is a group that looks like it never saved.
+            // `recents`, `pinned`, `favourites` and `rest` are *computed* from
+            // the rows, so a section claiming a row it has none of would be a
+            // header over nothing: they are still drawn only when they hold
+            // one. See `railVisibleGroups`.
+            const take = (key, label, { note, noteTitle, footer, mine = false } = {}) => {
                 const rows = buckets.get(key) || [];
-                if (rows.length) {
-                    out.push({ key, label, note, noteTitle, footer, rows });
+                if (rows.length || mine) {
+                    out.push({ key, label, note, noteTitle, footer, rows, mine });
                 }
             };
             // The badge is the point, not decoration: the list this section
@@ -406,33 +414,54 @@ export function RailMixin(Base) {
                 "This list is kept in this browser, not on the server: the last %(n)s conversations you opened here, in order. It does not follow you to another device or another browser — that needs a server-side last-opened time.",
                 { n: RECENTS_SIZE }
             );
-            take("recents", _t("Recents"), recentsBadge, recentsBadgeTitle, recentsFooter);
+            take("recents", _t("Recents"), {
+                note: recentsBadge,
+                noteTitle: recentsBadgeTitle,
+                footer: recentsFooter,
+            });
             take("pinned", _t("Pinned"));
             take("favourites", _t("Favourites"));
             for (const group of this.rail.groups || []) {
-                take(`group:${group.id}`, group.name);
+                // `mine`: the reader named this folder, so it is drawn with a
+                // count of 0 rather than vanishing until something is filed
+                // into it (OTI-5956).
+                take(`group:${group.id}`, group.name, { mine: true });
             }
             take("rest", _t("Everything else"));
             return out;
         }
 
         /**
-         * The sections that have at least one row.
+         * The sections the template draws, in order.
          *
-         * Every section `railGroups` emits is non-empty by construction today
-         * (`take()` only pushes when it has rows), but the rail draws from this
-         * rather than from `railGroups` so a header can never be left over a
-         * section with nothing under it — a label with a count of 0 and a
-         * chevron that opens onto nothing is the one shape worse than a long
-         * list. The empty state keeps reading `railGroups`; the two agree.
+         * A section with nothing under it is normally not drawn at all — a
+         * label, a count of 0 and a chevron that opens onto nothing is a worse
+         * shape than a long list. That rule is about **derived** sections
+         * (`recents`, `pinned`, `favourites`, `rest`), which exist only because
+         * a row claims them, and about the `filter` section, which exists only
+         * to hold hits.
+         *
+         * A folder the reader made is different (OTI-5956): it exists because
+         * they created it, not because something was filed into it. Dropping it
+         * while empty made a freshly created group invisible — the reader's
+         * group had not saved — so `mine` sections are kept with zero rows, and
+         * draw `0` beside their name. It is drawn through the same label, the
+         * same count and the same fold as any other section, so an empty folder
+         * still collapses.
          */
         get railVisibleGroups() {
-            return this.railGroups.filter((group) => group.rows.length > 0);
+            return this.railGroups.filter((group) => group.mine || group.rows.length > 0);
         }
 
-        /** True when the list has nothing to show and the empty state should. */
+        /**
+         * True when the list has nothing to show and the empty state should.
+         *
+         * Read off `railVisibleGroups`, not `railGroups`, so it cannot disagree
+         * with what is drawn: the moment a header is on screen (an empty folder
+         * is one), the rail is not showing its empty state.
+         */
         get railEmpty() {
-            return !this.railGroups.some((g) => g.rows.length);
+            return this.railVisibleGroups.length === 0;
         }
 
         /** True when a filter is hiding every row (as opposed to no sessions). */
