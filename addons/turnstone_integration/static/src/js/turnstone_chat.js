@@ -312,6 +312,11 @@ export class TurnstoneChat extends RailMixin(Component) {
         // Failed sends whose session was no longer open when the failure landed
         // (see restoreDraft / pickUpPendingDraft).
         this._pendingDrafts = new Map();
+        // Closes the stop-failure notice currently on screen, or null. The
+        // stylesheet centres that notice on the viewport midline, which is clear
+        // of the header and the composer for ONE notice; closing the previous
+        // one on the way in is what keeps it one (see `failedStop`).
+        this._stopFailureClose = null;
 
         // A background tab should not keep polling, but coming back to it
         // should feel instant rather than waiting out the next interval.
@@ -1706,12 +1711,32 @@ export class TurnstoneChat extends RailMixin(Component) {
         if (detail) {
             console.warn("Turnstone: could not stop the agent.", detail);
         }
+        // One notice at a time. The stylesheet centres this toast on the
+        // viewport midline, clear of the header above and the composer below;
+        // a second sticky copy would stack against the first and walk the pair
+        // back towards the header it was moved away from. It is also the better
+        // reading: the flow this notice invites is "press Stop again", so a
+        // second failure is the expected next event and it should replace the
+        // sentence, not sit on top of an identical one. `close` is idempotent,
+        // so a handle whose toast is already gone is harmless.
+        if (this._stopFailureClose) {
+            this._stopFailureClose();
+        }
         // Sticky: this is the failure of an action taken on a running agent,
         // and a four-second toast that scrolls away is how it gets missed.
-        this.notification.add(message, {
+        this._stopFailureClose = this.notification.add(message, {
             type: "danger",
             title: _t("Turnstone"),
             sticky: true,
+            // Odoo draws a notification in the web client's top-right corner,
+            // which is where the chat header keeps this notice's own retry
+            // (Stop, Retry, Rewind and Close are the header's last flex child).
+            // The class is what lifts it clear of that row, and of the
+            // composer's Stop below; see the stylesheet (OTI-5960). Everything
+            // else about this notice — the sentence, the HTTP status, the
+            // `sticky` — is unchanged, and `failedStop` is this class's only
+            // caller, so no other notification in the product moves.
+            className: "o_ts_stop_failure",
         });
         this.maybePoll();
     }
