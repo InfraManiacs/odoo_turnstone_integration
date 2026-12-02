@@ -1020,10 +1020,16 @@
                                   t-out="queuedStrip.deferred ? 'QUEUED · DEFERRED' : 'QUEUED'"/>
                             <span class="o_ts_queued_strip_title" t-out="queuedStrip.title"/>
                         </div>
+                        <!-- Only what this box adds. For an interjection that is
+                             nothing: the composer's own note, a few pixels
+                             below, already says the merge and the 2,000-character
+                             cut, and repeating it here is two adjacent boxes
+                             saying the same sentence. Deferred has a fact the
+                             composer note does not (full text, in memory only),
+                             so it is said once, here. -->
                         <div class="o_ts_queued_strip_truth" t-out="queuedStrip.promise"/>
-                        <div t-if="queuedStrip.merge" class="o_ts_queued_strip_truth"
-                             t-out="queuedStrip.merge"/>
-                        <div class="o_ts_queued_strip_truth" t-out="queuedStrip.truncation"/>
+                        <div t-if="queuedStrip.stripNote" class="o_ts_queued_strip_truth"
+                             t-out="queuedStrip.stripNote"/>
                     </div>
                 </t>
 

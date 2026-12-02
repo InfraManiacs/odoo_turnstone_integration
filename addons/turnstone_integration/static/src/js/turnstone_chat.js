@@ -1543,6 +1543,17 @@ export class TurnstoneChat extends RailMixin(Component) {
                       "If another follow-up is sent before this one lands, the two arrive as ONE " +
                           "message, joined together — not as two."
                   ),
+            // What the composer strip adds beyond the promise line. Nothing for
+            // an interjection: the composer's own note, a few pixels below the
+            // strip, already states the coalescing and the 2,000-character cut,
+            // and saying it twice in two adjacent boxes reads as noise rather
+            // than as care.
+            stripNote: deferred
+                ? _t(
+                      "Deferred sends keep their full text. They are held in the server's memory " +
+                          "though: a restart before dispatch loses them."
+                  )
+                : null,
             truncation: deferred
                 ? _t(
                       "Deferred sends keep their full text. They are held in the server's memory " +
@@ -1574,10 +1585,21 @@ export class TurnstoneChat extends RailMixin(Component) {
         if (typed > 2000) {
             // The exact number, when the draft is already over the line: a
             // general warning beside a 2,400-character message understates it.
+            // Formatted with the reader's own separators, because the limit
+            // beside it is written "2,000" and two spellings of a number in one
+            // sentence is how a person starts doubting both.
+            //
+            // "If it is folded", not "it is": which of the two promises this
+            // send gets is the SERVER's decision, made from the state it holds
+            // when the request lands — the browser only knows a queue is
+            // possible. A deferred send keeps its full text, so claiming the
+            // cut would be a promise broken in the user's favour and a warning
+            // they would learn to ignore.
             return _t(
                 "The agent is working, so sending this queues it: %(count)s characters, cut to 2,000 " +
-                    "— and merged with any other follow-up into one message.",
-                { count: typed }
+                    "if it is folded into the turn — and merged with any other follow-up into one " +
+                    "message.",
+                { count: typed.toLocaleString() }
             );
         }
         return _t(

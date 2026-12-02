@@ -171,6 +171,18 @@ class TestQueuedMessageSurface(TransactionCase):
         getter = _block(self.js, "get queuedMessage()")
         self.assertIn("merge: deferred\n                ? null", getter)
 
+    def test_the_pre_send_note_does_not_promise_which_one_you_get(self):
+        """Which promise a send gets is the SERVER's decision, not the browser's.
+
+        A deferred send keeps its full text, so a composer note that says the
+        message WILL be cut at 2,000 characters is wrong for one of the two
+        outcomes — and a warning that is sometimes wrong is a warning people
+        learn to ignore.
+        """
+        getter = _block(self.js, "get queueDisclosure()")
+        self.assertIn("if it is folded", getter)
+        self.assertNotIn("queues it: %(count)s characters, cut to 2,000 —", getter)
+
     # -- criterion 4: it clears, and nothing keeps it alive ----------------
 
     def test_the_drain_note_is_on_a_timer(self):
