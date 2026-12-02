@@ -920,6 +920,61 @@
                                  goes when the turn ends. -->
                         </div>
                     </t>
+
+                    <!-- Restoring, now. The one wait in the resurrection flow
+                         that is honest (`design/resurrection-ux.md` §3.2), so it
+                         is shown — in the thread, where the message will land,
+                         and nowhere else. Not a modal, not a toast, not a
+                         spinner over the chat: everything above this line stays
+                         scrollable and readable for the whole wait, which is the
+                         property that makes reopening an old conversation feel
+                         like opening a chat rather than waiting for a restore.
+
+                         `role="status"` so a screen reader is told the wait
+                         started and ended without stealing focus. The text does
+                         not change per rung of the ladder — the reader is not
+                         shown which tier fell through (§3.3) — it changes once,
+                         and only when the answer says the new session was built
+                         from a summary.
+
+                         Drawn from `state.continuing` alone, which
+                         `sendContinuing()` sets before the request and clears
+                         on every exit, so the line cannot outlive the work it
+                         describes. -->
+                    <div t-if="this.continuationStatus" class="o_ts_restoring" role="status">
+                        <span class="o_ts_restoring_dot" aria-hidden="true"/>
+                        <span class="o_ts_restoring_text" t-out="this.continuationStatus"/>
+                    </div>
+
+                    <!-- What the continuation did, once it is done, kept in the
+                         thread rather than only in a toast: a summary must never
+                         look like a full transcript (§3.4), and on the
+                         `impossible` path the explanation has to stay next to
+                         the draft it gave back. Quiet — the guard-note idiom,
+                         not an alert — because none of these is a fault except
+                         the last one, and even that is a sentence about the
+                         conversation rather than a system error. -->
+                    <t t-if="this.continuationNotice">
+                        <t t-set="contNote" t-value="this.continuationNotice"/>
+                        <div class="o_ts_cont_note" role="note"
+                             t-att-class="'o_ts_cont_note_' + contNote.kind">
+                            <span class="o_ts_cont_note_text" t-out="contNote.text"/>
+                            <!-- The design's "↪ Continued from ‹old name›" chip
+                                 (§4): the archived transcript is NOT in this
+                                 thread — a revive makes a new, empty row — so
+                                 "the full history is saved" needs a control
+                                 that actually opens it. Without this the notice
+                                 would tell a reader where the truth is and then
+                                 leave them to hunt a possibly-archived row by
+                                 name. Same slot as the text, not a button in a
+                                 toolbar: it belongs to the sentence. -->
+                            <button t-if="contNote.openId" type="button"
+                                    class="o_ts_cont_note_open"
+                                    t-on-click="() => this.openSession(contNote.openId)">
+                                <t t-out="contNote.openLabel"/>
+                            </button>
+                        </div>
+                    </t>
                 </div>
 
                 <!-- Subagents. A coordinator delegates; this is where the work

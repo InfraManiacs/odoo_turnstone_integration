@@ -139,6 +139,23 @@ export class TurnstoneChat extends RailMixin(Component) {
             // bug — a dark desktop painted a dark chat inside light Odoo.
             chatTheme: "light",
             themeBusy: false,
+            // Which act of a continuation is in flight, or null when none is.
+            // `{ sessionId, step }` — the step is the line of text and the id
+            // says which conversation it is about. Both belong in one field:
+            // the status is one line about one row, and an id that can drift
+            // from its text would draw "Restoring…" on a conversation nobody
+            // is restoring. Set by `sendContinuing()` the moment Send is
+            // pressed and cleared on every exit, so it can never outlive the
+            // request it describes.
+            continuing: null,
+            // What the last continuation on THIS conversation did, for the
+            // notice that says whether the agent was given the whole thread or
+            // a summary of it. `{ sessionId, path, condensed, reason, fromName }`
+            // — scoped to a row, because it is a fact about one conversation and
+            // must not follow the user into another. `fromName` is the name of
+            // the conversation the user was in when they pressed Send, recorded
+            // before a revive navigates away from it.
+            lastContinuation: null,
         });
 
         // Rendered markdown is cached per message id + body so a poll that
@@ -1080,31 +1097,58 @@ export class TurnstoneChat extends RailMixin(Component) {
      * a message on a path that has not been proven yet, and #5944 owns making
      * the two atomic and idempotent.
      *
-     * What it deliberately does NOT do: narrate the continuation. No status
-     * line, no "restoring…", no disclosure of whether the seed was condensed.
-     * Those are #5943's, and inventing a half of them here would give the user
-     * two different accounts of the same event.
+     * What it deliberately does NOT do: invent the ladder. Which path applies
+     * is the server's decision and comes back as `path`; the client does not
+     * guess, and it does not narrate tier by tier.
      *
-     * What it does do, because losing the typed message is never acceptable:
-     * a failure anywhere on this path — the RPC, the server's own refusal, or
-     * the honest `impossible` — goes through `failedSend()`, which is the send
-     * failure path that already shipped. It says the server's sentence and puts
-     * the text back in the box.
+     * What it DOES do, because #5943 is the narration:
+     * `state.continuing` holds the one-line status for exactly as long as the
+     * operation runs (`continuationStatus`), and `state.lastContinuation`
+     * records what the answer was so `continuationNotice` can say it once the
+     * message is in the thread. A condensed seed is named there rather than
+     * left for the reader to discover when the agent forgets something.
      */
     async sendContinuing(sessionId, body) {
         this.state.sending = true;
         this.state.draft = "";
         this.state.lastSend = null;
         this.state.lastQueueDrain = null;
+        this.state.lastContinuation = null;
+        // Named BEFORE anything navigates: on a revive the row this send started
+        // on stops being `state.session`, and it is exactly the row whose
+        // history the new conversation was built from. The notice has to name
+        // it AND be able to open it, or "the full history is elsewhere" is an
+        // instruction the reader cannot follow.
+        const from = this.state.session
+            ? { id: this.state.session.id, name: this.state.session.name }
+            : null;
+        // The wait is real — the ladder may do a fork, a full replay, or a
+        // briefing pass before a single token comes back — so it is shown,
+        // where the conversation is, for exactly as long as it lasts. Not a
+        // modal and not a spinner over the chat: `continuing` draws one line in
+        // the thread (`continuationStatus`), and the transcript above it stays
+        // readable for the whole wait.
+        //
+        // "Restoring" is the honest word for all three rungs: from the user's
+        // side, resume and revive are the same promise about the same
+        // conversation, and `design/resurrection-ux.md` §3.3 says the text
+        // must not change per tier — watching the ladder fall through would
+        // narrate machinery the reader cannot act on.
+        this.state.continuing = { sessionId, step: "restoring" };
         let res;
         try {
             res = await rpc("/turnstone/session/continue", { session_id: sessionId });
         } catch (error) {
-            // `failedSend` calls `fail()`, which clears `sending` — the same
-            // path an ordinary failed send takes.
+            // Every exit below clears the status line first: it describes a
+            // request that is over, and a line that outlived its request would
+            // claim work that is not happening. `failedSend` calls `fail()`,
+            // which clears `sending` — the same path an ordinary failed send
+            // takes.
+            this.state.continuing = null;
             return this.failedSend(sessionId, body, sendFailureMessage(error));
         }
         if (res.error) {
+            this.state.continuing = null;
             return this.failedSend(sessionId, body, res.error);
         }
         const continuation = res.continuation || {};
@@ -1144,17 +1188,68 @@ export class TurnstoneChat extends RailMixin(Component) {
             // session with what the server returned.
             this.state.session = res.session;
         }
+        // What this continuation actually did, kept for the notice that follows
+        // the message (`continuationNotice`). Recorded for every path INCLUDING
+        // `impossible`, because the impossible sentence is the same kind of
+        // fact: what happened when the user pressed Send, said once, next to
+        // the message they typed.
+        this.state.lastContinuation = {
+            sessionId: landedId,
+            path: continuation.path || "impossible",
+            condensed: !!continuation.condensed,
+            reason: continuation.reason || "",
+            from,
+        };
         if (continuation.path === "impossible") {
             // Turnstone does not have the workstream and Odoo has no archive to
-            // rebuild it from. Nothing was changed, and the reason is the
-            // server's own sentence. #5943 owns the designed explanation for
-            // this state; the text still comes back rather than being eaten.
+            // rebuild it from. Nothing was changed — `path` is what says so,
+            // and the row the server named is this one — and the reason is the
+            // server's own sentence (`continue_conversation()` composes one
+            // per cause, each ending "start a new conversation instead").
+            //
+            // The typed text comes back through `failedSend`, the shipped
+            // failed-send path, and that is not negotiable: a conversation
+            // that cannot be continued is the exact moment losing the message
+            // would be worst, because the user has to retype it somewhere
+            // else. The one change from #5942's placeholder is the sentence: it
+            // is now the designed plain explanation ("it can no longer be
+            // continued", in the reader's words) rather than a server
+            // exception, with the server's specific cause after it.
+            //
+            // It is said twice on purpose, and the second time is the one that
+            // survives: `failedSend` toasts (immediate, and it says where the
+            // text went), and `continuationNotice` keeps the same sentence in
+            // the thread above the composer for as long as the restored draft
+            // is sitting there. A toast alone would leave a person with a
+            // message in the box and no explanation of why it never left.
+            this.state.continuing = null;
             return this.failedSend(
                 landedId,
                 body,
-                continuation.reason || _t("This conversation cannot be continued.")
+                _t("This conversation can no longer be continued. %(reason)s", {
+                    reason:
+                        continuation.reason ||
+                        _t("Turnstone has no workstream for it, and Odoo has no saved transcript to rebuild it from."),
+                })
             );
         }
+        // Still moving, in two different ways, and the line follows whichever
+        // one the user is actually watching:
+        //
+        // * a RESUME stays on the row they are already reading, whose history
+        //   is in front of them, so the continuation really is over — the send
+        //   that follows is an ordinary send and `state.sending` is its spinner.
+        // * a REVIVE puts them on a BRAND-NEW, still-empty row while the first
+        //   message travels to it, so the line stays up: without it the screen
+        //   is an empty thread and no explanation, which is exactly the
+        //   "conversation came back empty" reading the whole design forbids.
+        //   On a condensed seed it says so — that is the one moment the user is
+        //   looking at a session built from a summary, and §3.3–3.4 want that
+        //   said there rather than discovered later when the agent forgets
+        //   something.
+        this.state.continuing = landedId === sessionId
+            ? null
+            : { sessionId: landedId, step: continuation.condensed ? "condensing" : "restoring" };
         this.maybePoll();
         return this.deliver(landedId, body);
     }
@@ -1188,6 +1283,10 @@ export class TurnstoneChat extends RailMixin(Component) {
             // Also reached when the RPC threw, so a failed send cannot leave the
             // composer stuck in its sending state.
             this.state.sending = false;
+            // And the continuation's status line ends with the operation it
+            // describes — never left behind to claim work that is over. Null on
+            // the live path, where nothing set it.
+            this.state.continuing = null;
         }
         if (res.error) {
             // Give the text back rather than losing it.
@@ -1952,6 +2051,155 @@ export class TurnstoneChat extends RailMixin(Component) {
     get threadMessages() {
         const archived = this.archivedTranscript;
         return archived ? archived.messages : (this.state.session?.messages ?? []);
+    }
+
+    /**
+     * What the continuation is doing right now, or null when it is not running.
+     *
+     * Criterion 2 of #5943: while the ladder runs, the user sees it — one line,
+     * in the thread, where the conversation is. `design/resurrection-ux.md` §3.2
+     * is explicit that this is the one honest wait in the flow (a resume may
+     * fork, a revive replays or briefs), and equally explicit that it must not
+     * be a modal, a toast, or a spinner over the whole chat: the transcript
+     * above stays readable throughout, which is the property that makes
+     * reopening a three-week-old conversation feel like opening a chat rather
+     * than waiting for a restore.
+     *
+     * Two states, both from `state.continuing` (set by `sendContinuing`):
+     *
+     * * `restoring` — the request is in flight. Covers every rung, because the
+     *   ladder's tiers are the server's business and §3.3 says the text must
+     *   not change per tier; naming a rung here would narrate machinery the
+     *   reader cannot act on and would leak a decision that has not been made
+     *   yet when the request goes out.
+     * * `condensing` — the answer came back and it was condensed, and the
+     *   first message is still being delivered to the new session. This is
+     *   the only moment "condensing" is TRUE rather than a guess: `condensed`
+     *   is the server's own field, read from the stored `revive_tier`
+     *   (`CONDENSED_TIERS`), so the line can never claim a summary that did not
+     *   happen.
+     *
+     * Never drawn as an error and never with a colour of its own: this is a
+     * sentence about time passing, not a fault.
+     */
+    get continuationStatus() {
+        const continuing = this.state.continuing;
+        if (!continuing) {
+            return null;
+        }
+        // A wait belongs to the conversation that asked for it. The request can
+        // outlive a navigation (the sidebar stays usable while a send is in
+        // flight), and a "Restoring…" left on screen under a DIFFERENT thread
+        // would describe work that is not happening here.
+        if (!this.state.session || continuing.sessionId !== this.state.session.id) {
+            return null;
+        }
+        return {
+            restoring: _t("Restoring this conversation…"),
+            condensing: _t("Condensing a long conversation…"),
+        }[continuing.step] || null;
+    }
+
+    /**
+     * What the last continuation did to the conversation now open, or null.
+     *
+     * Criterion 3 of #5943, and the half `design/resurrection-ux.md` warns
+     * about hardest: **a summary must never look like a full transcript.** The
+     * archived history is what is on screen (Odoo's copy, rendered before any
+     * Turnstone call — §1, criterion 4), and the agent that answers the new
+     * message may have been given only a briefing of it (§3.4, tier 3/4). Say
+     * which one, next to the message, once: the reader is then told that the
+     * agent may not remember something, and that the truth is still above them
+     * to scroll.
+     *
+     * Three outcomes, three sentences, and an honest fourth for nothing:
+     *
+     * * `resumed` — Turnstone still had the workstream. Nothing was
+     *   compressed and nothing needs saying, so this returns null: a notice on
+     *   every continuation would be noise on the happy path.
+     * * `revived`, not condensed — the whole transcript was replayed. Worth
+     *   one line, because the conversation the user is in is a NEW row built
+     *   from the old one (`§4`), and knowing that explains the fresh thread.
+     * * `revived`, condensed — the sentence this whole state exists for.
+     * * `impossible` — the explanation stays in the thread for as long as the
+     *   restored draft is in the composer, rather than only in a toast that
+     *   has already faded by the time the user reads the box.
+     *
+     * Scoped to `sessionId`: a fact about one row must not follow the user into
+     * another conversation. `path` is `revived` on the NEW row for a revive, and
+     * that is the row `sendContinuing` navigates to, so the scope is the row the
+     * notice describes rather than the one the send started on.
+     */
+    get continuationNotice() {
+        const last = this.state.lastContinuation;
+        if (!last || !this.state.session || last.sessionId !== this.state.session.id) {
+            return null;
+        }
+        if (last.path === "impossible") {
+            // The same sentence `failedSend` toasted, kept where the draft is.
+            return {
+                kind: "impossible",
+                text: _t("This conversation can no longer be continued. %(reason)s", {
+                    reason:
+                        last.reason ||
+                        _t("Turnstone has no workstream for it, and Odoo has no saved transcript to rebuild it from."),
+                }),
+            };
+        }
+        if (last.path !== "revived") {
+            // Resumed: Turnstone still had the workstream, the full transcript
+            // went back with the message, and there is nothing to disclose. The
+            // status line is gone because the work is done — a notice here would
+            // announce a non-event.
+            return null;
+        }
+        if (last.condensed) {
+            // The one the design insists on, and the reason it insists: the
+            // agent was re-briefed from a SUMMARY, so it may not answer "what
+            // did you tell me earlier" from the same words the user remembers.
+            // — and the codebase's own builder confirms what that summary is: a
+            // shape assembled without a model pass (`_seed_briefing`), not a
+            // narrative. So the notice names the loss rather than softening it.
+            //
+            // The second half is the half §3.4 requires: the full transcript
+            // is NOT gone. Where it is depends on the path, and the two are
+            // different — a resume never condenses (the chooser says so), so
+            // this is always a revive and the full history is on the OLD row,
+            // one click back in the rail, named here so the instruction is
+            // followable rather than vague. It is never this thread: the new
+            // session starts empty by construction (`_revive_closed` copies no
+            // messages), and pretending otherwise would be the summary
+            // masquerading as the transcript.
+            const where = last.from?.name
+                ? _t(
+                      "The full conversation is still saved in “%(name)s” — open it from the sidebar to read the whole transcript.",
+                      { name: last.from.name }
+                  )
+                : _t(
+                      "The full conversation is still saved — open it from the sidebar to read the whole transcript."
+                  );
+            return {
+                kind: "condensed",
+                text: `${_t(
+                    "Earlier conversation summarised. This new session was briefed from a summary of the conversation, not the whole of it — the agent may not remember every detail."
+                )} ${where}`,
+                openId: last.from?.id || null,
+                openLabel: last.from?.name || "",
+            };
+        }
+        return {
+            kind: "replayed",
+            text: last.from?.name
+                ? _t(
+                      "Continued from “%(name)s” — this is a new session, seeded with the full transcript of that one.",
+                      { name: last.from.name }
+                  )
+                : _t(
+                      "Continued from the archived conversation — this is a new session, seeded with the full transcript of that one."
+                  ),
+            openId: last.from?.id || null,
+            openLabel: last.from?.name || "",
+        };
     }
 
     /**
