@@ -58,6 +58,7 @@ it can append but must not retract (§3, §7).
 """
 
 import logging
+from math import ceil
 
 from odoo import _, api, fields, models
 from odoo.exceptions import UserError
@@ -72,11 +73,150 @@ _logger = logging.getLogger(__name__)
 ARCHIVE_BODY_CAP_PARAM = "turnstone.archive_body_cap"
 DEFAULT_BODY_CAP = 32 * 1024
 
+# -- characters per token, MEASURED, not assumed ----------------------------
+#
+# These are `decisions/002-rehydrate-strategy.md` §3's measured ratios
+# (`tiktoken`, `cl100k_base`, run over this repository's own artefacts). They
+# are module constants because a seed built from the archive is JUDGED against
+# them: "does this transcript fit in 40% of the window" is a token count, and a
+# rule of thumb ("chars / 4") under-counts a tool-heavy transcript by 70% —
+# which is exactly the transcript a rehydration has to carry.
+#
+# Every one is named, including the two this module never applies directly
+# (`spec JSON`, `python source`), so the table in the decision document and the
+# table here can be diffed line by line and a missing row is visible.
+CHARS_PER_TOKEN_SPEC_JSON = 4.83
+CHARS_PER_TOKEN_PYTHON = 4.51
+CHARS_PER_TOKEN_PROSE = 4.28
+CHARS_PER_TOKEN_CHAT = 4.03
+CHARS_PER_TOKEN_TOOL_JSON = 2.56
+CHARS_PER_TOKEN_LOG = 1.76
+
+#: What a CONVERSATION turn costs, in characters per token. 4.03 is the
+#: measured "chat turn pair" ratio and it is deliberately the lowest of the
+#: conversation-shaped ratios: an estimate that is too high refuses a replay
+#: that would have fitted (a little money), while one that is too low builds a
+#: seed that silently truncates (a lost conversation).
+SEED_CHARS_PER_TOKEN_CONVERSATION = CHARS_PER_TOKEN_CHAT
+
+#: What a TOOL result costs. 2.5 is §3's stated planning constant for tool
+#: output — "the honest worst case" — and it is used in preference to the
+#: measured 2.56 because the direction of the error is the safe one. §6 says
+#: T_seed is computed with 2.5 and never with a flat 4.0, and this is the
+#: constant that sentence names.
+SEED_CHARS_PER_TOKEN_TOOL = 2.5
+
+#: Log- and table-shaped tool output, which is worse still (§3). Applied by
+#: `_looks_like_log()`; it only ever makes the estimate larger.
+SEED_CHARS_PER_TOKEN_TOOL_LOG = CHARS_PER_TOKEN_LOG
+
+#: A label costs characters too, and a seed renders one per turn ("12. agent: ").
+#: Counted so a 500-turn transcript's estimate is not short by 500 labels.
+SEED_ROW_OVERHEAD_CHARS = 16
+
+#: How many lines of a tool result before it may be called log-shaped, and the
+#: share of its characters that may be letters before it is not prose. A log or
+#: a table is dense with digits, timestamps and punctuation; prose is mostly
+#: letters. Both numbers are heuristics and say so — the only thing they decide
+#: is whether a tool result is costed at 1.76 or 2.5 characters per token, and
+#: both of those are over-counts of the same measurement.
+LOG_SHAPE_MIN_LINES = 5
+LOG_SHAPE_MAX_LETTER_SHARE = 0.55
+
 #: The identity tiers, strongest first. Named here because the session's
 #: capability flag and the alignment predicate have to agree on the spelling.
 IDENTITY_EVENT_ID = "event_id"
 IDENTITY_FINGERPRINT = "fingerprint"
 IDENTITY_UNKNOWN = "unknown"
+
+
+def seed_part_tokens(parts):
+    """Tokens for a seed assembled from ((text, role), …) parts, rounded up.
+
+    A seed is NOT one kind of content: its preamble is prose (4.03), its briefing
+    is prose, and the transcript it carries is mostly tool results (2.5) and log
+    lines (1.76). Costing the finished string at one ratio would re-introduce the
+    exact error §3 measures — "tokens ≈ chars/4 under-counts a tool-heavy
+    transcript by 70%" — because the ratio that applies to most of the
+    CHARACTERS in the seed is the tool one, not the prose one. So the parts keep
+    their own roles until they are measured, and only then are they joined.
+    """
+    return sum(seed_text_tokens(text, role) for text, role in parts)
+
+
+def seed_parts_text(parts, separator="\n\n"):
+    """The parts as the single string Turnstone will actually be given."""
+    return separator.join(text for text, _role in parts if text)
+
+
+def looks_like_log(body):
+    """Whether a body is log/table-shaped rather than prose (see the constants).
+
+    Deliberately a module function and not a model method: it is a property of
+    a string, it has no environment, and the estimator that uses it runs once
+    per archived turn of every session being revived.
+    """
+    text = body or ""
+    if not text:
+        return False
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) < LOG_SHAPE_MIN_LINES:
+        return False
+    letters = sum(1 for char in text if char.isalpha())
+    return (letters / len(text)) < LOG_SHAPE_MAX_LETTER_SHARE
+
+
+def seed_chars_per_token(role, body):
+    """The measured ratio for one turn, chosen by what the turn IS.
+
+    Three cases, and the split is the whole point of §3: a tool result is 2.5
+    characters per token (1.76 when it is log- or table-shaped), everything a
+    person or the agent WROTE is 4.03. A single divisor for the transcript —
+    the 4.0 rule of thumb — under-counts tool-heavy conversations by 70%, and
+    a rehydration is exactly a tool-heavy conversation.
+    """
+    if role == "tool":
+        return (SEED_CHARS_PER_TOKEN_TOOL_LOG if looks_like_log(body)
+                else SEED_CHARS_PER_TOKEN_TOOL)
+    return SEED_CHARS_PER_TOKEN_CONVERSATION
+
+
+def seed_text_tokens(text, role="user"):
+    """Tokens for a piece of seed text, rounded UP.
+
+    ``ceil`` per call rather than a sum then one division: rounding down once
+    per turn in a 500-turn transcript is a real under-count, and the error here
+    must point at "too big". A budget that is slightly conservative refuses a
+    replay that might have fitted (a little money); one that is slightly
+    optimistic builds a seed that silently truncates (a lost conversation).
+    """
+    return ceil((len(text or "") + SEED_ROW_OVERHEAD_CHARS)
+                / seed_chars_per_token(role, text))
+
+
+def seed_clip(text, max_tokens, role="user"):
+    """``text`` cut to at most ``max_tokens``, saying that it was cut.
+
+    The marker is not decoration: a seed that silently stops mid-sentence is
+    indistinguishable from a user who trailed off, which is the exact failure
+    `decisions/002` §6 engineers out of the replay tier. A VISIBLE cut is a
+    different thing from a silent one, and only the visible kind is allowed to
+    reach an agent.
+    """
+    text = text or ""
+    if seed_text_tokens(text, role) <= max_tokens:
+        return text
+    marker = "\n…[cut here: this quote was longer than the room left for it]"
+    budget = max_tokens - seed_text_tokens(marker, role)
+    if budget <= 0:
+        return ""
+    # Characters, from the inverse of the same ratio, then trimmed once more by
+    # the real measurement so the ceiling holds whatever the ratio was.
+    limit = max(0, int(budget * seed_chars_per_token(role, text)))
+    clipped = text[:limit]
+    while clipped and seed_text_tokens(clipped + marker, role) > max_tokens:
+        clipped = clipped[:-max(1, len(clipped) // 20)]
+    return (clipped + marker) if clipped else ""
 
 
 class TurnstoneTurn(models.Model):
@@ -467,6 +607,106 @@ class TurnstoneTurn(models.Model):
         except (TypeError, ValueError):
             return DEFAULT_BODY_CAP
         return cap if cap > 0 else DEFAULT_BODY_CAP
+
+    # -- the reader (OTI-5940) ---------------------------------------------
+    #
+    # `_archive_payload()` on the session renders these rows to a person. What
+    # follows is the OTHER reader: the one that turns them back into an
+    # instruction for a fresh agent, because Turnstone has forgotten the
+    # conversation and the only way to give it back is ONE seed string
+    # (`decisions/002-rehydrate-strategy.md` §1).
+    #
+    # Everything here is READ-ONLY. `turnstone.turn` refuses `write()` and
+    # `unlink()` for everyone (module docstring), and nothing below goes near
+    # either: a revive is a new conversation built from this record, never an
+    # edit to it.
+
+    @api.model
+    def _read_transcript(self, session):
+        """This session's live archived turns, oldest first, for a seed.
+
+        THREE choices, each of which is the difference between a seed and a
+        plausible-looking one:
+
+        * **live rows only** (`superseded_at = False`). The view's semantics
+          applied to the archive: a turn a rewind or a retry took back is
+          history, not the conversation, and replaying it would tell the new
+          agent that something was said which the conversation had already
+          withdrawn.
+        * **`observed_seq` order**, not `id` and not the remote timestamp. The
+          ordinal is the archive's contract (§2); a remote timestamp is
+          supplied by the server and may be absent or wrong.
+        * **`sudo()`**, because no group has read access to this table through
+          the ORM except managers — and the caller that needs it holds
+          `_check_owner()` on the session but may be an ordinary user. Access is
+          decided on the SESSION, once, by the caller; this read inherits it.
+
+        Returns a list of ``{seq, role, body, tool_names, truncated}`` dicts —
+        plain values, so a caller cannot accidentally write through a record.
+        """
+        session.ensure_one()
+        recs = self.sudo().search(
+            [("session_id", "=", session.id), ("superseded_at", "=", False)],
+            order="observed_seq asc",
+        )
+        return [{
+            "seq": rec.observed_seq,
+            "role": rec.role,
+            "body": rec.body or "",
+            "tool_names": rec.tool_names or "",
+            "truncated": bool(rec.body_truncated),
+        } for rec in recs]
+
+    @api.model
+    def _seed_tokens(self, turns):
+        """Estimate what these turns cost, in tokens, at the MEASURED ratios.
+
+        Per turn and not per transcript, because the ratios differ by the kind
+        of content: a tool result is 2.5 characters per token and a log line
+        1.76, against 4.03 for something a person or the agent wrote. One flat
+        divisor for the whole transcript therefore gets the WORST rows wrong by
+        70% in the dangerous direction (§3) — and the worst rows are exactly what
+        a tool-using conversation is mostly made of.
+
+        `seed_text_tokens` owns the arithmetic (rounded up, one call per turn).
+        """
+        return sum(
+            seed_text_tokens(
+                (turn.get("body") or "") + (turn.get("tool_names") or ""),
+                turn.get("role") or "user",
+            )
+            for turn in turns
+        )
+
+    @api.model
+    def _seed_tail(self, turns, budget):
+        """The last turns that fit in ``budget`` tokens, verbatim, in order.
+
+        The verbatim tail is the half of tier 3 that a briefing cannot replace: a
+        summary rounds the live threads off, and the last few turns are where
+        they are (§6). It is therefore taken from the END and stops at the first
+        turn that would not fit — it never skips a turn to squeeze in a later
+        one, because a tail with a hole in it reads as a conversation that
+        jumped, which is worse than a shorter tail.
+
+        Returns ``(turns, tokens)``. A single turn larger than the whole budget
+        yields nothing rather than half a turn: half a tool result is not a
+        smaller tool result, it is a wrong one.
+        """
+        kept = []
+        used = 0
+        for turn in reversed(turns):
+            cost = self._seed_tokens([turn])
+            if used + cost > budget:
+                break
+            kept.append(turn)
+            used += cost
+        kept.reverse()
+        # Recomputing over the kept list keeps the returned number the same
+        # function of the same rows as `_seed_tokens` — a running total that
+        # disagreed with a fresh measurement would make a seed's own record of
+        # its size untrustworthy.
+        return kept, (self._seed_tokens(kept) if kept else 0)
 
     def _supersede_after(self, session, after_seq, reason):
         """Say that the view no longer shows these turns. Never deletes.
