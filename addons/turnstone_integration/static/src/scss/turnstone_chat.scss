@@ -2797,3 +2797,80 @@
         }
     }
 }
+
+// ============================================================================
+//  The stop-failure notice — raised clear of the controls it asks you to use
+//  (OTI-5960)
+//
+//  WHAT WAS WRONG. `failedStop` raises a sticky notice through Odoo's
+//  notification service, and Odoo anchors that toast in the top-right corner of
+//  the web client:
+//
+//      .o_notification_manager {
+//          position: fixed;
+//          inset: ($o-navbar-height * 1.15) 1rem auto 1rem;  // 52.9px from the top
+//          z-index: 1055;
+//          @include media-breakpoint-up(sm) { left: auto; width: 400px; }
+//      }
+//
+//  The chat header's action row is the conversation pane's top-right corner —
+//  the same corner. At 1440 that put the toast over `Stop`: the button's centre
+//  (x 1326, y 77) sat inside the toast's 1024..1424 x 53..113 rectangle, so
+//  `elementFromPoint` returned the toast and a click on the header retry the
+//  notice had just asked for never reached the button. At 390 it is worse, not
+//  better — below `sm` the manager keeps `width: auto`, so the toast spans the
+//  viewport and covers the whole header strip, Stop included.
+//
+//  It is a PLACEMENT problem, not a stacking one. Out-stacking 1055 would mean
+//  drawing chat controls above an alert, which is a worse bug than this one;
+//  and `pointer-events: none` would leave an opaque slab over the header with a
+//  dead Close button inside it. So the notice keeps its appearance, its Close,
+//  its stickiness, its sentence and its HTTP status, and only its anchor moves.
+//
+//  WHY THE VIEWPORT MIDLINE. The two things it must never cover sit against
+//  opposite edges: the header at the top, the composer (with the second Stop)
+//  at the bottom. Both are content that the chat lays out against the pane's
+//  own edges, while this manager is fixed to the viewport — so any `top` chosen
+//  to clear the header is a guess at the header's height, and the header's
+//  height is not constant: the conversation name wraps to two lines below 760px
+//  (the phone block clamps it there), a subagent's `o_ts_back` row adds a line
+//  at any width, and the meta line is hidden on a phone. The midline
+//  needs none of that: it is halfway between two edges the notice clears
+//  whichever way the header grows. Nothing here depends on the active palette
+//  either, so both themes are the same rule.
+//
+//  WHY THE HORIZONTAL ANCHOR IS UNTOUCHED. Odoo's right alignment, its 400px
+//  width from `sm` up and its full width below are inherited, so this notice
+//  stays the same notice in the same corner and no breakpoint is restated here
+//  where it could drift from Odoo's.
+//
+//  WHY ON THE MANAGER, SCOPED BY `:has()`. Odoo's toast element carries
+//  Bootstrap's `position-relative` utility, which ships `!important`
+//  (`$enable-important-utilities: true`), so a `position: fixed` on the toast
+//  itself would lose to it. The anchor therefore has to be set where Odoo keeps
+//  it: on the manager. `:has(.o_ts_stop_failure)` is what keeps this scoped to
+//  the situation it is about: the corner only moves while OUR toast is on
+//  screen, so a notification raised anywhere else in the product — with no
+//  stop-failure beside it, which is every other one this module and Odoo
+//  raise — lands exactly where Odoo put it. `:has()` is already used by Odoo
+//  19's own stylesheets (see `core/bottom_sheet/bottom_sheet.scss`). The extra
+//  class also wins the cascade on specificity, 0,2,0 against Odoo's 0,1,0, so
+//  our side needs no `!important`.
+//
+//  THE INVARIANT THIS RESTS ON. One notice, centred, has hundreds of pixels of
+//  clearance above and below at every width from 390 to 1440 and every theme.
+//  It stays true because `failedStop` closes the notice it raised before it
+//  raises the next one: this notice is the only sticky toast the module
+//  produces, and a stack of them would eventually meet the header from below.
+//  Keep that bound if this toast's placement ever changes.
+// ============================================================================
+
+.o_notification_manager:has(.o_ts_stop_failure) {
+    // The midline, with the box CENTRED on it rather than hung beneath it: the
+    // translate is what turns "top edge at 50%" into "middle at 50%", so the
+    // notice grows both ways from the midline instead of growing down towards
+    // the composer's Stop.
+    top: 50%;
+    bottom: auto;
+    transform: translateY(-50%);
+}
