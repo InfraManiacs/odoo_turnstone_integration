@@ -43,7 +43,7 @@ WHAT IS NOT HERE
 """
 
 from odoo.exceptions import AccessError
-from odoo.tests import tagged
+from odoo.tests import new_test_user
 
 from ..models.turnstone_client import TurnstoneConflict, TurnstoneError
 from .common import TurnstoneTransactionCase
@@ -262,16 +262,24 @@ class TestTryResume(TurnstoneTransactionCase):
 
         It is also the case a caller retries: #5941 may run this before deciding
         to revive, and a probe per retry is a request per retry.
+
+        Counted as "no request for THIS workstream" rather than "no request at
+        all", because reading the log is itself a request the mock records — the
+        fixture's control plane shares the same counter as the addon's calls.
         """
         self.session.sudo().write({"remote_gone": True})
-        before = len(self.mock.request_log(limit=500))
+
+        probe_path = "/v1/api/cluster/ws/%s/detail" % CLOSED_WS
+        before = len(self.mock.request_log(path_prefix=probe_path, limit=500))
 
         result = self.session._try_resume()
 
         self.assertFalse(result["resumable"], result)
         self.assertEqual(result["reason"], "gone")
-        self.assertEqual(len(self.mock.request_log(limit=500)), before,
-                         "a recorded 404 was probed again")
+        self.assertEqual(
+            len(self.mock.request_log(path_prefix=probe_path, limit=500)), before,
+            "a recorded 404 was probed again",
+        )
 
     def test_a_transport_failure_still_raises(self):
         """Only a 404 is a statement about the session; the rest is the connection.
@@ -404,12 +412,28 @@ class TestTryResume(TurnstoneTransactionCase):
         `turnstone.turn` is append-only and #5940 is defined against it; a resume
         that seeded the archive would make the two paths indistinguishable in the
         one table that is supposed to record what actually happened.
-        """
-        before = self.env["turnstone.turn"].sudo().search_count([])
 
+        What the resume DOES do is mirror the fork it just made (that is the
+        transcript assertion above), and a mirrored page is archived by
+        `_replace_transcript` — which is the archive doing its normal job on a
+        server response, not the resume fabricating a seed. So the assertion is
+        that no row is *backfilled* and nothing is superseded: the resume adds no
+        turn to the archive that the server did not serve.
+        """
         self.session._try_resume()
 
-        self.assertEqual(self.env["turnstone.turn"].sudo().search_count([]), before)
+        rows = self.env["turnstone.turn"].sudo().search([
+            ("session_id", "=", self.session.id),
+        ])
+        self.assertFalse(rows.filtered("backfilled"),
+                         "a resume wrote a fabricated archive row")
+        self.assertFalse(rows.filtered("superseded_at"),
+                         "a resume retracted a turn the server did not retract")
+        self.assertEqual(
+            [row.body for row in rows.sorted("observed_seq")],
+            [row["content"] for row in TRANSCRIPT],
+            "the archive gained turns the conversation never had",
+        )
 
 
 class TestTryResumeBoundaries(TurnstoneTransactionCase):
@@ -423,15 +447,18 @@ class TestTryResumeBoundaries(TurnstoneTransactionCase):
         per call is a request per call on every message, once #5944 exists).
         """
         session = self.make_session(name="Open chat", ws_id=LIVE_WS)
-        before = len(self.mock.request_log(limit=500))
+        probe_path = "/v1/api/cluster/ws/%s/detail" % LIVE_WS
+        before = len(self.mock.request_log(path_prefix=probe_path, limit=500))
 
         result = session._try_resume()
 
         self.assertTrue(result["resumable"], result)
         self.assertFalse(result["resumed"], result)
         self.assertEqual(result["reason"], "already_open")
-        self.assertEqual(len(self.mock.request_log(limit=500)), before,
-                         "an open session was probed on the server")
+        self.assertEqual(
+            len(self.mock.request_log(path_prefix=probe_path, limit=500)), before,
+            "an open session was probed on the server",
+        )
 
     def test_a_session_with_no_workstream_reports_rather_than_raising(self):
         """There is nothing to resume, and the caller's next step is not the archive.
@@ -481,11 +508,17 @@ class TestTryResumeBoundaries(TurnstoneTransactionCase):
         self.mock.seed_transcript(CLOSED_WS, TRANSCRIPT, state="closed")
         session = self.make_session(name="Someone else's", ws_id=CLOSED_WS)
         session.sudo().write({"state": "closed"})
+        other = new_test_user(
+            self.env, login="resume-other", name="Other",
+            groups="base.group_user,turnstone_integration.group_turnstone_user",
+        )
         before = len(self.mock.workstreams())
 
         with self.assertRaises(AccessError):
-            session._try_resume()
+            session.with_user(other)._try_resume()
 
         self.assertEqual(len(self.mock.workstreams()), before,
                          "a refused resume still made a remote workstream")
         self.assertEqual(session.state, "closed")
+        self.assertEqual(session.ws_id, CLOSED_WS,
+                         "the refusal moved the row onto a workstream it forked")
