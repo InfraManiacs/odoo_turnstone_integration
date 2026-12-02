@@ -185,6 +185,15 @@ async function openByName(page, name) {
     // The composer belongs to whatever is now open; a stale note from the last
     // conversation would be the very confusion this ticket is about.
     await page.waitForSelector(CLS.composer, { timeout: NAV_TIMEOUT });
+    // The sync that fills the transcript is one RPC behind the header. A
+    // screenshot taken before it lands shows an empty thread with a "Loading"
+    // toast in the corner — true of the page at that instant, and useless as
+    // evidence — so every later assertion and every screenshot waits for a
+    // rendered turn.
+    await page
+        .waitForFunction(() => document.querySelectorAll(".o_ts_turn").length > 0, null,
+            { timeout: NAV_TIMEOUT })
+        .catch(() => null);
 }
 
 /** A send button that is actually clickable: `state.sending` disables it. */
@@ -208,7 +217,30 @@ async function text(page, selector) {
     return (await page.locator(selector).first().innerText()).trim();
 }
 
+/**
+ * Screenshot, once the page has stopped talking to the server.
+ *
+ * Odoo paints its own "Loading" badge in the corner during any pending RPC, and
+ * it is squarely in frame. A screenshot with it up is a true picture of that
+ * instant and useless as evidence — a reviewer cannot tell a slow request from a
+ * page that never settled. So the badge is waited out first.
+ */
 async function shot(page, name) {
+    await page
+        .waitForFunction(
+            () => {
+                const badge = [...document.querySelectorAll("*")].find(
+                    (el) =>
+                        el.children.length === 0 &&
+                        /^Loading/i.test((el.textContent || "").trim()) &&
+                        el.getBoundingClientRect().width > 0
+                );
+                return !badge;
+            },
+            null,
+            { timeout: 10_000 }
+        )
+        .catch(() => null);
     const file = path.join(OUT, `${name}.png`);
     await page.screenshot({ path: file, fullPage: false });
     return file;
