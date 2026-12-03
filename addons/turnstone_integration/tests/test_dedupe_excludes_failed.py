@@ -284,8 +284,18 @@ class TestDedupeExcludesFailed(TurnstoneTransactionCase):
                          "the one state list, unchanged: failed is absent")
         partner = self.env["res.partner"].create({"name": "Window Co"})
         token = "res.partner,%s" % partner.id
-        rule = self._rule(dedupe_window_minutes=60, run_as="triggering_user",
-                          run_as_user_id=False)
+        # A record rule, not `manual`: the launch renders the prompt against the
+        # trigger record, so the rule has to watch the model it is given. The
+        # partner is created before the rule exists, so the record adapter has
+        # no rule to fire for its create and these are the only runs here.
+        rule = self._rule(
+            trigger_type="record_create",
+            target_model_id=self.env["ir.model"]._get("res.partner").id,
+            prompt_template="Look at the record.",
+            dedupe_window_minutes=60,
+            run_as="triggering_user",
+            run_as_user_id=False,
+        )
         first = self._launch("event:window-a", rule, record=partner)
         self.assertEqual(first.state, "failed")
         self.assertEqual(first.dedupe_token, token)
@@ -301,9 +311,11 @@ class TestDedupeExcludesFailed(TurnstoneTransactionCase):
         rule.write({"run_as": "fixed_user", "run_as_user_id": self.env.user.id})
         second = self._launch("event:window-b", rule, record=partner)
 
-        self.assertEqual(second.state, "done", second.error,
-                         "a failed run must not be read as 'already handled "
-                         "inside the window'")
+        self.assertEqual(
+            second.state, "done",
+            "a failed run must not be read as 'already handled inside the "
+            "window'; run.error was %r" % (second.error,),
+        )
 
     # -- criterion 2: queued / running / done are still duplicates ----------
 
@@ -346,7 +358,7 @@ class TestDedupeExcludesFailed(TurnstoneTransactionCase):
         rule = self._rule()
         run = self._launch("event:done", rule)
         self.assertEqual(run.state, "done", run.error)
-        creates_after_first = len(self._creates())
+        creates_after_first = self._creates()
         self.assertEqual(len(creates_after_first), 1)
 
         existing, created = self.env[RUN].sudo()._open_for_event(
