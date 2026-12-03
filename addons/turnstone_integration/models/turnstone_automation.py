@@ -950,6 +950,28 @@ class TurnstoneAutomation(models.Model):
             "domain": [("automation_id", "=", self.id)],
         }
 
+    def action_view_approvals(self):
+        """Open this rule's pending approvals, as a list scoped to the rule.
+
+        The table lives on `turnstone.approval`, whose rows are derived from the
+        sessions of this rule's runs (OTI-5977). It is opened from here rather
+        than embedded as a tab because a pending approval has no stored row to
+        embed: it is computed from the session payload, and an x2many needs a
+        relation in the database. The filter is resolved server-side from this
+        record, so a caller cannot widen it.
+
+        Empty is the healthy answer and the action's own help says so.
+        """
+        self.ensure_one()
+        return {
+            "type": "ir.actions.act_window",
+            "name": _("Pending Approvals"),
+            "res_model": "turnstone.approval",
+            "view_mode": "list,form",
+            "domain": [("automation_id", "=", self.id)],
+            "help": self.env["turnstone.approval"]._empty_state(),
+        }
+
     def _note_run(self, when=None):
         """Count one run and stamp its time. Called by the launch service.
 
