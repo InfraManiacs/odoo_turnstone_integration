@@ -23,11 +23,14 @@ another event, and the unique constraint would mean nothing.
 
 **State moves along a graph, through methods.** `queued → running → done |
 failed`, plus `queued → skipped` for the decisions taken before anything is
-attempted, and `failed → running` for a retry. `write()` refuses any other move
-and the `_mark_*` methods are the only places that move a run in normal code, so
-"how did this get to done without ever starting" is not a question anyone has to
-ask. `done` and `skipped` are terminal: a new event is a new run, not a reopened
-old one — otherwise the history stops being a history.
+attempted, and `failed → running` for a retry. A *person* may also put a failed
+run back in the queue (`failed → queued`, `action_retry()`, OTI-5988), because
+the drain skips a run once `attempt_count >= MAX_DRAIN_ATTEMPTS` and the only
+thing that clears that ceiling is a person deciding the reason is gone. `write()`
+refuses any other move and the `_mark_*` methods are the only places that move a
+run in normal code, so "how did this get to done without ever starting" is not a
+question anyone has to ask. `done` and `skipped` are terminal: a new event is a
+new run, not a reopened old one — otherwise the history stops being a history.
 
 **The prompt is not kept unless someone asked for it.** A rendered prompt is
 built from business records: a customer's name, an address, the body of a
@@ -74,10 +77,18 @@ _logger = logging.getLogger(__name__)
 # The state graph. `done` and `skipped` are terminal by having no successors: a
 # later event is a new run with its own key, never a reopened row — a history
 # that can be rewritten is not a history.
+#
+# `failed → queued` is a PERSON's retry (`action_retry()`, OTI-5988), and it is a
+# different move from the automatic one: the launch service retries in place
+# (`failed → running`) because it has the event and its record in hand, while a
+# person only has the row — so their retry goes back to the queue, and the drain
+# (which owns every `queued` run) makes the next attempt. Nothing leaps straight
+# to `running` on a click: that would be a launch with no transaction, no
+# permission check and no prompt.
 ALLOWED_TRANSITIONS = {
     "queued": ("running", "failed", "skipped"),
     "running": ("done", "failed"),
-    "failed": ("running",),
+    "failed": ("queued", "running"),
     "done": (),
     "skipped": (),
 }
@@ -426,6 +437,117 @@ class TurnstoneAutomationRun(models.Model):
             error=self._clean_text(reason, secrets) if reason else False,
             finished_at=fields.Datetime.now(),
         )
+
+    # -- a person's retry (OTI-5988) ----------------------------------------
+
+    def action_retry(self):
+        """Put this failed run back in the queue, for the drain to try again.
+
+        A failed run used to be a dead end: it sits there with its reason, and
+        `_drain_queue()` deliberately skips it once `attempt_count >=
+        MAX_DRAIN_ATTEMPTS` ("trying it again is not going to help"). That is
+        right for the cron and wrong for a person who has just fixed the thing
+        the error named — a missing Automation User, a template that would not
+        render, a server that was down. This is their way to say "try it now".
+
+        **The lock is `_lock_for_retry()`, not a second one.** It is the one
+        place where the unique constraint cannot help — the row already exists,
+        so two callers retrying one run would both find it `failed` and both
+        move it — and it takes `SELECT … FOR UPDATE` and re-reads the state from
+        the database. A second lock would be a second place to get that wrong.
+
+        **It returns the run to `queued`, and never to `running`.** A retry is
+        a person's click: there is no transaction holding a permission check, no
+        rendered prompt and no HTTP client here, and jumping to `running` would
+        claim an attempt that nothing made. `queued` is the state the drain owns
+        (`_drain_queue()` searches exactly it), so the next tick makes the real
+        attempt through `_attempt_launch()` — the one implementation of "what a
+        launch does". Nothing calls this automatically: an automatic retry is
+        the drain's job and already has its own bound (`MAX_DRAIN_ATTEMPTS`).
+
+        **`attempt_count` goes to 0 even when it already is 0.** A run refused
+        before anything was tried (a `run_as` of "whoever triggered it" on an
+        unattended trigger) is `failed` with a count of 0, and 0 is also what a
+        person's retry resets it to: the retry is a fresh start for the drain's
+        ceiling, and a conditional reset would be a rule with no reader.
+
+        **`finished_at` is cleared and `error` is kept.** The run is not
+        finished any more, so the stamp would be a lie; but the old error is
+        precisely why somebody is retrying, and it is the only record of that
+        attempt. `_mark_failed()` restamps it when this attempt ends.
+
+        **Only `failed` may be retried**, and the order of the checks matters:
+
+        * **Flush first.** Both existence checks below read the table with raw
+          SQL, and raw SQL does not see this transaction's pending writes — a
+          failure recorded in this same transaction would look like a run that
+          is not there (`_poll_candidates()` flushes for the same reason).
+        * **Permission next, in the CALLER's environment.** `_lock_for_retry()`
+          browses as superuser because the drain and the launch service both
+          need it to, so without the explicit `check_access("write")` an
+          ordinary Turnstone User — read-only on runs — could retry one over
+          RPC, and a retry sends a prompt to an agent, which is a write.
+        * **Existence before the lock.** `automation_id` cascades, so a screen
+          left open over a deleted rule holds a run the database no longer has;
+          that click gets a sentence rather than a `MissingError`.
+        * **State before the lock, and again after it.** Before, so a person
+          pressing Retry on the wrong row is told which state it is in; after,
+          because the loser of a real race must name what it now is rather than
+          repeat what this transaction remembered.
+        """
+        self.ensure_one()
+        self.flush_recordset()
+        self.check_access("write")
+        labels = dict(self._fields["state"]._description_selection(self.env))
+        if not self.exists() or not self.automation_id.exists():
+            raise UserError(_(
+                "This run cannot be retried: the automation it belongs to no "
+                "longer exists, and a run is only meaningful against the rule "
+                "that produced it. Configure the automation again and let a new "
+                "event fire it.",
+            ))
+        if self.state != "failed":
+            raise UserError(_(
+                "Run %(run)s is %(state)s, and only a failed run can be retried. "
+                "A queued or running run is already on its way to an agent; a "
+                "done or skipped one is final, and a later event is a new run.",
+            ) % {
+                "run": self.display_name,
+                "state": labels.get(self.state, self.state),
+            })
+
+        run = self._lock_for_retry(self)
+        if not run:
+            # Either the row is gone (deleted between the browse and the lock)
+            # or it is no longer `failed`: the loser of a concurrent retry, or a
+            # caller who pressed the button on a stale screen. Re-read the state
+            # rather than repeat what this transaction remembers, so the message
+            # names the state the run is actually in.
+            self.invalidate_recordset(["state"])
+            if not self.exists():
+                raise UserError(_(
+                    "This run no longer exists — its automation was deleted, and "
+                    "its runs went with it.",
+                ))
+            raise UserError(_(
+                "Run %(run)s is already %(state)s: somebody else retried it "
+                "while this screen was open. Reload and check it before trying "
+                "again.",
+            ) % {
+                "run": self.display_name,
+                "state": labels.get(self.state, self.state),
+            })
+
+        run.write({
+            "state": "queued",
+            "attempt_count": 0,
+            "finished_at": False,
+        })
+        _logger.info(
+            "Automation run %s was put back in the queue by %s for another attempt.",
+            run.id, self.env.user.login,
+        )
+        return True
 
     # -- prompt retention ---------------------------------------------------
 

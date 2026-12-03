@@ -203,6 +203,15 @@
                                     <field name="attempt_count" string="Tries" optional="hide"/>
                                     <field name="session_id" optional="show"/>
                                     <field name="error" optional="show"/>
+                                    <!-- A failed run is the one a person can act on, and
+                                         this is the list they see it in (the rule form's
+                                         Runs tab). `state != 'failed'` rather than
+                                         `not state` so the button is never a dead click
+                                         on a row that has not failed. -->
+                                    <button name="action_retry" type="object"
+                                            string="Retry" icon="fa-refresh"
+                                            groups="turnstone_integration.group_turnstone_manager"
+                                            invisible="state != 'failed'"/>
                                 </list>
                             </field>
                             <div class="text-muted small mt-2">
@@ -280,6 +289,13 @@
                 <field name="error" optional="show"/>
                 <field name="finished_at" optional="hide"/>
                 <field name="company_id" groups="base.group_multi_company" optional="hide"/>
+                <!-- The same button as the form's: a failed run is the one row a
+                     person can do anything about, and the failure list is where
+                     they are looking when they decide to. -->
+                <button name="action_retry" type="object" string="Retry"
+                        icon="fa-refresh"
+                        groups="turnstone_integration.group_turnstone_manager"
+                        invisible="state != 'failed'"/>
             </list>
         </field>
     </record>
@@ -289,6 +305,23 @@
         <field name="model">turnstone.automation.run</field>
         <field name="arch" type="xml">
             <form string="Automation Run" create="false" delete="false" edit="false">
+                <header>
+                    <!--
+                        The only action a run offers, and only on a failure: it puts
+                        the run back in the queue (`action_retry()`), where the drain
+                        makes the next attempt. Not "run now" — a click is not a
+                        launch, and nothing here has a prompt or a transaction.
+
+                        `state != 'failed'` rather than a hidden field: the button
+                        appears on exactly the rows the state graph allows it on, so
+                        the refusal in `action_retry()` is a backstop for a stale
+                        screen rather than the thing people meet.
+                    -->
+                    <button name="action_retry" type="object" string="Retry"
+                            class="btn-primary" icon="fa-refresh"
+                            groups="turnstone_integration.group_turnstone_manager"
+                            invisible="state != 'failed'"/>
+                </header>
                 <sheet>
                     <div class="oe_title">
                         <h1><field name="name" readonly="1"/></h1>
