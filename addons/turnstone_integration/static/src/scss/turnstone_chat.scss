@@ -751,6 +751,18 @@
         line-height: 1.6;
     }
 
+    // An empty folder, opened: one sentence saying what fills it, in the
+    // section it belongs to. It exists because the header alone leaves the
+    // reader looking at a name, a 0 and nothing else (OTI-5956). `--ts-prose-dim`
+    // is the muted step that still carries body text at 4.61:1 (light) /
+    // 5.28:1 (dark); `--ts-faint` is icons and rules only.
+    .o_ts_rail_group_none {
+        margin: 2px 10px 6px 26px;
+        color: var(--ts-prose-dim);
+        font-size: 12px;
+        line-height: 1.6;
+    }
+
     // -- empty states -------------------------------------------------------
 
     .o_ts_rail_empty {
@@ -1610,6 +1622,99 @@
         background-color: var(--ts-surface);
     }
 
+    // -- restoring a conversation ------------------------------------------
+
+    // "Restoring this conversation…" — the one honest wait in the resurrection
+    // flow (`design/resurrection-ux.md` §3.2), drawn as a line in the thread
+    // rather than a modal, a toast, or a spinner over the chat. Everything above
+    // it stays readable for the whole wait, which is the point: reading a
+    // revived conversation never waits on the restore.
+    //
+    // Deliberately the same weight as `.o_ts_apv_line` (the other in-flow
+    // "something is happening" line) and the same breathing dot as
+    // "Working…": one motion in the product, and it means one thing —
+    // something is happening now. Padding, not a card: a box here would draw a
+    // boundary around the wait that the wait does not have.
+    .o_ts_restoring {
+        display: flex;
+        gap: 9px;
+        align-items: center;
+        margin: 26px 0 0;
+        color: var(--ts-prose-dim);
+        font-size: 13px;
+        line-height: 1.4;
+    }
+
+    .o_ts_restoring_dot {
+        flex: none;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background-color: var(--ts-green);
+        animation: o_ts_breath 2.2s ease-in-out infinite;
+    }
+
+    .o_ts_restoring_text {
+        min-width: 0;
+    }
+
+    // What the continuation did, once it is done: "earlier conversation
+    // summarised, the full history is above", or "continued from the archived
+    // conversation", or the sentence an impossible path leaves beside the
+    // restored draft.
+    //
+    // Quiet on purpose, and the SAME shape as the guard note above it — a note
+    // attached to the thread, never an alert. Only `impossible` takes the amber
+    // rule, because only that one is a thing that did not work; a condensed
+    // seed is a completed continuation whose agent simply remembers less, and
+    // colouring it as a fault would make a working feature look broken.
+    .o_ts_cont_note {
+        display: flex;
+        gap: 8px;
+        align-items: flex-start;
+        flex-wrap: wrap;
+        margin: 18px 0 0;
+        padding: 9px 12px;
+        border: 1px solid var(--ts-rule);
+        border-left: 3px solid var(--ts-rule-dash);
+        border-radius: 8px;
+        color: var(--ts-prose-dim);
+        font-size: 12.5px;
+        line-height: 1.55;
+
+        &.o_ts_cont_note_impossible {
+            border-left-color: var(--ts-amber);
+            color: var(--ts-prose);
+        }
+    }
+
+    .o_ts_cont_note_text {
+        min-width: 0;
+    }
+
+    // "↪ Continued from ‹name›" — the design's chip (§4), in the one slot it
+    // earns: inside the sentence that tells the reader where the full history
+    // went. Underlined rather than boxed, because it is a pointer inside a
+    // note, and a second button-shaped control beside a note reads as an action
+    // the note is asking for.
+    .o_ts_cont_note_open {
+        flex: none;
+        padding: 0;
+        border: none;
+        border-bottom: 1px dashed var(--ts-rule-dash);
+        background: none;
+        color: var(--ts-prose);
+        font: inherit;
+        font-weight: 500;
+        text-align: left;
+        cursor: pointer;
+
+        &:hover {
+            color: var(--ts-ink);
+            border-bottom-style: solid;
+        }
+    }
+
     .o_ts_apv_head {
         display: flex;
         gap: 8px;
@@ -1774,6 +1879,191 @@
         overflow-wrap: anywhere;
     }
 
+    // -- the queued message -----------------------------------------------
+    //
+    // One fact, two places: the waiting message as its own row at the end of
+    // the thread, and the strip above the composer. Same tokens, same pill —
+    // a reader moving between them should recognise one thing, not two
+    // features. Everything is drawn from `has_queued_message`, so both vanish
+    // in the same render when the queue drains.
+    //
+    // Deliberately NOT the amber of an approval. Amber in this product means
+    // "a person must decide something"; nothing here needs deciding. It is
+    // NOT the green breathing dot of a live turn either, because that means
+    // "happening now" and a queued message is precisely what is not. The
+    // quiet `--ts-prose-dim` of history, with a hairline, is the honest
+    // register: this is held.
+    .o_ts_queued_pill {
+        flex: none;
+        padding: 1px 8px;
+        border: 1px solid var(--ts-rule-dash);
+        border-radius: 999px;
+        color: var(--ts-prose-dim);
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: 0.08em;
+        white-space: nowrap;
+    }
+
+    // Deferred is the better promise (its text is kept whole and it goes out on
+    // its own), so it gets the ink and the folded one stays dim. Colour is a
+    // second signal, never the only one: the pill's own words say which.
+    .o_ts_queued_pill_deferred {
+        border-color: var(--ts-green);
+        color: var(--ts-green);
+    }
+
+    .o_ts_queued_turn {
+        margin: 26px 0 0;
+        padding: 12px 14px 13px;
+        border: 1px dashed var(--ts-rule-dash);
+        border-radius: 12px;
+        background-color: var(--ts-think);
+
+        &:first-child {
+            margin-top: 0;
+        }
+    }
+
+    .o_ts_queued_head {
+        display: flex;
+        gap: 8px;
+        align-items: baseline;
+        flex-wrap: wrap;
+    }
+
+    .o_ts_queued_head_text {
+        min-width: 0;
+        color: var(--ts-ink);
+        font-size: 12.5px;
+        font-weight: 500;
+        line-height: 1.45;
+    }
+
+    // The waiting text is the message, not a preview of it: same size and face
+    // as a delivered turn's, so it is read as what it is. Dashed rule above it
+    // because it has not been said yet — a solid one would read as delivered.
+    .o_ts_queued_said {
+        margin-top: 8px;
+        padding-top: 8px;
+        border-top: 1px dashed var(--ts-rule);
+        max-width: 60ch;
+        color: var(--ts-ink);
+        font-size: 15px;
+        line-height: 1.6;
+        overflow-wrap: anywhere;
+    }
+
+    // A message this browser did not send has no text to show. Italic, so it
+    // cannot be mistaken for something the person typed.
+    .o_ts_queued_said_none {
+        color: var(--ts-prose-dim);
+        font-size: 12.5px;
+        font-style: italic;
+        line-height: 1.55;
+    }
+
+    .o_ts_queued_cut {
+        margin-top: 6px;
+        color: var(--ts-error);
+        font-size: 11.5px;
+        font-weight: 500;
+        line-height: 1.5;
+    }
+
+    .o_ts_queued_promise {
+        margin-top: 6px;
+        color: var(--ts-mid);
+        font-size: 11.5px;
+        line-height: 1.5;
+
+        &:first-of-type {
+            margin-top: 8px;
+        }
+    }
+
+    // Remove, on the waiting row itself. Quiet on purpose: it is an undo for
+    // something the person just did, not a destructive act that needs a
+    // warning colour. It must also not read as the Stop button — Stop is the
+    // header's control and ends the turn, this one only takes back a message
+    // that has not been handed over. So: the same small underline register as
+    // the other inline controls here (`o_ts_children_toggle`), with the fact
+    // that separates it from Stop written beside it rather than only in a
+    // tooltip a phone never shows.
+    .o_ts_queued_acts {
+        display: flex;
+        gap: 10px;
+        align-items: baseline;
+        flex-wrap: wrap;
+        margin-top: 10px;
+        padding-top: 9px;
+        border-top: 1px dashed var(--ts-rule);
+    }
+
+    .o_ts_queued_remove {
+        flex: none;
+        padding: 3px 10px;
+        border: 1px solid var(--ts-rule);
+        border-radius: 999px;
+        background: transparent;
+        color: var(--ts-prose);
+        font: inherit;
+        font-size: 11.5px;
+        cursor: pointer;
+
+        &:hover:not(:disabled) {
+            background-color: var(--ts-surface);
+        }
+
+        &:disabled {
+            opacity: 0.55;
+            cursor: default;
+        }
+    }
+
+    .o_ts_queued_remove_note {
+        min-width: 0;
+        color: var(--ts-mid);
+        font-size: 11.5px;
+        line-height: 1.5;
+    }
+
+    // Above the composer, where someone who just pressed Send is looking. A
+    // note attached to the composer, not an alert: nothing has failed and there
+    // is nothing to acknowledge.
+    .o_ts_queued_strip {
+        flex: 0 0 auto;
+        max-width: 700px;
+        margin: 0 auto 8px;
+        padding: 10px 12px 11px;
+        border: 1px dashed var(--ts-rule-dash);
+        border-left: 3px solid var(--ts-prose-dim);
+        border-radius: 10px;
+        background-color: var(--ts-think);
+    }
+
+    .o_ts_queued_strip_line {
+        display: flex;
+        gap: 8px;
+        align-items: baseline;
+        flex-wrap: wrap;
+    }
+
+    .o_ts_queued_strip_title {
+        min-width: 0;
+        color: var(--ts-ink);
+        font-size: 12.5px;
+        font-weight: 500;
+        line-height: 1.45;
+    }
+
+    .o_ts_queued_strip_truth {
+        margin-top: 4px;
+        color: var(--ts-mid);
+        font-size: 11.5px;
+        line-height: 1.5;
+    }
+
     // -- the composer -------------------------------------------------------
 
     .o_ts_composer {
@@ -1794,9 +2084,95 @@
         background-color: var(--ts-surface);
     }
 
-    .o_ts_pill_off {
-        opacity: 0.6;
+    // The working bar, immediately above the pill (OTI-5949).
+    //
+    // It answers two questions in the one place a hand already is while reading
+    // or typing: is the agent still going, and how do I stop it. The header
+    // keeps its Stop too — a wide screen has room and a shortcut is not a cost
+    // — but the header is a row of glyphs at the top of the pane, and the thing
+    // a person reaches for mid-run should not be the smallest target furthest
+    // from what they are reading.
+    //
+    // Same measure and centring as the pill, so it reads as part of the
+    // composer rather than as a banner over the conversation. The dot is the
+    // transcript's own live dot (same token, same breath, and the same
+    // `prefers-reduced-motion` opt-out at the foot of the file): one motion in
+    // the product, one meaning.
+    .o_ts_working {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        max-width: 700px;
+        margin: 0 auto 6px;
+        padding: 4px 6px 4px 10px;
+        border: 1px solid var(--ts-rule);
+        border-radius: 999px;
+        background-color: var(--ts-surface);
+        color: var(--ts-prose-dim);
+        font-size: 12.5px;
+        line-height: 1.4;
     }
+
+    .o_ts_working_dot {
+        flex: none;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background-color: var(--ts-green);
+        animation: o_ts_breath 2.2s ease-in-out infinite;
+    }
+
+    // The server's own words, so a long activity string ellipsises instead of
+    // pushing Stop off the edge of the bar.
+    .o_ts_working_text {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+    }
+
+    .o_ts_working_stop {
+        display: flex;
+        flex: none;
+        gap: 5px;
+        align-items: center;
+        padding: 4px 12px;
+        border: 1px solid var(--ts-rule-dash);
+        border-radius: 999px;
+        background: transparent;
+        color: var(--ts-prose);
+        font: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+
+        &:hover:not(:disabled) {
+            background-color: var(--ts-surface-2);
+        }
+
+        // Disabled while the request is in flight, which is the visible half
+        // of "cannot be fired twice" — `withBusy` is the half that holds.
+        &:disabled {
+            opacity: 0.55;
+            cursor: default;
+        }
+
+        svg {
+            width: 12px;
+            height: 12px;
+        }
+
+        i {
+            font-size: 11px;
+        }
+    }
+
+    // A dimming rule for the composer pill used to live here: it faded the whole
+    // pill while the composer was LOCKED on a closed or archived conversation.
+    // The lock is gone (OTI-5942), so nothing reads that class any more and a
+    // rule that dims a composer nobody can disable would be a trap for the next
+    // edit. Both the selector and the template's reference to it are gone.
 
     // A FIXED 34px control, not a box sized by what is inside it. This is a
     // `<label>` wrapping an svg, an `<input type=file>` and the label's own
@@ -2261,6 +2637,7 @@
 
 @media (prefers-reduced-motion: reduce) {
     .o_turnstone_chat .o_ts_apv_dot,
+    .o_turnstone_chat .o_ts_working_dot,
     .o_turnstone_chat .o_ts_think_live .o_ts_think_dot {
         animation: none;
         opacity: 1;
@@ -2349,6 +2726,19 @@
             padding: 8px 0 calc(8px + env(safe-area-inset-bottom));
         }
 
+        // Full-bleed with the pill's squared-off edges below it, for the same
+        // reason the pill is: a rounded bar at the screen edge reads as a card
+        // that got cut off, and a phone is where the stop matters most — the
+        // header's 34px row is the furthest thing from the thumb.
+        .o_ts_working {
+            max-width: 100%;
+            margin: 0 0 4px;
+            border-right: none;
+            border-left: none;
+            border-radius: 0;
+            padding: 6px 12px 6px 14px;
+        }
+
         .o_ts_pill {
             max-width: 100%;
             min-height: 52px;
@@ -2366,6 +2756,11 @@
             margin: 6px 0 0;
             padding: 0 14px;
             text-align: left;
+        }
+
+        .o_ts_queued_strip {
+            max-width: 100%;
+            margin: 0 14px 8px;
         }
 
         .o_ts_children,
@@ -2401,4 +2796,81 @@
             border-radius: 18px 18px 0 0;
         }
     }
+}
+
+// ============================================================================
+//  The stop-failure notice — raised clear of the controls it asks you to use
+//  (OTI-5960)
+//
+//  WHAT WAS WRONG. `failedStop` raises a sticky notice through Odoo's
+//  notification service, and Odoo anchors that toast in the top-right corner of
+//  the web client:
+//
+//      .o_notification_manager {
+//          position: fixed;
+//          inset: ($o-navbar-height * 1.15) 1rem auto 1rem;  // 52.9px from the top
+//          z-index: 1055;
+//          @include media-breakpoint-up(sm) { left: auto; width: 400px; }
+//      }
+//
+//  The chat header's action row is the conversation pane's top-right corner —
+//  the same corner. At 1440 that put the toast over `Stop`: the button's centre
+//  (x 1326, y 77) sat inside the toast's 1024..1424 x 53..113 rectangle, so
+//  `elementFromPoint` returned the toast and a click on the header retry the
+//  notice had just asked for never reached the button. At 390 it is worse, not
+//  better — below `sm` the manager keeps `width: auto`, so the toast spans the
+//  viewport and covers the whole header strip, Stop included.
+//
+//  It is a PLACEMENT problem, not a stacking one. Out-stacking 1055 would mean
+//  drawing chat controls above an alert, which is a worse bug than this one;
+//  and `pointer-events: none` would leave an opaque slab over the header with a
+//  dead Close button inside it. So the notice keeps its appearance, its Close,
+//  its stickiness, its sentence and its HTTP status, and only its anchor moves.
+//
+//  WHY THE VIEWPORT MIDLINE. The two things it must never cover sit against
+//  opposite edges: the header at the top, the composer (with the second Stop)
+//  at the bottom. Both are content that the chat lays out against the pane's
+//  own edges, while this manager is fixed to the viewport — so any `top` chosen
+//  to clear the header is a guess at the header's height, and the header's
+//  height is not constant: the conversation name wraps to two lines below 760px
+//  (the phone block clamps it there), a subagent's `o_ts_back` row adds a line
+//  at any width, and the meta line is hidden on a phone. The midline
+//  needs none of that: it is halfway between two edges the notice clears
+//  whichever way the header grows. Nothing here depends on the active palette
+//  either, so both themes are the same rule.
+//
+//  WHY THE HORIZONTAL ANCHOR IS UNTOUCHED. Odoo's right alignment, its 400px
+//  width from `sm` up and its full width below are inherited, so this notice
+//  stays the same notice in the same corner and no breakpoint is restated here
+//  where it could drift from Odoo's.
+//
+//  WHY ON THE MANAGER, SCOPED BY `:has()`. Odoo's toast element carries
+//  Bootstrap's `position-relative` utility, which ships `!important`
+//  (`$enable-important-utilities: true`), so a `position: fixed` on the toast
+//  itself would lose to it. The anchor therefore has to be set where Odoo keeps
+//  it: on the manager. `:has(.o_ts_stop_failure)` is what keeps this scoped to
+//  the situation it is about: the corner only moves while OUR toast is on
+//  screen, so a notification raised anywhere else in the product — with no
+//  stop-failure beside it, which is every other one this module and Odoo
+//  raise — lands exactly where Odoo put it. `:has()` is already used by Odoo
+//  19's own stylesheets (see `core/bottom_sheet/bottom_sheet.scss`). The extra
+//  class also wins the cascade on specificity, 0,2,0 against Odoo's 0,1,0, so
+//  our side needs no `!important`.
+//
+//  THE INVARIANT THIS RESTS ON. One notice, centred, has hundreds of pixels of
+//  clearance above and below at every width from 390 to 1440 and every theme.
+//  It stays true because `failedStop` closes the notice it raised before it
+//  raises the next one: this notice is the only sticky toast the module
+//  produces, and a stack of them would eventually meet the header from below.
+//  Keep that bound if this toast's placement ever changes.
+// ============================================================================
+
+.o_notification_manager:has(.o_ts_stop_failure) {
+    // The midline, with the box CENTRED on it rather than hung beneath it: the
+    // translate is what turns "top edge at 50%" into "middle at 50%", so the
+    // notice grows both ways from the midline instead of growing down towards
+    // the composer's Stop.
+    top: 50%;
+    bottom: auto;
+    transform: translateY(-50%);
 }

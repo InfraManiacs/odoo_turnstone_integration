@@ -53,7 +53,21 @@ OTI-5736 adds the transcript, OTI-5738 appends turns and moves the counters):
     tokens, tool_calls   counters mirrored into the session header
     context_ratio        float 0..1
     activity, activity_state  short human strings for Live Activity
-    pending_approval_details  list of approval payloads (empty unless forced)
+    pending_approval_details  list of approval payloads (empty unless forced, or
+                         unless a test seeded one). `resolve_approval` removes
+                         the cycle a decision named; nothing else writes it
+                         except a seed/`force_approval`
+    queue                messages a send ANSWERED `queued` and has not released
+                         yet, oldest first — each `{msg_id, message, deferred,
+                         priority, client_send_id, attachment_ids, status,
+                         queued_at}`. Empty unless a test armed the session with
+                         `meta.force_queued`/`meta.queue_status` (OTI-5954);
+                         `release_queue` turns them into real turns, `dequeue`
+                         drops one by `msg_id`. Deliberately NOT on any response
+                         the addon parses — the real server has no
+                         "list my queued messages" endpoint, so inventing one
+                         would be a shape a test could pass against and Odoo
+                         could never receive
     attachments          list of attachment dicts
     closed               bool, mirrors state == "closed"
     meta                 free-form dict; later tickets stash test-only knobs
@@ -192,6 +206,18 @@ REQUEST_LOG_LIMIT = 500
 # the request log: a suite that runs for an hour must not grow this without
 # limit, and the newest entries are the ones a failing test asks about.
 EXPIRED_LOG_LIMIT = 200
+
+
+class StaleApproval(Exception):
+    """An approval was sent for a cycle that is no longer pending.
+
+    The real server answers this with HTTP 409 and a message naming a *stale
+    cycle_id* — `turnstone_client.approve` looks for exactly that wording and
+    reports the click as an ``already_resolved`` no-op instead of an error, so
+    the mock raises this and the handler maps it to the same 409. Returning a
+    200-with-nothing-done instead would leave the client's no-op path untested
+    and make a double click look like a decision that counted.
+    """
 
 
 class _Unset:
@@ -349,6 +375,64 @@ DEFAULT_REPLY = (
 def estimate_tokens(text):
     """A deterministic token estimate for one side of a turn. Never 0."""
     return max(1, (len(text) + 3) // 4)
+
+
+# ---------------------------------------------------------------------------
+# the send queue (OTI-5954)
+#
+# `SendResponse.status` has two more meanings than "the prompt was dispatched",
+# and the difference is the whole user-facing question a chat composer has to
+# answer ("did my follow-up get through?"). Turnstone 1.8.3's own words:
+#
+#   ok                "fresh turn dispatched" — the prompt is being answered now
+#   queued            "folded into the live turn's interjection queue"; `msg_id`
+#                     is set on these, and that id is what `DELETE .../send`
+#                     (`DequeueRequest {msg_id}`) takes back
+#   queued+deferred   "parked on the workstream's deferred-send list ... it is NOT
+#                     in a live turn's interjection queue" — a DIFFERENT promise,
+#                     still announced as `queued`, still retractable by `msg_id`
+#   queue_full        "caller should back off" — nothing was accepted
+#   attachments_busy  "attachments can't ride a queued turn; retry when idle"
+#
+# (plus `cross_user_interjection`, which rides a 409 rather than a 200.)
+#
+# The mock answers `ok` for everything unless a test arms it, because before this
+# there was no queue at all and every suite written against the mock assumes a
+# send that lands immediately. `MockState.enqueue` puts a message on the hold
+# list, `MockState.dequeue` takes one back, and `MockState.release_queue` turns
+# every held message into the turn it promised. The statuses themselves are
+# answered by `server._QUEUE_STATUS_FOR`, which owns the arm.
+# See README.md "Queueing a send, for queue-path tests".
+
+#: The `status` values a queued send can answer, in the order 1.8.3 lists them.
+#: `ok` is in the tuple because it is a documented value of the same field, but
+#: it is the one a queue never answers — `enqueue` refuses it.
+SEND_STATUSES = ("ok", "queued", "queue_full", "attachments_busy")
+
+
+def _find_cycle(pending, cycle_id=None, call_id=None):
+    """Index of the pending envelope a caller named, or None.
+
+    `cycle_id` is the envelope's own id; `call_id` may appear on the envelope or
+    on one of its `items[]` (a call is inside a cycle, so naming it identifies
+    the cycle — that is what `ApproveRequest.call_id` is for). Both are matched
+    as strings, because the ids are opaque and a caller that sends a number for
+    an id the server spelled as text should get "stale", not "int has no
+    attribute get".
+    """
+    for position, envelope in enumerate(pending):
+        if not isinstance(envelope, dict):
+            continue
+        if cycle_id and str(envelope.get("cycle_id")) == str(cycle_id):
+            return position
+        if call_id:
+            wanted = str(call_id)
+            if str(envelope.get("call_id")) == wanted:
+                return position
+            for item in envelope.get("items") or []:
+                if isinstance(item, dict) and str(item.get("call_id")) == wanted:
+                    return position
+    return None
 
 
 # One forced approval cycle, shaped like the real `PendingApprovalDetail` from
@@ -606,6 +690,10 @@ class MockState:
             # on cannot leak into the next one.
             self.retention = copy.copy(self.startup_retention)
             self.expired_log = []
+            # Message ids are handed out per reset, so the FIRST queued send in a
+            # test is "msg-000001" and an assertion can name it instead of
+            # threading a value around — the same reason workstream ids restart.
+            self._msg_ids = itertools.count(1)
             self._ids = itertools.count(1)
             self.skills = copy.deepcopy(list(DEFAULT_SKILLS))
             self.personas = copy.deepcopy(list(DEFAULT_PERSONAS))
@@ -697,6 +785,7 @@ class MockState:
                 "activity": activity or "",
                 "activity_state": activity_state or "",
                 "pending_approval_details": [],
+                "queue": [],
                 "attachments": [],
                 "closed": False,
                 "meta": copy.deepcopy(dict(meta or {})),
@@ -1013,6 +1102,54 @@ class MockState:
             self.workstreams[ws_id] = record
             return copy.deepcopy(row)
 
+    def fork_workstream(self, source_ws_id, **overrides):
+        """Fork an existing workstream: a NEW record carrying the source's history.
+
+        OTI-5939. `POST /route/workstreams/new` with `resume_ws` is the one
+        lossless replay Turnstone offers, and on a real 1.8.3 it works on a
+        `state=closed` source as well as a live one (OTI-5937's probe:
+        `resumed: true`, `message_count` equal to the source's whole transcript,
+        persona and skill carried).
+
+        What is copied is what the probe observed arriving in the fork: the
+        transcript, the persona, the skill and the model alias. What is NOT:
+
+        * `state` — a fork starts `idle` whatever the source was; a fork of a
+          closed workstream that started `closed` would be unusable, which is
+          the opposite of the point;
+        * `tokens` — copied from the source rather than estimated, because the
+          fork really does carry that context (the transcript arrived as real
+          history, not as a seed message);
+        * `parent_ws_id` — **null on the real server even when the source was
+          never closed**, so reproducing a back-pointer here would be inventing
+          a link no client can rely on;
+        * `closed` / `meta` / approvals / activity — the source's live state is
+          not the fork's, and a fork that inherited `force_approval` would gate
+          a turn the test never arranged.
+
+        The SOURCE is not touched at all: a real fork is a new workstream and
+        the closed source stays closed (OTI-5937). `ws_id` may be pinned by the
+        caller, which is what makes a repeat 409 instead of a second workstream
+        — the idempotency the routing proxy offers (`create_session(ws_id=…)`).
+
+        Raises KeyError for a source the store does not hold, which the HTTP layer
+        turns into the 404 a gone workstream answers.
+        """
+        with self.lock:
+            source = self.workstreams.get(source_ws_id)
+            if source is None:
+                raise KeyError("no such workstream: %s" % source_ws_id)
+            source = copy.deepcopy(source)
+        overrides.setdefault("kind", source["kind"])
+        overrides.setdefault("persona", source.get("persona"))
+        overrides.setdefault("skill", source.get("skill"))
+        overrides.setdefault("model_alias", source.get("model_alias"))
+        overrides.setdefault("messages", source.get("messages") or [])
+        overrides.setdefault("tokens", source.get("tokens") or 0)
+        # Title is derived from the carried transcript exactly as a create's
+        # `initial_message` derives one, unless the caller named the fork.
+        return self.create_workstream(**overrides)
+
     def rewind(self, ws_id, turns=1):
         """Drop the last `turns` user turns and everything after them.
 
@@ -1180,9 +1317,11 @@ class MockState:
     def clear_approval(self, ws_id):
         """Drop any pending approval and return the session to `idle`.
 
-        The other half of `force_approval`: a test that has resolved an approval
-        needs the state to go back, and no endpoint here does that yet
-        (`POST .../approve` is still an unclaimed stub).
+        The unconditional half of `resolve_approval`: no decision is recorded and
+        nothing is validated, which is what a fixture wants ("put this session
+        back to idle") and what `POST .../approve` must NOT do, since it has a
+        body saying which way a person decided. Kept separate so a test can reset
+        a session without pretending somebody approved something.
         """
         with self.lock:
             record = self.workstreams.get(ws_id)
@@ -1195,6 +1334,528 @@ class MockState:
             record["updated_at"] = time.time()
             self.workstreams[ws_id] = record
             return copy.deepcopy(record)
+
+    def resolve_approval(self, ws_id, approved, feedback=None, cycle_id=None,
+                         call_id=None):
+        """Resolve one pending approval cycle, as `POST .../approve` does.
+
+        Approve and deny are the same operation here, because they are the same
+        operation on a real server: a decision is recorded and the cycle stops
+        being pending. What differs is only which way the agent was told to go,
+        and the mock has no agent to tell — so the decision is echoed back and
+        the *state* change is identical. Reproducing a difference in state
+        between approve and deny would be inventing behaviour.
+
+        The write is one locked operation (transcript untouched, counters
+        untouched, `tool_calls` deliberately not moved — no tool ran) for the
+        same reason `send_turn` is: a chat polling detail mid-resolution must
+        see the session either waiting for a person or finished with that
+        question, never a cleared approval list reported alongside `attention`.
+
+        Which cycle:
+
+        * `cycle_id` or `call_id` given -> that exact cycle, or `StaleApproval`
+          when it is not pending (the 409 "stale cycle_id" a second click on
+          an old prompt gets);
+        * neither given -> the first pending cycle, which is what
+          `turnstone_session.action_approve` relies on (it always sends the
+          cycle id it recorded, but a hand-rolled curl may not);
+        * nothing pending -> `resolved: False` and no change, which the handler
+          answers as 200 `{"status": "ok", "cycle_id": null}` exactly as
+          `ApproveResponse` documents ("or null when none was pending").
+
+        Returns a dict rather than a record: a handler needs the cycle that was
+        resolved and whether there was one, and the record only to answer the
+        post-resolution state.
+        """
+        if not isinstance(approved, bool):
+            raise ValueError("approved must be true or false")
+        with self.lock:
+            record = self.workstreams.get(ws_id)
+            if record is None:
+                raise KeyError("no such workstream: %s" % ws_id)
+            record = copy.deepcopy(record)
+            pending = list(record.get("pending_approval_details") or [])
+
+            if cycle_id or call_id:
+                match = _find_cycle(pending, cycle_id=cycle_id, call_id=call_id)
+                if match is None:
+                    raise StaleApproval(
+                        "stale cycle_id: %s is not pending on %s"
+                        % (cycle_id or call_id, ws_id)
+                    )
+            elif pending:
+                # The first live cycle: the addon resolves one prompt per click
+                # (`action_approve` sends pending[0]'s cycle_id), so a caller
+                # that names nothing means that one.
+                match = 0
+            else:
+                # Nothing to resolve. Not an error: the caller's decision may
+                # simply have landed a moment before this request (two chats on
+                # one session), and the honest answer is "no cycle was pending
+                # when you clicked", which is `ApproveResponse`'s null.
+                return {
+                    "resolved": False,
+                    "cycle_id": None,
+                    "ws_id": ws_id,
+                    "record": copy.deepcopy(record),
+                }
+
+            envelope = pending[match]
+            resolved_cycle = envelope.get("cycle_id")
+            record["pending_approval_details"] = pending[:match] + pending[match + 1:]
+            if not record["pending_approval_details"]:
+                # attention -> idle is the whole visible effect of a decision: the
+                # prompt is gone and nothing is running. `thinking` would be the
+                # mock claiming a resumed turn it will never run, and it is not
+                # hypothetical — `scripts/dev-seed.py` seeds ws-dev-3 as
+                # `thinking` with a pending cycle (a coordinator whose children
+                # are still out), so a rule that only moved `attention` left the
+                # dev fixture reading "Waiting for approval" on a session with
+                # nothing left to approve.
+                #
+                # Gated on nothing being LEFT: a session with two cycles that
+                # resolved one is still waiting for a person, and reporting it
+                # idle would take the second prompt off a screen that should
+                # still be showing it. The addon maps a non-empty pending list
+                # to attention anyway, so an idle state there would be the same
+                # contradiction `send_turn` avoids.
+                #
+                # `error` and `closed` are left alone: neither becomes idle just
+                # because a question about a tool call was answered.
+                if record["state"] not in ("error", "closed"):
+                    record["state"] = "idle"
+                # The activity strings are what the rail renders under the name.
+                # Leaving "Waiting for approval" on an idle session is the exact
+                # contradiction `send_turn` avoids by clearing them on a reply.
+                record["activity"] = ""
+                record["activity_state"] = ""
+            record["updated_at"] = time.time()
+            self.workstreams[ws_id] = record
+            return {
+                "resolved": True,
+                "cycle_id": resolved_cycle,
+                "ws_id": ws_id,
+                # Echoed so a handler can answer what was decided without
+                # re-reading the request body it already validated.
+                "approved": approved,
+                "feedback": feedback,
+                "record": copy.deepcopy(record),
+            }
+
+    # -- the send queue (OTI-5954) -----------------------------------------
+    #
+    # A message that answered `queued` is HELD: it is not a transcript row yet,
+    # because on a real server it is not one either — it dispatches when the live
+    # turn finishes, and then as a coalesced user row (OTI-5828 measured two
+    # follow-ups arriving as ONE row joined by "\n\n"). Holding the request is
+    # what makes "was it queued or dispatched" observable at all: a client that
+    # throws the `status` away cannot be told apart from one that kept it while
+    # the transcript row is there either way.
+    #
+    # The queue lives on the workstream record under `queue`, so `reset()`,
+    # `delete()` and retention's tombstones all handle it for free. Every method
+    # here takes the lock and writes the record back, for the same reason the
+    # transcript writers do: a poll and a send overlap on a threaded server.
+
+    def next_msg_id(self):
+        """The id a queued send is given. Sequential per reset, so it is nameable.
+
+        A real server's `msg_id` is opaque. This one is `msg-000001`, `msg-000002`
+        …, because a test that has to discover the id by parsing something must
+        first have parsed exactly the thing under test.
+        """
+        with self.lock:
+            while True:
+                candidate = "msg-%06d" % next(self._msg_ids)
+                if not any(
+                    candidate == entry.get("msg_id")
+                    for record in self.workstreams.values()
+                    for entry in (record.get("queue") or [])
+                ):
+                    return candidate
+
+    def queue(self, ws_id):
+        """Everything held for this session, oldest first. `[]` when nothing is.
+
+        A read surface for THIS module and for a test that imported it — not an
+        HTTP endpoint. Turnstone 1.8.3 publishes no "list my queued messages",
+        and adding one would be a shape a suite could assert against that no real
+        server answers.
+        """
+        with self.lock:
+            record = self.workstreams.get(ws_id)
+            if record is None:
+                raise KeyError("no such workstream: %s" % ws_id)
+            return copy.deepcopy(list(record.get("queue") or []))
+
+    def enqueue(self, ws_id, message, status="queued", deferred=False,
+                priority=None, client_send_id=None, attachment_ids=None):
+        """Hold one message on the session's queue and answer its `msg_id`.
+
+        `status` is `queued` (the interjection queue), `queued` with
+        `deferred=True` (the deferred-send list — a different promise), or
+        `forbidden` for a client whose send came back `queue_full` /
+        `attachments_busy`. A progress-mode client enqueues on all three so the
+        message really is there for `DELETE .../send` to remove — Turnstone's own
+        words are *"retry when idle"*, and the client is the one retrying — while
+        a production-mode client leaves a refused message with its sender.
+
+        Nothing in the transcript moves and `state` is untouched: a queued send
+        lands behind a turn that is still running, so the session is still
+        working afterwards. That is the fact the whole queue UI exists to show,
+        and it is why a queue test seeds the session `thinking` in the first
+        place.
+
+        Returns the stored entry (a copy).
+        """
+        if status not in SEND_STATUSES or status == "ok":
+            raise ValueError(
+                "an enqueued message answers %s, not %r"
+                % ("/".join(s for s in SEND_STATUSES if s != "ok"), status)
+            )
+        if not isinstance(message, str) or not message.strip():
+            raise ValueError("message must be a non-empty string")
+        if not isinstance(deferred, bool):
+            raise ValueError("deferred must be true or false")
+        if attachment_ids is None:
+            # A direct caller (a test importing this module) has no request body
+            # to default it from, and "no attachments" is the ordinary case.
+            attachment_ids = []
+        if not isinstance(attachment_ids, list) or not all(
+            isinstance(a, str) for a in attachment_ids
+        ):
+            raise ValueError("attachment_ids must be a list of strings")
+        with self.lock:
+            record = self.workstreams.get(ws_id)
+            if record is None:
+                raise KeyError("no such workstream: %s" % ws_id)
+            record = copy.deepcopy(record)
+            msg_id = self.next_msg_id()
+            entry = {
+                "msg_id": msg_id,
+                "message": message,
+                "status": status,
+                "deferred": deferred,
+                "priority": priority,
+                "client_send_id": client_send_id,
+                "attachment_ids": list(attachment_ids),
+                "queued_at": time.time(),
+            }
+            record["queue"] = list(record.get("queue") or []) + [entry]
+            record["updated_at"] = time.time()
+            self.workstreams[ws_id] = record
+            return copy.deepcopy(entry)
+
+    def dequeue(self, ws_id, msg_id):
+        """Retract one held message, as `DELETE .../send` does.
+
+        `removed` when the queue had that id, `not_found` when it did not — the
+        two 200s 1.8.3 documents. An id that was already dequeued and one that
+        was never issued answer the same thing, on purpose: the real endpoint
+        cannot tell them apart either, and a client that double-clicks Remove must
+        not get an error for a message that is, once more, not going to be sent.
+
+        Dequeueing an id that belongs to ANOTHER session is `not_found` too: the
+        id is scoped to the workstream in the path, so a bug that names the wrong
+        session must not silently cancel something else's message.
+
+        Returns `{status, ws_id, msg_id, entry}` — `entry` is `None` for
+        `not_found`, and the removed entry otherwise so an assertion can check
+        WHICH message went.
+        """
+        if not isinstance(msg_id, str) or not msg_id.strip():
+            raise ValueError("msg_id must be a non-empty string")
+        with self.lock:
+            record = self.workstreams.get(ws_id)
+            if record is None:
+                raise KeyError("no such workstream: %s" % ws_id)
+            record = copy.deepcopy(record)
+            queue = list(record.get("queue") or [])
+            for position, entry in enumerate(queue):
+                if entry.get("msg_id") != msg_id:
+                    continue
+                del queue[position]
+                record["queue"] = queue
+                # The session's state is deliberately NOT touched. Dequeueing a
+                # message does not stop the turn it was queued behind, so a
+                # session armed `thinking` stays working with one message fewer
+                # to deliver — the strip empties, the spinner does not.
+                record["updated_at"] = time.time()
+                self.workstreams[ws_id] = record
+                return {
+                    "status": "removed",
+                    "ws_id": ws_id,
+                    "msg_id": msg_id,
+                    "entry": copy.deepcopy(entry),
+                    "remaining": len(queue),
+                    "state": record["state"],
+                }
+            return {
+                "status": "not_found",
+                "ws_id": ws_id,
+                "msg_id": msg_id,
+                "entry": None,
+                "remaining": len(queue),
+                "state": record["state"],
+            }
+
+    def release_queue(self, ws_id, reply=DEFAULT_REPLY):
+        """Dispatch every held message, as the end of the running turn does.
+
+        The other half of `enqueue`: a test that has watched a message be queued
+        and knows the client showed it has to be able to let it land, or the
+        "arrives when the current step finishes" half of the promise is untestable
+        — the exact gap this ticket exists to close, one level down.
+
+        Interjected messages (`status: "queued"`, not deferred) are released as
+        ONE turn: that is what the real server does (OTI-5828: two follow-ups
+        arriving as a single user row, joined by "\n\n"). Deferred messages go as
+        ordinary full-fidelity sends, one each, in queue order, because 1.8.3 says
+        a deferred send "dispatches as an ordinary full-fidelity send
+        afterwards — it is NOT in a live turn's interjection queue". A message a
+        client was told `queue_full`/`attachments_busy` about and enqueued anyway
+        is released with the rest, because "retry when idle" ends here.
+
+        The session goes `idle` (the work it was waiting on finished) and the
+        held list is emptied, all in the same locked write as the transcript.
+
+        Returns `{released, turns, state}`: how many held messages were
+        dispatched, the rows appended, and the session state afterwards.
+        """
+        if not isinstance(reply, str):
+            raise ValueError("reply must be a string")
+        with self.lock:
+            record = self.workstreams.get(ws_id)
+            if record is None:
+                raise KeyError("no such workstream: %s" % ws_id)
+            held = list(record.get("queue") or [])
+            if not held:
+                return {"released": 0, "turns": [], "state": record["state"]}
+
+            rows = list(record.get("messages") or [])
+            appended = []
+            now = time.time()
+            interjections = [e for e in held if not e.get("deferred")]
+            deferred = [e for e in held if e.get("deferred")]
+
+            def _append(prompt):
+                user_row = normalise_message(
+                    {"role": "user", "content": prompt}, index=0,
+                    default_timestamp=now + len(appended) * 0.001,
+                )
+                assistant_row = normalise_message(
+                    {"role": "assistant", "content": reply}, index=1,
+                    default_timestamp=float(user_row["timestamp"]) + 0.0005,
+                )
+                rows.append(user_row)
+                rows.append(assistant_row)
+                appended.extend([user_row, assistant_row])
+                record["tokens"] = int(record.get("tokens") or 0) + (
+                    estimate_tokens(prompt) + estimate_tokens(reply)
+                )
+
+            if interjections:
+                # Coalesced exactly as the real queue does it: one user row, the
+                # prompts joined by a blank line. Two separate rows would be a
+                # transcript the real server cannot produce, and a UI test could
+                # then pass against a merge that does not happen.
+                _append("\n\n".join(entry["message"] for entry in interjections))
+            for entry in deferred:
+                _append(entry["message"])
+
+            record["messages"] = rows
+            if not record.get("title") and rows:
+                record["title"] = _derived_title(rows[0])
+            record["queue"] = []
+            if record["state"] not in ("error", "closed"):
+                record["state"] = "idle"
+            record["activity"] = ""
+            record["activity_state"] = ""
+            record["updated_at"] = time.time()
+            self.workstreams[ws_id] = record
+            return {
+                "released": len(held),
+                "turns": copy.deepcopy(appended),
+                "state": record["state"],
+                "message_count": len(rows),
+                "tokens": record["tokens"],
+            }
+
+    # -- cancelling the running turn (OTI-5961) ----------------------------
+    #
+    # `POST .../cancel` is the last of the five turn-control paths to get
+    # behaviour. Until this ticket it was a 501 stub, so the SUCCESS branch of
+    # Stop (`acknowledgeStop`'s "Stopped. The agent is no longer working on that
+    # turn.") had never been produced against any server the project can reach.
+    #
+    # What 1.8.3 documents, quoted from `openapi.json` (read 2026-12-02):
+    #
+    #   POST /v1/api/workstreams/{ws_id}/cancel
+    #     summary: "Cancel in-flight generation on the coordinator session"
+    #     description: "Cooperatively stops the active generation and resolves
+    #       every pending approval cycle. Set ``force=true`` to retire a stuck
+    #       worker immediately. The response includes a redacted snapshot of
+    #       work dropped by the cancellation."
+    #     requestBody required: false
+    #     responses: 200, 403, 404, 503
+    #
+    #   POST /v1/api/route/workstreams/{ws_id}/cancel
+    #     summary: "Proxy cancel to routed node"   (no description)
+    #     requestBody required: true
+    #     responses: 200, 400, 404, 502, 503
+    #
+    #   CancelRequest:  {"force": boolean, default false}
+    #   CancelResponse: {"status": string, default "ok"},
+    #                   {"dropped": object, open, "keys are omitted when not
+    #                    observable"}
+    #
+    # So the ENVELOPE and the status word are the spec's, not a guess. What the
+    # spec does NOT say is what `state` the session reports afterwards, whether a
+    # held queue survives, and what a cancel on an idle session answers. Those
+    # three are this mock's assumptions, each labelled in README.md.
+
+    def cancel(self, ws_id, force=False):
+        """End the running turn — the state half of `POST .../cancel`.
+
+        One locked write that moves everything a cancel changes, for the same
+        reason `send_turn` is one write: a chat polling detail must never see the
+        session already `idle` with its approval list still full, or the queue
+        still listed as deliverable when the turn that would deliver it is gone.
+
+        What moves, and why each one:
+
+        * `state` -> `idle`. **Assumption.** The spec declares no state for this
+          path (the only enumerated states are the cluster feed's `running`,
+          `thinking`, `attention`, `idle`, `error` filter values), and there is no
+          `stopped`/`cancelled` anywhere in the 450 KB document. `idle` is the
+          choice because it is the one value that is simultaneously (a) in the
+          documented set, (b) the state a session is in when a turn is over, and
+          (c) the state the addon's `_map_state` already reads as "Ready", which
+          is what makes the client's success branch reachable: `acknowledgeStop`
+          branches on `agentIsWorking()`, and `idle` is a `SETTLED_STATE`, so it
+          reports "Stopped. The agent is no longer working on that turn."
+
+        * `activity` / `activity_state` -> `""`. Clearing them is not a guess: a
+          non-empty `activity` is the mock's own "working now" line, and leaving
+          "Reading invoice lines" on an idle session is the contradiction
+          `send_turn` and `resolve_approval` already avoid. `agentIsWorking`
+          reads the activity as a tiebreaker, so an uncleared string would send
+          the browser down the *failure* branch against a cancel that succeeded.
+
+        * `pending_approval_details` -> `[]`. This is **spec'd, not assumed**: the
+          coordinator description says a cancel *"resolves every pending approval
+          cycle"*. Resolving here is not the same as approving — nothing is
+          resumed and no decision is recorded; the cycles simply stop being
+          pending, which is what the sentence says happens.
+
+        * `queue` -> `[]`. **Assumption, and the one to revisit.** The spec says
+          nothing about a held interjection queue on this path. The conservative
+          reading is taken — the queue dies with the turn it was queued behind —
+          and the dropped entries are reported in `CancelResponse.dropped` so the
+          caller is told what it lost rather than discovering it. README.md's
+          divergence table says in as many words that this is unverified against a
+          real server.
+
+        * the transcript is NOT touched. A cancel ends a turn; it does not un-say
+          what was already said, and 1.8.3's history description mentions
+          cancellation *markers* appearing "when present" — which this mock does
+          not produce, because it has no live generation to leave one behind.
+
+        `force` is accepted and changes nothing here: the spec uses it to
+        "abandon the stuck worker thread immediately", and this server has no
+        worker thread and no cooperative phase, so both modes land on the same
+        one-write end state. It is validated as a boolean by the handler so a
+        caller that sends nonsense is told, and echoed on the RESPONSE body (not
+        in `dropped`, which is pending work) so a test can see which mode it
+        asked for rather than inferring it from an identical answer.
+
+        Idempotent, and a no-op writes nothing. A session that is already idle has
+        no turn to end, so the answer is `status: "ok"` with the record untouched
+        — not even `updated_at` moves. That is the same `ok` the spec documents as
+        the default, and the honest one: the request's intent ("end the turn") is
+        satisfied. `error` and `closed` are left in their state for the same
+        reason (neither has a turn in flight) but their activity strings are
+        cleared, since a stale "Working…" on a settled session is exactly what
+        the client's Stop button misreads. The 403 the spec declares is an
+        authorization refusal, and this mock has exactly one bearer token and no
+        per-workstream grants, so it has no honest way to produce one (README
+        divergence, alongside the existing no-auth row).
+
+        Returns a dict for the handler: `record` (post-cancel, for the state),
+        `dropped` (what the cancellation took), plus `changed` and
+        `previous_state` so a test can tell a real cancel from a second click.
+        """
+        if not isinstance(force, bool):
+            raise ValueError("force must be true or false")
+        with self.lock:
+            record = self.workstreams.get(ws_id)
+            if record is None:
+                raise KeyError("no such workstream: %s" % ws_id)
+            record = copy.deepcopy(record)
+
+            dropped = {}
+            held = list(record.get("queue") or [])
+            if held:
+                # Reported so a caller learns what it lost. The shape is this
+                # mock's: `CancelResponse.dropped` is an open object and the spec
+                # only says keys are omitted when they are not observable. Both
+                # keys below are genuinely "pending work affected by the
+                # cancellation" — the spec's own definition of this object — which
+                # is why the state the session left and the `force` flag are NOT
+                # here: neither is pending work.
+                dropped["queued"] = copy.deepcopy(held)
+                record["queue"] = []
+
+            pending = list(record.get("pending_approval_details") or [])
+            if pending:
+                dropped["approvals"] = copy.deepcopy(pending)
+                # Spec: "resolves every pending approval cycle". All of them —
+                # this is the one place a cancel differs from `resolve_approval`,
+                # which deliberately resolves exactly one.
+                record["pending_approval_details"] = []
+
+            # Which states a cancel may move.
+            #
+            # `closed` is terminal and `error` means the last turn already
+            # ended: neither has a turn in flight to stop, and flipping either
+            # to `idle` would be the mock claiming a recovery nobody asked for.
+            # `idle` is already what a cancel produces — a second click is a
+            # no-op, which is what makes the handler idempotent. Everything else
+            # is a working state (`thinking`, `running`, `attention`, `busy`, or
+            # anything a future server invents) and becomes `idle`.
+            previous = record["state"]
+            if previous not in ("idle", "error", "closed"):
+                record["state"] = "idle"
+
+            # The activity strings are the client's "still working" tiebreaker
+            # (`agentIsWorking` reads them when the state is not a working one),
+            # and an idle session can hold a stale one left by the turn before —
+            # the shape `SETTLED_STATES` was written for. A cancel is exactly when
+            # they must go, so they are cleared even when the state does not move.
+            changed = bool(
+                dropped
+                or record["state"] != previous
+                or record["activity"]
+                or record["activity_state"]
+            )
+            record["activity"] = ""
+            record["activity_state"] = ""
+
+            if changed:
+                record["updated_at"] = time.time()
+                self.workstreams[ws_id] = record
+            # A cancel with nothing to do writes nothing at all: not the record,
+            # not `updated_at`. That is what makes "the second click did nothing"
+            # observable, and it keeps a polling client's freshness arithmetic
+            # honest — a cancel that bumped a timestamp without changing anything
+            # would read as activity that never happened.
+            return {
+                "record": copy.deepcopy(record),
+                "dropped": dropped,
+                "changed": changed,
+                "previous_state": previous,
+            }
 
     # -- catalogue ---------------------------------------------------------
 

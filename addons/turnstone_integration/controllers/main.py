@@ -766,12 +766,90 @@ class TurnstoneController(http.Controller):
 
     @http.route("/turnstone/session/send", type="jsonrpc", auth="user")
     def session_send(self, session_id, body):
+        """Deliver one message, continuing the conversation first if it has to.
+
+        The continuation branch is in the MODEL (`action_send()` →
+        `_continue_for_send()` → `continue_once()`), not here, and that is
+        deliberate: this route is one of several ways into a send, and "a
+        message on an old conversation picks it back up" has to be a property of
+        sending rather than of this one caller. The route stays thin — access,
+        the call, the rail — and a message posted straight at it (a retry, a
+        second tab, a script) gets the same automatic continuation the composer
+        does, keyed and adopted so it cannot happen twice.
+
+        `session_id` in the answer is the row the message actually landed in. It
+        differs from the request's only when the continuation had to REVIVE the
+        conversation, which makes a new row; a client that keeps sending must
+        use the answer's id from then on, or it keeps asking the old row to
+        continue itself.
+        """
         try:
             session = self._session(session_id)
             session.check_access("write")
+            payload = session.action_send(body)
+            landed = self._session(payload["id"])
             return {
-                "session": session.action_send(body),
-                "sessions": self._session_list(include_id=session.id),
+                "session": payload,
+                "session_id": landed.id,
+                "sessions": self._session_list(include_id=landed.id),
+            }
+        except (UserError, AccessError) as exc:
+            return self._error(exc)
+
+    @http.route("/turnstone/session/continue", type="jsonrpc", auth="user")
+    def session_continue(self, session_id):
+        """Carry a closed or forgotten conversation on, and say where it landed.
+
+        `turnstone.session.continue_conversation()` (#5941) is the decision
+        layer — resume the workstream, revive from the archive, or answer that
+        neither applies — and it had no route. The chat needed one: a closed
+        session's composer used to be locked with a refusal, and the lock was
+        the only thing standing between the user and this behaviour (#5942).
+
+        **This route decides nothing and sends nothing.** It answers with the
+        chooser's own result plus the session payload for the row it names, so
+        a caller can act on it without re-reading the row:
+
+            {"continuation": {path, session_id, condensed, reason, ...},
+             "session":      {...},   # `session_id`, already synced
+             "sessions":     [...]}   # the caller's rail
+
+        `session_id` is the row the caller is now in — the SAME one for a
+        resume, a NEW one for a revive — and it is never null, so the client
+        routes to it without a null check.
+
+        Separate from `/turnstone/session/send` on purpose: this is one
+        question ("can this carry on, and as what?") with an answer a person
+        may need to read, and folding a message into it would make a revive
+        deliver something on a path that has not been proven yet. Whatever
+        sends the first message afterwards is the send path that already
+        exists. #5944 owns making the two atomic and idempotent.
+
+        Access is `_session()` plus `check_access("write")`: this creates
+        remote objects (a fork, or a whole new workstream), so it may not be a
+        way to continue somebody else's conversation. `continue_conversation()`
+        checks ownership again on the recordset itself.
+
+        **`continue_once()`, not `continue_conversation()` (OTI-5944).** The two
+        differ only in what they add around the chooser, and both are what this
+        route is for: a blocking per-session lock, so two tabs (or a retried
+        request) cannot continue the same conversation at the same time, and a
+        lookup by the derived continuation key, so the second attempt ADOPTS the
+        first's answer instead of forking twice or reviving twice. The answer
+        keeps the same shape, plus `adopted: true` when this call adopted. The
+        client does not have to know: it routes to `session_id` and sends, which
+        is correct for an adopted answer too (the same row for a resume, the row
+        the revive already made for a revive).
+        """
+        try:
+            session = self._session(session_id)
+            session.check_access("write")
+            continuation = session.continue_once()
+            landed = self._session(continuation["session_id"])
+            return {
+                "continuation": continuation,
+                "session": landed._as_dict(),
+                "sessions": self._session_list(include_id=landed.id),
             }
         except (UserError, AccessError) as exc:
             return self._error(exc)
@@ -823,11 +901,28 @@ class TurnstoneController(http.Controller):
             return self._error(exc)
 
     @http.route("/turnstone/session/cancel_queued", type="jsonrpc", auth="user")
-    def session_cancel_queued(self, session_id):
+    def session_cancel_queued(self, session_id, msg_id=None):
+        """Remove the queued message — NOT a Stop.
+
+        ``msg_id`` is the id the browser got on the session payload and drew its
+        Remove control for, passed back so the retraction names the message the
+        person is looking at (1.8.3's ``DequeueRequest`` requires it). Optional
+        so an older client, and the model's own callers, still work: the model
+        falls back to the session's current id.
+
+        The model answers ``{"session": …, "queue": …}`` because the outcome
+        decides how it is worded — ``removed`` and ``not_found`` both mean the
+        message will not be sent, and only the first one means "you took it
+        back". Flat here so it is the one payload the client reads.
+        """
         try:
             session = self._session(session_id)
             session.check_access("write")
-            return {"session": session.action_cancel_queued()}
+            result = session.action_cancel_queued(msg_id=msg_id)
+            return {
+                "session": result["session"],
+                "queue": result["queue"],
+            }
         except (UserError, AccessError) as exc:
             return self._error(exc)
 

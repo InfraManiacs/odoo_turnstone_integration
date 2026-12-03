@@ -57,6 +57,33 @@ BODY_EXCERPT_CHARS = 500
 # parameter on any other endpoint: none of them accept it.
 SESSION_DETAIL_MESSAGE_LIMIT = 200
 
+# -- what a send actually did ----------------------------------------------
+#
+# `POST .../send` is one call and five different outcomes. 1.8.3's
+# `SendResponse.status` is a free-form string in the schema, but the server
+# documents exactly five values, and the difference between them is the whole
+# question the owner asked ("are we queuing the message can we send now"):
+#
+#   ok                 "fresh turn dispatched" -- the agent has it
+#   queued             "folded into the live turn's interjection queue"
+#   queued+deferred    "parked on the workstream's deferred-send list ... it is
+#                       NOT in a live turn's interjection queue"
+#   queue_full         "caller should back off" -- NOTHING was accepted
+#   attachments_busy   "attachments can't ride a queued turn" -- NOTHING accepted
+#
+# The two refusals are load-bearing in the opposite direction from the two
+# queues: a refused message must be handed back to its sender, so it must never
+# be recorded as waiting behind the turn. `deferred` is a third axis rather than
+# a sixth outcome -- it is `queued` with a different promise, and collapsing the
+# two would tell a user their message will arrive with the current turn when it
+# will in fact arrive afterwards as its own send.
+
+#: The statuses that mean "the server is holding this message for later".
+SEND_QUEUED_STATUSES = frozenset({"queued"})
+
+#: The statuses that mean "the server refused it" -- keep the user's text.
+SEND_REFUSED_STATUSES = frozenset({"queue_full", "attachments_busy"})
+
 
 class TurnstoneError(UserError):
     """A Turnstone API call failed in a way the user should see."""
@@ -84,6 +111,96 @@ class TurnstoneNotFound(TurnstoneError):
     caller that can tell the two apart may act on the difference. The same
     message text is useless for that decision -- it is translated.
     """
+
+
+class SendOutcome:
+    """What one ``POST .../send`` actually did, read from its response body.
+
+    A tiny value object rather than the raw dict, because three separate
+    readers need the same three facts and none of them should be re-deriving
+    them from a string:
+
+    * ``status`` -- `TurnstoneClient.send`'s own return value,
+    * ``deferred`` -- whether a queued message sits on the deferred-send list
+      (a DIFFERENT promise from the interjection queue; see the block comment
+      above),
+    * ``msg_id`` -- the handle ``DELETE .../send`` takes to take it back.
+
+    ``raw_status`` is kept verbatim even when it is not one of the five: a
+    server that grows a sixth answer must not be silently reported as `ok`,
+    because that is the one reading that tells a user their message was
+    delivered. ``known`` is False exactly in that case, so a caller can say
+    "the server answered something this module does not understand" rather than
+    guessing.
+
+    Deliberately not a dataclass: this module is imported by Odoo's model
+    loader, and an equality/repr that nothing asserts on is not worth the
+    import-time dependency.
+    """
+
+    def __init__(self, status="", deferred=False, msg_id=None):
+        # Normalised once, here: a body that omits `status` (or carries a
+        # non-string) is not evidence of a dispatch, so it must not read as
+        # one. Same for `deferred`, which the spec declares a boolean.
+        self.raw_status = status if isinstance(status, str) else ""
+        self.status = self.raw_status
+        self.deferred = bool(deferred)
+        self.msg_id = msg_id if isinstance(msg_id, str) and msg_id else None
+
+    @classmethod
+    def from_body(cls, body):
+        """The outcome a send response describes, or a no-op for a bad body.
+
+        A body that is not an object says nothing about the send. It must not
+        raise: the message has already been POSTed by the time this is read, so
+        an exception here would report a delivered message as a failed one and
+        invite the user to send it again (the duplicate-delivery shape OTI-5729
+        §J records). `status == ""` is the honest reading -- "the server did not
+        tell us" -- and ``known`` is False for it.
+        """
+        if not isinstance(body, dict):
+            return cls()
+        return cls(
+            status=body.get("status"),
+            deferred=body.get("deferred"),
+            msg_id=body.get("msg_id"),
+        )
+
+    # -- the three questions a caller asks ---------------------------------
+
+    @property
+    def known(self):
+        """Whether the server answered with one of the five documented values."""
+        return self.status in (
+            {"ok"} | SEND_QUEUED_STATUSES | SEND_REFUSED_STATUSES
+        )
+
+    @property
+    def dispatched(self):
+        """The agent has the message as a fresh turn."""
+        return self.status == "ok"
+
+    @property
+    def queued(self):
+        """The server is holding it for later -- interjection OR deferred.
+
+        Both are ``queued`` sends and both must set the session's waiting flag:
+        from the user's side "my message has not been acted on yet" is the same
+        fact in either case, and telling them it is not queued because it is
+        merely deferred would hide a message that is sitting behind a turn.
+        ``deferred`` is what says WHICH promise it is on.
+        """
+        return self.status in SEND_QUEUED_STATUSES
+
+    @property
+    def refused(self):
+        """The server declined it: keep the user's text."""
+        return self.status in SEND_REFUSED_STATUSES
+
+    def __repr__(self):
+        return "SendOutcome(%r, deferred=%r, msg_id=%r)" % (
+            self.status, self.deferred, self.msg_id,
+        )
 
 
 class TurnstoneClient:
@@ -234,7 +351,8 @@ class TurnstoneClient:
 
     def create_session(self, name=None, skill=None, persona=None, model=None,
                        initial_message=None, kind="interactive", judge_model=None,
-                       auto_approve=None, auto_approve_tools=None, ws_id=None):
+                       auto_approve=None, auto_approve_tools=None, ws_id=None,
+                       resume_ws=None, resume_ws_exact=False):
         """Start a workstream, on whichever surface owns that kind.
 
         The console/route split applies to CREATION too, and Turnstone is
@@ -251,6 +369,23 @@ class TurnstoneClient:
         The console create endpoint takes no `model`, so a coordinator runs on
         the node's default alias. Its children can still be given one, by the
         coordinator itself.
+
+        ``resume_ws`` forks an EXISTING workstream into the new one — the
+        source's transcript, persona and skill arrive as real history rather
+        than as a seed message, so this is the only lossless replay Turnstone
+        offers (`decisions/002-rehydrate-strategy.md` §2). It works on a
+        ``state=closed`` source as well as a live one (`discoveries/
+        turnstone-resume-verification.md`, OTI-5937, measured on 1.8.3).
+        ``resume_ws_exact`` disables alias/prefix resolution, which a caller
+        holding the full ``ws_id`` should always send so a fork can never pick
+        up a similarly-named row.
+
+        **It is a ROUTE-ONLY field.** ``RouteCreateRequest`` declares both; the
+        console's ``CoordinatorCreateRequest`` declares neither, and a body
+        field that endpoint does not know is not a setting — it is a lie about
+        what was asked for. So a coordinator create with ``resume_ws`` is
+        refused here rather than silently forked-not-forked, which is the same
+        reasoning that keeps ``model`` off that path.
         """
         payload = {}
         if name:
@@ -273,6 +408,12 @@ class TurnstoneClient:
             # idempotent this way. Dropping the argument silently is right --
             # the alternative is a create that looks keyed and is not -- and
             # the caller is told (see `TurnstoneSession._ensure_started`).
+            if resume_ws:
+                raise TurnstoneError(_(
+                    "A coordinator session cannot resume another workstream: the "
+                    "console's create endpoint has no resume field at all, so the "
+                    "request would be silently ignored.",
+                ))
             return self._request("POST", "/workstreams/new", payload, timeout=LONG_TIMEOUT)
 
         if ws_id:
@@ -285,6 +426,13 @@ class TurnstoneClient:
             # JSON callers because the destination id is reserved before the
             # body lands. Verified against Turnstone 1.8.3 (OTI-5763 Q3).
             payload["ws_id"] = ws_id
+
+        if resume_ws:
+            payload["resume_ws"] = resume_ws
+            # Only sent when it is true: `false` is the server's default, and a
+            # key on every create would claim a decision no caller made.
+            if resume_ws_exact:
+                payload["resume_ws_exact"] = True
 
         payload["kind"] = "interactive"
         payload["client_type"] = "web"
@@ -390,9 +538,45 @@ class TurnstoneClient:
         )
 
     def send(self, ws_id, message, kind=None):
-        return self._request(
+        """Deliver one prompt and return the server's ``SendResponse`` body.
+
+        The body is returned rather than a parsed object on purpose: this method
+        is the thin transport, and its shape is what every caller and every
+        test against the mock already reads (``body["status"]``,
+        ``body["msg_id"]``). Turning the wire fact into a verdict is a policy
+        decision, and it lives in `SendOutcome` — `_send_once` makes it, once,
+        for the one thing that has to act on it.
+
+        Before OTI-5948 that body was returned and dropped by its only caller,
+        which is exactly why Odoo could not tell a queued send from a dispatched
+        one and never received the ``msg_id`` it would need to retract one
+        (OTI-5947 §2.4). The answer was always here; nothing read it.
+
+        **A refusal is still a return, not a raise.** ``queue_full`` and
+        ``attachments_busy`` are answers to this call, not failures of it: the
+        HTTP round trip succeeded and the server told us it would not take the
+        message. Raising here would be read as a transport failure and invite a
+        replay of the whole send.
+        """
+        body = self._request(
             "POST", "%s/%s/send" % (self._ws_prefix(kind), ws_id), {"message": message}
         )
+        outcome = SendOutcome.from_body(body)
+        if outcome.refused:
+            _logger.info(
+                "Turnstone refused a message for %s: %s (the agent's queue is "
+                "not taking it; nothing was dispatched)",
+                ws_id, outcome.status,
+            )
+        elif outcome.queued:
+            _logger.info(
+                "Turnstone queued a message for %s behind the in-flight turn "
+                "(%s%s, msg_id %s)",
+                ws_id, outcome.status,
+                ", deferred" if outcome.deferred else "",
+                outcome.msg_id or "none given",
+            )
+        return body
 
     def approve(self, ws_id, approved, feedback=None, cycle_id=None, kind=None):
         """Resolve a pending approval.
@@ -424,9 +608,25 @@ class TurnstoneClient:
     def cancel(self, ws_id, kind=None):
         return self._request("POST", "%s/%s/cancel" % (self._ws_prefix(kind), ws_id), {})
 
-    def cancel_queued(self, ws_id, kind=None):
-        """Drop a message queued behind an in-flight turn, without killing the turn."""
-        return self._request("DELETE", "%s/%s/send" % (self._ws_prefix(kind), ws_id), {})
+    def cancel_queued(self, ws_id, msg_id, kind=None):
+        """Drop a message queued behind an in-flight turn, without killing the turn.
+
+        ``msg_id`` is required by 1.8.3's ``DequeueRequest`` and is the id a
+        ``queued`` send answered with. It used to be omitted entirely (the body
+        was ``{}``), which the real API refuses with 400; the mock's 501 stub
+        hid that, because a client bug against a stub looks exactly like a stub
+        (OTI-5947 §2.4, OTI-5954). Passing it is not optional politeness -- it
+        is the only thing that says WHICH message to drop, and a session can
+        hold more than one.
+
+        ``removed`` and ``not_found`` are both 200s and both mean the message
+        is not going to be sent, which is what a second click on Remove asks
+        for. Neither is raised.
+        """
+        return self._request(
+            "DELETE", "%s/%s/send" % (self._ws_prefix(kind), ws_id),
+            {"msg_id": msg_id},
+        )
 
     def retry(self, ws_id, kind=None):
         """Re-send the last user message for a fresh answer."""

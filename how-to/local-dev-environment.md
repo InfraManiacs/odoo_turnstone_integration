@@ -44,6 +44,85 @@ Other flags, all verified by running them:
 | `scripts/dev-down.sh --purge` | stop and delete the database and filestore |
 | `scripts/dev-down.sh --status` | what is running and which volumes are being kept |
 
+## The worktree trap: this stack is a singleton, and its mount follows whoever ran `up` last
+
+**This actually happened (OTI-5952).** The `oti_dev` container was found mounting
+`.worktrees/5950/addons` — another ticket's checkout, five tickets behind — and a browser review
+"proved" the composer Stop bar and the Remove control did not exist. They did. The review cost a
+full round of false FAILs, and the only visible symptom was a stale-looking UI.
+
+The mechanism, in three facts that each look reasonable:
+
+1. `docker-compose.dev.yml` pins `name: oti_dev`, and `dev-up.sh` passes `-p oti_dev` on top of it.
+   The project name is deliberately **not** derived from the directory — that decision is what keeps
+   the database, and it is correct.
+2. The `odoo` service bind-mounts `./addons`, which compose resolves **relative to the compose
+   file's directory** — i.e. to whichever checkout the script was run from.
+3. Compose keys container identity on that mount source, so it considers a different source a
+   changed service and **recreates** `oti_dev-odoo-1` against it.
+
+Put together: `cd .worktrees/5950 && scripts/dev-up.sh` does not fail, does not warn, and does not
+make a second stack. It silently re-points the **one** persistent dev stack at that worktree, and
+every later reader — a reviewer's browser, a `curl`, a screenshot — is served that worktree's code.
+A restarted container keeps mounting it. `--dev=reload` re-reads the new mount, which makes the
+wrong code look freshly deployed.
+
+**`dev-up.sh` now refuses to run from a git worktree.** It detects one two ways — git's own answer
+(`--git-dir` vs `--git-common-dir` differ in a linked worktree, and they are equal in the main
+checkout) and a path check for `.worktrees/` — and exits 2 with the main checkout spelled out:
+
+```
+dev-up: refusing to run from a git worktree.
+
+dev-up:   this checkout   …/odoo_turnstone_integration/.worktrees/5950
+dev-up:   main checkout   …/odoo_turnstone_integration
+…
+dev-up: run it from the main checkout at the repo root instead:
+dev-up:     cd …/odoo_turnstone_integration && scripts/dev-up.sh
+```
+
+Refusing is the point: the failure mode is not "the stack is slightly off", it is "the stack
+confidently shows the wrong revision", and no warning survives being scrolled past. `--status` is
+still allowed from a worktree (it changes nothing) and it names the main checkout too.
+
+**This is the one thing `test-odoo.sh` is for.** A worktree that needs its own code running uses the
+throwaway stack — its project name comes from a run id (`oti_test_*`), so it cannot collide with
+this one or with another ticket's.
+
+### Two habits that catch it anyway
+
+**Every `up` and every `--status` now prints what it is serving**, path and revision, and `--status`
+reads the mount back **out of the running container** rather than trusting what the script asked
+for:
+
+```
+dev-up: serving  …/odoo_turnstone_integration/addons @ 6be5784 (release/automation)
+dev-up: mounted  …/odoo_turnstone_integration/addons
+```
+
+`<-- NOT this checkout` after `mounted`, or a `WARNING` after the `up`, means the stack is serving
+somewhere else — read it before believing a UI. A `+ uncommitted changes in addons/` on the
+`serving` line means HEAD does not describe the bytes either, so the SHA is not the whole story.
+
+**A path check is not a content check.** The mount pointing at the right checkout still leaves a
+dirty tree, a detached HEAD, or a process running older code. For the full proof — sha256 set-diff
+against a `git archive` export, then a behavioural check that cannot be faked by a mount — see
+`how-to/proving-which-revision-the-stack-serves.md`. The short version:
+
+```sh
+docker inspect oti_dev-odoo-1 --format '{{range .Mounts}}{{.Destination}} <- {{.Source}}{{"\n"}}{{end}}'
+docker exec oti_dev-odoo-1 sh -c 'cd /mnt/extra-addons/turnstone_integration && find . -name "*.py" | sort | xargs sha256sum | sha256sum'
+```
+
+### If the stack is already re-pointed at the wrong checkout
+
+Run `scripts/dev-up.sh` **from the main checkout**. Compose sees the mount source change, recreates
+`oti_dev-odoo-1` against the main `addons/`, and the pinned `oti_dev_db-data` volume means the
+database comes back untouched — the seeded chats are still there. Then confirm with `--status`
+that `mounted` and `serving` agree. `scripts/dev-down.sh` needs no equivalent guard: it passes
+`-p oti_dev` explicitly, only ever runs `down`, and never creates or re-points a mount, so running
+it from a worktree cannot move the stack's addons.
+
 ## What is in the database
 
 Two logins, created on first seed and re-passworded on every run (they are fixtures; "the printed
@@ -251,12 +330,17 @@ trade: the printed logins keep working.
 - **Do not run `scripts/test-odoo.sh` concurrently with a rebuild of this stack** if the pools are
   tight: they are independent projects and the test script will take the next free subnet, but both
   starting at once on a full host is how you get the pool error twice.
+- **Never run `scripts/dev-up.sh` from a `.worktrees/<id>` checkout.** It refuses now, but that is
+  the trap that cost OTI-5952 a round of false FAILs: the project name is a constant, so an `up`
+  from a worktree does not make a second stack — it re-points this one at that worktree's `addons/`.
+  See the section above. Use `scripts/test-odoo.sh` for a worktree's code.
 
 ## Key files
 
-- `docker-compose.dev.yml` — the stack: `oti_dev`, pinned volumes, `127.0.0.1` ports
-- `scripts/dev-up.sh` — up, install-if-missing, seed, print; `--reseed`/`--update`/`--fresh`/`--status`
+- `docker-compose.dev.yml` — the stack: `oti_dev`, pinned volumes, `127.0.0.1` ports, `./addons` mount
+- `scripts/dev-up.sh` — up, install-if-missing, seed, print; refuses from a worktree; prints what it serves
 - `scripts/dev-down.sh` — stop and keep; `--purge` deletes; never touches another project
 - `scripts/dev-seed.py` — the two logins and the six conversations, through `adopt()` + `sync_from_server()`
 - `docker/mock-turnstone/README.md` — the mock's endpoints and its control plane
+- `how-to/proving-which-revision-the-stack-serves.md` — proving which revision is actually live
 - `how-to/local-testing.md` — the throwaway test stack, which is the other half of the picture

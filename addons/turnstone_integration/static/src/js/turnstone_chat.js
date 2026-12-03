@@ -43,6 +43,130 @@ function sendFailureMessage(error) {
 }
 
 /**
+ * What to tell the user when Stop does not go through.
+ *
+ * Stop's failure used to be the one place the product printed a machine's
+ * answer verbatim: `HTTP 501 … {"owner":"unclaimed","detail":"Route is
+ * declared so the path shape is fixed; unclaimed implements it."}` (measured
+ * in OTI-5947 §3.7), and on a real server `Turnstone returned HTTP <code> for
+ * <path>: <body>`. That is the server's account of a request, not an answer to
+ * the person who pressed Stop — and `web.NotificationWowl` renders exactly one
+ * string with no detail region to fold it behind, so the raw text is kept out
+ * of the toast entirely.
+ *
+ * What stays is the one part a person can usefully repeat — the HTTP status —
+ * and the admission that matters: a request that failed, or whose answer was
+ * lost, says nothing about whether Turnstone acted on it. So the sentence must
+ * not claim the agent stopped; it says it may still be working and what to do.
+ * The full raw text goes to the console instead (`failedStop`).
+ */
+function stopFailureMessage(raw) {
+    const text = typeof raw === "string" ? raw : "";
+    const status = /\bHTTP (\d{3})\b/.exec(text);
+    return status
+        ? _t(
+              "The agent could not be stopped (HTTP %(status)s). It may still be working — try again.",
+              { status: status[1] }
+          )
+        : _t("The agent could not be stopped. It may still be working — try again.");
+}
+
+/**
+ * The most specific text a rejected `rpc()` call can offer, or "".
+ *
+ * A call that never finished does not return a body — it rejects — with a
+ * `ConnectionLostError` (no response at all) or an `RPCError` (a JSON-RPC
+ * error body). Only the second has anything to say, and its `data.debug` is a
+ * full traceback that must never reach a user.
+ */
+function rpcFailureDetail(error) {
+    if (error && error.url) {
+        return "";
+    }
+    return (error && error.data && error.data.message) || (error && error.message) || "";
+}
+
+/**
+ * The states in which a turn can be in flight — THE list, in one place.
+ *
+ * Stop used to hang off one string: `state.session.state === 'thinking'` in
+ * the template. That made the one control a person needs on a runaway agent
+ * vanish in every state that was not exactly that label — a session parked on
+ * an approval, and any state the server grew that `_map_state` had not learned
+ * yet (OTI-5947 §3.6). This set plus `SETTLED_STATES` below is the single
+ * answer; `agentIsWorking` is its only reader.
+ *
+ * It is deliberately a superset of what Odoo's selection can carry today:
+ * `running` currently collapses to `thinking` server-side (`_map_state`), so
+ * listing it here costs nothing and means the day that map learns to say
+ * `running`, the client already draws Stop for it rather than waiting for a
+ * second UI ticket.
+ */
+const WORKING_STATES = new Set(["thinking", "running", "attention", "busy", "working"]);
+
+/**
+ * The states in which no turn can be in flight, whatever else the payload says.
+ *
+ * These outrank every other signal, and the reason is measured rather than
+ * assumed: `activity` is not cleared by every writer. The mock leaves
+ * `"Reading invoice lines"` on a session whose state it has just flipped to
+ * `idle` after a send (`state.send_turn`), and Odoo's own sync only writes
+ * `activity` when a response carries the key (`_detail_vals`). So an `idle`
+ * session holding an activity string left over from its last turn is a real
+ * shape — and a Stop button beside a header reading "Ready" would be the
+ * mirror image of the bug this ticket fixes: an affordance that is not true.
+ * `draft` has no workstream yet, `closed` is terminal, and `error` means the
+ * last turn has already ended (Retry is the action there).
+ */
+const SETTLED_STATES = new Set([
+    "draft",
+    "idle",
+    "error",
+    "closed",
+    "complete",
+    "completed",
+]);
+
+/**
+ * Is the agent working right now? THE predicate — one place, every reader.
+ *
+ * Both Stop buttons (header and composer), the transcript's in-flow working
+ * line and every acknowledgement ask this and nothing else, so the controls and
+ * the words cannot disagree about whether a turn is in flight. It takes the
+ * session rather than reading `this`, so it can be driven directly by a test
+ * (`tests/test_stop_availability.py` extracts and runs this exact function).
+ *
+ * The order is the whole argument:
+ *
+ * 1. **a settled state means nothing is in flight**, whatever else the payload
+ *    carries — see `SETTLED_STATES` for the measured reason;
+ * 2. **a known working state means something is** (`thinking`, `running`,
+ *    `attention` for a turn parked on an approval, and the spellings a future
+ *    server may use);
+ * 3. **anything left is a state this client has not learned**, and there the
+ *    server's own `activity` text ("Reading invoice lines") is the evidence
+ *    that something is happening now. `activity_state` is an opaque hint —
+ *    Odoo's schema declares it as a bare string with no enum (OTI-5947 §1.1) —
+ *    so it may add Stop but never remove it. An unfamiliar state carrying
+ *    neither is treated as settled: a Stop button over nothing is worse than
+ *    none, because it invites a click that cannot do what it says.
+ */
+function agentIsWorking(session) {
+    if (!session) {
+        return false;
+    }
+    const state = String(session.state || "").trim().toLowerCase();
+    if (SETTLED_STATES.has(state)) {
+        return false;
+    }
+    if (WORKING_STATES.has(state)) {
+        return true;
+    }
+    const hint = String(session.activity_state || "").trim().toLowerCase();
+    return Boolean(String(session.activity || "").trim()) || WORKING_STATES.has(hint);
+}
+
+/**
  * Turnstone chat client.
  *
  * Talks only to this module's Odoo controllers, never to Turnstone directly —
@@ -76,6 +200,27 @@ export class TurnstoneChat extends RailMixin(Component) {
             showTools: true,
             children: [],
             showChildren: false,
+            // The last send this component made itself, for as long as nothing
+            // has replaced it: `{ id, text, deferred, delivered, at }`.
+            //
+            // Why here and not from the payload: a send that is REFUSED
+            // (`queue_full`, `attachments_busy`) raises on the server and comes
+            // back as an error, so the refreshing session says
+            // `has_queued_message: false` and "nothing waiting behind the turn"
+            // reads as "my message went through". What actually happened is
+            // "the server would not take it and the text is back in your box"
+            // (`failedSend`). This record is the one fact the server cannot
+            // give the browser here: WHICH message this browser just sent, and
+            // whether the server took it. It is only ever drawn while
+            // `has_queued_message` is true and in memory only, i.e. only while
+            // it can be true — see `queuedMessage`.
+            lastSend: null,
+            // A drain this component witnessed: `{ sessionId, deferred, text,
+            // seen }`. Drawn for one moment instead of the strip, so the wait
+            // ends in a sentence ("delivered") rather than by the strip silently
+            // vanishing. In memory on purpose: a reload that never saw the drain
+            // says nothing.
+            lastQueueDrain: null,
             // Which folded tool runs are open, by run key. Collapsed by default:
             // the whole point of the redesign is that a conversation reads as
             // prose, and the machinery is available rather than in the way.
@@ -118,6 +263,23 @@ export class TurnstoneChat extends RailMixin(Component) {
             // bug — a dark desktop painted a dark chat inside light Odoo.
             chatTheme: "light",
             themeBusy: false,
+            // Which act of a continuation is in flight, or null when none is.
+            // `{ sessionId, step }` — the step is the line of text and the id
+            // says which conversation it is about. Both belong in one field:
+            // the status is one line about one row, and an id that can drift
+            // from its text would draw "Restoring…" on a conversation nobody
+            // is restoring. Set by `sendContinuing()` the moment Send is
+            // pressed and cleared on every exit, so it can never outlive the
+            // request it describes.
+            continuing: null,
+            // What the last continuation on THIS conversation did, for the
+            // notice that says whether the agent was given the whole thread or
+            // a summary of it. `{ sessionId, path, condensed, reason, fromName }`
+            // — scoped to a row, because it is a fact about one conversation and
+            // must not follow the user into another. `fromName` is the name of
+            // the conversation the user was in when they pressed Send, recorded
+            // before a revive navigates away from it.
+            lastContinuation: null,
         });
 
         // Rendered markdown is cached per message id + body so a poll that
@@ -150,6 +312,11 @@ export class TurnstoneChat extends RailMixin(Component) {
         // Failed sends whose session was no longer open when the failure landed
         // (see restoreDraft / pickUpPendingDraft).
         this._pendingDrafts = new Map();
+        // Closes the stop-failure notice currently on screen, or null. The
+        // stylesheet centres that notice on the viewport midline, which is clear
+        // of the header and the composer for ONE notice; closing the previous
+        // one on the way in is what keeps it one (see `failedStop`).
+        this._stopFailureClose = null;
 
         // A background tab should not keep polling, but coming back to it
         // should feel instant rather than waiting out the next interval.
@@ -184,6 +351,10 @@ export class TurnstoneChat extends RailMixin(Component) {
         onWillUnmount(() => {
             this.stopPolling();
             document.removeEventListener("visibilitychange", this.onVisibility);
+            if (this._drainTimer) {
+                clearTimeout(this._drainTimer);
+                this._drainTimer = null;
+            }
         });
 
         // Keep the newest turn in view, but only when the transcript actually
@@ -273,6 +444,12 @@ export class TurnstoneChat extends RailMixin(Component) {
         // fact, so `openSession` does not remember the session twice.
         this.rememberSession();
         this.pickUpPendingDraft(this.state.session.id);
+        // A send made in another tab (or a drain that happened while this one
+        // was away) is not this component's to narrate: drop the record so the
+        // strip cannot claim text that was never typed here.
+        if (this.state.lastSend && this.state.lastSend.sessionId !== this.state.session.id) {
+            this.state.lastSend = null;
+        }
         return true;
     }
 
@@ -482,6 +659,7 @@ export class TurnstoneChat extends RailMixin(Component) {
                 return;
             }
             this.consecutiveFailures = 0;
+            this.observeQueue(this.state.session, res.session);
             this.state.session = res.session;
             this.loadChildren();
             this.rememberSession();
@@ -489,6 +667,65 @@ export class TurnstoneChat extends RailMixin(Component) {
         } finally {
             this.inFlight = false;
             this.maybePoll();
+        }
+    }
+
+    /**
+     * Notice that the queue drained, so the wait can end in a sentence.
+     *
+     * Called with the payload the poll just replaced, and the one that replaced
+     * it, for the SAME conversation. The flag is the drain: the sync clears it
+     * only on positive evidence that no turn is in flight
+     * (`_queue_vals` / `_state_in_flight` — `idle`, `error`, `closed`, `draft`,
+     * or an `ok` send). Nothing here decides that; it only observes it, so a
+     * stuck badge is still impossible — the strip is drawn from the flag, and
+     * this note is drawn instead of it.
+     *
+     * "Did the message arrive?" cannot be answered by the API (§4 of
+     * `architecture/queued-message-state.md`), so the one check that IS
+     * possible is made: is the text in the transcript now? When it is, say so —
+     * that is real evidence the merge happened. When it is not, say that it is
+     * not, rather than claiming delivery. A merged interjection is found by its
+     * words being a substring of the merged row, not by an id, because the
+     * merged row's id is not the one the sender holds.
+     */
+    observeQueue(before, after) {
+        if (!before || !after || before.id !== after.id) {
+            return;
+        }
+        if (!before.has_queued_message || after.has_queued_message) {
+            return;
+        }
+        const last = this.state.lastSend;
+        const own =
+            last && last.sessionId === after.id && last.queued ? last.text : "";
+        const needle = (own || "").slice(0, 64).trim();
+        const seen = !!needle &&
+            (after.messages || []).some(
+                (m) => m.role === "user" && (m.body || "").includes(needle)
+            );
+        this.state.lastQueueDrain = {
+            sessionId: after.id,
+            deferred: !!before.queued_deferred,
+            text: own,
+            seen,
+        };
+        // A confirmation is worth a moment, not a permanent line: left alone it
+        // would be the stuck badge this ticket exists to avoid, one slot over,
+        // and it would hide the composer's own hints forever. Cleared on a
+        // timer, on the next send (`send()`), and on unmount.
+        if (this._drainTimer) {
+            clearTimeout(this._drainTimer);
+        }
+        this._drainTimer = setTimeout(() => {
+            this._drainTimer = null;
+            this.state.lastQueueDrain = null;
+        }, 20000);
+        // The strip and the note are two halves of one answer; keeping the send
+        // record after the drain is how a REFUSED follow-up's text gets redrawn
+        // under a new queue (see `queuedMessage`).
+        if (last && last.sessionId === after.id) {
+            this.state.lastSend = null;
         }
     }
 
@@ -668,6 +905,79 @@ export class TurnstoneChat extends RailMixin(Component) {
             return { id: s.parent_session_id, name: s.parent_name };
         }
         return null;
+    }
+
+    /**
+     * Is the agent working right now? THE predicate — one place, every reader.
+     *
+     * Both Stop buttons (header and composer) and the in-flow "working" line
+     * ask this and nothing else, so the controls and the transcript cannot
+     * disagree about whether a turn is in flight.
+     *
+     * The order is the whole argument, and it is the same wherever it is
+     * quoted:
+     *
+     * 1. **a settled state means nothing is in flight**, whatever else the
+     *    payload carries — see `SETTLED_STATES` for the measured reason;
+     * 2. **a known working state means something is** (`thinking`, `running`,
+     *    `attention` for a turn parked on an approval, and the two spellings a
+     *    future server may use);
+     * 3. **anything left is a state this client has not learned**, and there the
+     *    server's own `activity` text ("Reading invoice lines") is the evidence
+     *    that something is happening now. `activity_state` is an opaque hint
+     *    (OTI-5947 §1.1), so it may add Stop but never remove it. An unfamiliar
+     *    state carrying neither is treated as settled: a Stop button over
+     *    nothing is worse than none, because it invites a click that cannot do
+     *    what it says.
+     */
+    get agentIsWorking() {
+        return agentIsWorking(this.state.session);
+    }
+
+    /**
+     * Does the transcript draw its in-flow "working now" line?
+     *
+     * Narrower than `agentIsWorking` on purpose, and the difference is the
+     * approval: a session parked on a pending tool call already has a card in
+     * the thread saying "Waiting for your go-ahead" with the tool and its
+     * arguments. A breathing dot above it saying "Working…" would describe a
+     * turn that is not running — it is waiting for the reader. So the line is
+     * for work that has no surface of its own: `thinking`/`running`, and an
+     * unfamiliar state the server is currently describing.
+     */
+    get showLiveWell() {
+        const s = this.state.session;
+        if (!s || !this.agentIsWorking || this.pendingApproval) {
+            return false;
+        }
+        const state = String(s.state || "").trim().toLowerCase();
+        if (WORKING_STATES.has(state) && state !== "attention") {
+            return true;
+        }
+        // Unfamiliar state: the server's own `activity` is the only evidence
+        // that anything is happening, and it is exactly what the line shows.
+        return Boolean(String(s.activity || "").trim());
+    }
+
+    /**
+     * What the working bar says, in one sentence.
+     *
+     * `activity` first: the server's own words are the only text that says
+     * *what* is happening. With none, the state's own label rather than a
+     * generic "Working…", because the header above the thread uses that label
+     * and two words for one condition is how a person starts wondering whether
+     * they are describing the same thing. An approval-parked session therefore
+     * reads "Waiting for you" in both places, with Stop beside it, instead of
+     * claiming it is working while it is in fact waiting for the reader.
+     */
+    get workingLine() {
+        const s = this.state.session;
+        const activity = String(s?.activity || "").trim();
+        if (activity) {
+            return activity;
+        }
+        const state = String(s?.state || "").trim().toLowerCase();
+        return WORKING_STATES.has(state) ? this.stateLabel(state) : _t("Working…");
     }
 
     /**
@@ -955,6 +1265,15 @@ export class TurnstoneChat extends RailMixin(Component) {
         this.maybePoll();
     }
 
+    /**
+     * Send, or carry the conversation on first when it is closed or archived.
+     *
+     * The dispatch is one branch on `continuesOnSend`, which is true only for a
+     * session whose remote was closed or whose transcript is the archive. A
+     * LIVE session's send path is `deliver()` verbatim — the code that shipped
+     * — so nothing about picking a conversation back up can reach the ordinary
+     * conversation (this ticket's rule: guard on state).
+     */
     async send() {
         const body = this.state.draft.trim();
         if (!body || this.state.sending || !this.state.session) {
@@ -963,8 +1282,193 @@ export class TurnstoneChat extends RailMixin(Component) {
         // Remember which conversation the text belongs to: everything below
         // can find a different session in state.session.
         const sessionId = this.state.session.id;
+        if (this.continuesOnSend) {
+            return this.sendContinuing(sessionId, body);
+        }
+        return this.deliver(sessionId, body);
+    }
+
+    /**
+     * Pick the conversation back up, then send what was typed.
+     *
+     * Two calls, in this order and never the other way round: the continuation
+     * decides WHICH session the message belongs in (the same row when Turnstone
+     * still has the workstream, a brand-new row when the archive had to be
+     * re-seeded), and the send then goes to that row through the ordinary send
+     * route. The alternative — one call that continues and delivers — would put
+     * a message on a path that has not been proven yet, and #5944 owns making
+     * the two atomic and idempotent.
+     *
+     * What it deliberately does NOT do: invent the ladder. Which path applies
+     * is the server's decision and comes back as `path`; the client does not
+     * guess, and it does not narrate tier by tier.
+     *
+     * What it DOES do, because #5943 is the narration:
+     * `state.continuing` holds the one-line status for exactly as long as the
+     * operation runs (`continuationStatus`), and `state.lastContinuation`
+     * records what the answer was so `continuationNotice` can say it once the
+     * message is in the thread. A condensed seed is named there rather than
+     * left for the reader to discover when the agent forgets something.
+     */
+    async sendContinuing(sessionId, body) {
         this.state.sending = true;
         this.state.draft = "";
+        this.state.lastSend = null;
+        this.state.lastQueueDrain = null;
+        this.state.lastContinuation = null;
+        // Named BEFORE anything navigates: on a revive the row this send started
+        // on stops being `state.session`, and it is exactly the row whose
+        // history the new conversation was built from. The notice has to name
+        // it AND be able to open it, or "the full history is elsewhere" is an
+        // instruction the reader cannot follow.
+        const from = this.state.session
+            ? { id: this.state.session.id, name: this.state.session.name }
+            : null;
+        // The wait is real — the ladder may do a fork, a full replay, or a
+        // briefing pass before a single token comes back — so it is shown,
+        // where the conversation is, for exactly as long as it lasts. Not a
+        // modal and not a spinner over the chat: `continuing` draws one line in
+        // the thread (`continuationStatus`), and the transcript above it stays
+        // readable for the whole wait.
+        //
+        // "Restoring" is the honest word for all three rungs: from the user's
+        // side, resume and revive are the same promise about the same
+        // conversation, and `design/resurrection-ux.md` §3.3 says the text
+        // must not change per tier — watching the ladder fall through would
+        // narrate machinery the reader cannot act on.
+        this.state.continuing = { sessionId, step: "restoring" };
+        let res;
+        try {
+            res = await rpc("/turnstone/session/continue", { session_id: sessionId });
+        } catch (error) {
+            // Every exit below clears the status line first: it describes a
+            // request that is over, and a line that outlived its request would
+            // claim work that is not happening. `failedSend` calls `fail()`,
+            // which clears `sending` — the same path an ordinary failed send
+            // takes.
+            this.state.continuing = null;
+            return this.failedSend(sessionId, body, sendFailureMessage(error));
+        }
+        if (res.error) {
+            this.state.continuing = null;
+            return this.failedSend(sessionId, body, res.error);
+        }
+        const continuation = res.continuation || {};
+        // `session_id` is never null on any branch of the chooser (a resume
+        // answers this row, a revive the new one, and `impossible` this row
+        // again), so there is nothing to fall back to but a missing key.
+        const landedId = continuation.session_id || sessionId;
+        // The rail changes shape when a revive made a row, and the header may
+        // belong to a different session, so both come from the server's answer
+        // rather than from a guess.
+        this.state.sessions = res.sessions || this.state.sessions;
+        if (landedId !== sessionId) {
+            // A revive: the user is in a NEW conversation. Navigate the way
+            // opening one does (so "back" returns to the conversation they came
+            // from), but from the payload the route already sent rather than a
+            // second round trip — this is the request that had to say which row
+            // it was.
+            if (this.state.session) {
+                this.navStack.push({
+                    id: this.state.session.id,
+                    name: this.state.session.name,
+                });
+            }
+            this.stopPolling();
+            if (res.session) {
+                this.state.session = res.session;
+            } else {
+                await this.openSession(landedId, { push: true });
+            }
+            this.loadChildren();
+            await this.loadAttachments();
+            this.rememberSession();
+            this.state.phonePane = "conversation";
+        } else if (res.session) {
+            // Same row (a resume, or nothing changed): the fresh payload is the
+            // truth about it, exactly as every other action here replaces the
+            // session with what the server returned.
+            this.state.session = res.session;
+        }
+        // What this continuation actually did, kept for the notice that follows
+        // the message (`continuationNotice`). Recorded for every path INCLUDING
+        // `impossible`, because the impossible sentence is the same kind of
+        // fact: what happened when the user pressed Send, said once, next to
+        // the message they typed.
+        this.state.lastContinuation = {
+            sessionId: landedId,
+            path: continuation.path || "impossible",
+            condensed: !!continuation.condensed,
+            reason: continuation.reason || "",
+            from,
+        };
+        if (continuation.path === "impossible") {
+            // Turnstone does not have the workstream and Odoo has no archive to
+            // rebuild it from. Nothing was changed — `path` is what says so,
+            // and the row the server named is this one — and the reason is the
+            // server's own sentence (`continue_conversation()` composes one
+            // per cause, each ending "start a new conversation instead").
+            //
+            // The typed text comes back through `failedSend`, the shipped
+            // failed-send path, and that is not negotiable: a conversation
+            // that cannot be continued is the exact moment losing the message
+            // would be worst, because the user has to retype it somewhere
+            // else. The one change from #5942's placeholder is the sentence: it
+            // is now the designed plain explanation ("it can no longer be
+            // continued", in the reader's words) rather than a server
+            // exception, with the server's specific cause after it.
+            //
+            // It is said twice on purpose, and the second time is the one that
+            // survives: `failedSend` toasts (immediate, and it says where the
+            // text went), and `continuationNotice` keeps the same sentence in
+            // the thread above the composer for as long as the restored draft
+            // is sitting there. A toast alone would leave a person with a
+            // message in the box and no explanation of why it never left.
+            this.state.continuing = null;
+            return this.failedSend(
+                landedId,
+                body,
+                _t("This conversation can no longer be continued. %(reason)s", {
+                    reason:
+                        continuation.reason ||
+                        _t("Turnstone has no workstream for it, and Odoo has no saved transcript to rebuild it from."),
+                })
+            );
+        }
+        // Still moving, in two different ways, and the line follows whichever
+        // one the user is actually watching:
+        //
+        // * a RESUME stays on the row they are already reading, whose history
+        //   is in front of them, so the continuation really is over — the send
+        //   that follows is an ordinary send and `state.sending` is its spinner.
+        // * a REVIVE puts them on a BRAND-NEW, still-empty row while the first
+        //   message travels to it, so the line stays up: without it the screen
+        //   is an empty thread and no explanation, which is exactly the
+        //   "conversation came back empty" reading the whole design forbids.
+        //   On a condensed seed it says so — that is the one moment the user is
+        //   looking at a session built from a summary, and §3.3–3.4 want that
+        //   said there rather than discovered later when the agent forgets
+        //   something.
+        this.state.continuing = landedId === sessionId
+            ? null
+            : { sessionId: landedId, step: continuation.condensed ? "condensing" : "restoring" };
+        this.maybePoll();
+        return this.deliver(landedId, body);
+    }
+
+    /**
+     * Deliver one message, the way the composer always has.
+     *
+     * Unchanged from the shipped send: `/turnstone/session/send`, the draft given
+     * back on any failure, the queue record only for a send the server said it
+     * queued. Named so the continuation path can call it after choosing the
+     * session, and so the ordinary path is a function whose body did not change.
+     */
+    async deliver(sessionId, body) {
+        this.state.sending = true;
+        this.state.draft = "";
+        this.state.lastSend = null;
+        this.state.lastQueueDrain = null;
         let res;
         try {
             res = await rpc("/turnstone/session/send", {
@@ -981,11 +1485,26 @@ export class TurnstoneChat extends RailMixin(Component) {
             // Also reached when the RPC threw, so a failed send cannot leave the
             // composer stuck in its sending state.
             this.state.sending = false;
+            // And the continuation's status line ends with the operation it
+            // describes — never left behind to claim work that is over. Null on
+            // the live path, where nothing set it.
+            this.state.continuing = null;
         }
         if (res.error) {
             // Give the text back rather than losing it.
             return this.failedSend(sessionId, body, res.error);
         }
+        // What the server did with this message, as the response announced it.
+        // Nothing is recorded for `ok` (the agent has the message; a record
+        // would have nothing to say) — only for a queue, where the promise to
+        // explain is the whole point. A refusal never reaches here: the server
+        // raised and the branch above took the text back.
+        this.state.lastSend = {
+            sessionId,
+            text: body,
+            queued: !!res.session?.has_queued_message,
+            deferred: !!res.session?.queued_deferred,
+        };
         this.state.session = res.session;
         this.state.sessions = res.sessions || this.state.sessions;
         this.rememberSession();
@@ -1023,17 +1542,203 @@ export class TurnstoneChat extends RailMixin(Component) {
         });
     }
 
+    /**
+     * Stop the turn in flight.
+     *
+     * Reachable from the header AND from the composer while `agentIsWorking`
+     * is true. Two buttons, one action: `withBusy` is what makes it impossible
+     * to fire twice — it takes the lock synchronously before the first `await`,
+     * so a second click (on either button, or from the keyboard) returns before
+     * a second request is built. The buttons also disable themselves from the
+     * same `state.busy`, which is what the person sees; the lock is what holds.
+     */
     async cancelGeneration() {
+        if (!this.state.session) {
+            return;
+        }
+        // The answer replaces `state.session`, so hold on to the conversation
+        // this click was about: an acknowledgement must describe the session
+        // that was stopped, not whichever one happens to be open when it lands.
+        const sessionId = this.state.session.id;
         await this.withBusy("stop", async () => {
-            const res = await rpc("/turnstone/session/cancel", {
-                session_id: this.state.session.id,
-            });
+            let res;
+            try {
+                res = await rpc("/turnstone/session/cancel", { session_id: sessionId });
+            } catch (error) {
+                // The call never completed: no `res.error` exists on this path.
+                return this.failedStop(stopFailureMessage(rpcFailureDetail(error)), error);
+            }
+            if (res.error) {
+                return this.failedStop(stopFailureMessage(res.error), res.error);
+            }
+            // The round trip takes time and the rail is live: by the time this
+            // lands the person may have opened another conversation. Writing the
+            // answer into `state.session` regardless would replace the session
+            // they are now reading with the one they stopped — so the assignment,
+            // and the poll that follows it, only happen while this click's
+            // conversation is still the open one. The acknowledgement names the
+            // answered session either way, so it cannot describe the wrong one.
+            const stillOpen = Boolean(this.state.session) && this.state.session.id === sessionId;
+            if (stillOpen) {
+                this.state.session = res.session;
+            }
+            this.acknowledgeStop(res.session);
+            if (stillOpen) {
+                // Keep watching. A cancel can be answered before the turn has
+                // actually unwound (the mock's 501 used to make this moot), and
+                // `stopPolling()` here left the pane frozen on a "working" screen
+                // until the user happened to click something else.
+                this.maybePoll();
+            }
+        });
+    }
+
+    /**
+     * Take back the message that is waiting — and only that message.
+     *
+     * This is NOT a second Stop. `cancelGeneration` asks Turnstone to end the
+     * turn; this asks it to retract one queued message, and it deliberately
+     * does not touch `state`, the poll loop, or the in-flight turn: the answer
+     * comes back with the session still `thinking` and the transcript
+     * unchanged, because that is what really happened.
+     *
+     * The id is the one the Remove control was DRAWN for, not one read here at
+     * click time: the two are the same in the ordinary case, and when they are
+     * not (another tab dropped or replaced the message between a poll and the
+     * click) the server refuses to guess — it does not send a stale id, and the
+     * refreshed payload says what is actually queued now.
+     *
+     * Three answers, three sentences, and only one of them is bad news:
+     *
+     * * `removed` — the queue had it. It is gone, and nothing else changed;
+     * * `not_found` — the queue did NOT have it: the running turn already took
+     *   it, which is a real race and not a failure. The message is on its way,
+     *   so this says so plainly instead of raising an error over it. An error
+     *   toast here would be actively misleading — it would read as "your click
+     *   failed" while the person's text was, in fact, being delivered;
+     * * `stale` / `busy` / `none` / `unknown` — nothing was retracted, and the
+     *   refreshed session is what says so. `busy` means a poll was applying a
+     *   response at that instant and the server declined to record an answer it
+     *   could not keep; `stale` means the queue moved on. Both are sayable as
+     *   "try again" without claiming anything about the message.
+     */
+    async removeQueued() {
+        const queued = this.queuedMessage;
+        if (!queued || !this.state.session) {
+            return;
+        }
+        const sessionId = this.state.session.id;
+        await this.withBusy("removeQueued", async () => {
+            let res;
+            try {
+                res = await rpc("/turnstone/session/cancel_queued", {
+                    session_id: sessionId,
+                    msg_id: queued.msgId,
+                });
+            } catch (error) {
+                // The call never completed, so nothing is known about what the
+                // server did with it — say that, rather than "it is gone".
+                return this.fail(sendFailureMessage(error));
+            }
             if (res.error) {
                 return this.fail(res.error);
             }
             this.state.session = res.session;
-            this.stopPolling();
+            // The turn was never stopped, so the poll loop keeps running: the
+            // next tick is how the queue it is still behind is followed.
+            this.maybePoll();
+            if (res.queue === "not_found") {
+                this.notification.add(
+                    _t(
+                        "That message is no longer waiting: the running turn had already " +
+                            "taken it. It is on its way — nothing was lost."
+                    ),
+                    { title: _t("Turnstone") }
+                );
+            } else if (res.queue === "removed") {
+                this.notification.add(
+                    _t("The queued message is taken back. The running turn was not affected."),
+                    { title: _t("Turnstone") }
+                );
+            } else if (res.queue === "busy" || res.queue === "stale") {
+                // Nothing was retracted. Said as "not now", never as "done":
+                // the control is still on screen (the message is still queued)
+                // and a second click is the right next move.
+                this.notification.add(
+                    _t(
+                        "The conversation was busy for a moment, so nothing was taken back. " +
+                            "The message is still waiting — try Remove again."
+                    ),
+                    { title: _t("Turnstone"), type: "warning" }
+                );
+            }
         });
+    }
+
+    /**
+     * Say what actually happened, from the answer rather than from the click.
+     *
+     * A cancel is a request: the server may have finished the turn, may be
+     * still unwinding it, or may have declined. Reading the predicate off the
+     * session that came back is the only honest source, and it is the same
+     * predicate the buttons read — so the toast and the controls cannot
+     * contradict each other. It is asked about the ANSWERED session rather than
+     * `this.state.session`, because the person may have opened another
+     * conversation during the round trip.
+     */
+    acknowledgeStop(answered) {
+        this.notification.add(
+            agentIsWorking(answered)
+                ? _t(
+                      "Stop sent. The agent is still winding down — Stop stays available until the turn ends."
+                  )
+                : _t("Stopped. The agent is no longer working on that turn."),
+            { title: _t("Turnstone"), type: "info" }
+        );
+    }
+
+    /**
+     * Stop did not go through: say so like a person would, and keep watching.
+     *
+     * Two departures from `fail()`, both deliberate. **The sentence is ours,
+     * not the server's** — see `stopFailureMessage`; the whole raw text goes to
+     * the console instead, which is where somebody debugging the connection
+     * will look. And **the poll loop keeps running**: a stop that failed leaves
+     * an agent working, and `fail()` stops polling, which is exactly how the
+     * user ends up staring at a stale view of a run they were trying to kill.
+     */
+    failedStop(message, detail) {
+        if (detail) {
+            console.warn("Turnstone: could not stop the agent.", detail);
+        }
+        // One notice at a time. The stylesheet centres this toast on the
+        // viewport midline, clear of the header above and the composer below;
+        // a second sticky copy would stack against the first and walk the pair
+        // back towards the header it was moved away from. It is also the better
+        // reading: the flow this notice invites is "press Stop again", so a
+        // second failure is the expected next event and it should replace the
+        // sentence, not sit on top of an identical one. `close` is idempotent,
+        // so a handle whose toast is already gone is harmless.
+        if (this._stopFailureClose) {
+            this._stopFailureClose();
+        }
+        // Sticky: this is the failure of an action taken on a running agent,
+        // and a four-second toast that scrolls away is how it gets missed.
+        this._stopFailureClose = this.notification.add(message, {
+            type: "danger",
+            title: _t("Turnstone"),
+            sticky: true,
+            // Odoo draws a notification in the web client's top-right corner,
+            // which is where the chat header keeps this notice's own retry
+            // (Stop, Retry, Rewind and Close are the header's last flex child).
+            // The class is what lifts it clear of that row, and of the
+            // composer's Stop below; see the stylesheet (OTI-5960). Everything
+            // else about this notice — the sentence, the HTTP status, the
+            // `sticky` — is unchanged, and `failedStop` is this class's only
+            // caller, so no other notification in the product moves.
+            className: "o_ts_stop_failure",
+        });
+        this.maybePoll();
     }
 
     /**
@@ -1369,13 +2074,189 @@ export class TurnstoneChat extends RailMixin(Component) {
     }
 
     /**
-     * The line under the composer.
+     * What is waiting behind the running turn, or null when nothing is.
+     *
+     * Everything here comes from the SESSION payload (#5948 made the three
+     * fields real): the send response is the only thing that announces a queue,
+     * and nothing in a poll can say a message is still held — only that no turn
+     * is in flight. So `has_queued_message` is the single switch, and when it is
+     * false this returns null and every queued surface disappears. That is the
+     * drain, and there is no second place that could keep a badge alive.
+     *
+     * `queued_deferred` is a DIFFERENT promise, not a flavour of the first one
+     * (see `architecture/queued-message-state.md` §2): an interjection is folded
+     * into the live turn, may be merged with anything else queued there, and is
+     * cut at 2,000 characters; a deferred send is parked on its own list and
+     * goes out afterwards as an ordinary full-fidelity send. Mixing the two up
+     * would tell someone their message rides along with this turn when it will
+     * arrive on its own — so the copy below is chosen by the flag, never
+     * guessed.
+     *
+     * The TEXT is only known when this browser made the send: the payload
+     * carries no queued body. A message queued from another tab, or before a
+     * reload, is still shown (the server says it is there) but without its text,
+     * rather than with a guess at what it said.
+     */
+    get queuedMessage() {
+        const session = this.state.session;
+        if (!session || !session.has_queued_message) {
+            return null;
+        }
+        const deferred = !!session.queued_deferred;
+        const last = this.state.lastSend;
+        // Only this browser's own, delivered send, and only in the conversation
+        // it was typed in. A send that FAILED is deliberately never written
+        // here (`send()` does not record one), so a refused message can never be
+        // drawn as waiting.
+            const own =
+                last && last.sessionId === session.id && last.queued ? last : null;
+        const full = (own && own.text) || "";
+        // A queued INTERJECTION is cut at exactly 2,000 characters, silently
+        // (measured, OTI-5828). Show the cut where the promise is made, so the
+        // person sees what will actually be sent rather than what they typed.
+        const chars = full ? Array.from(full) : [];
+        const limit = 2000;
+        const cut = !deferred && chars.length > limit;
+        const shown = cut ? chars.slice(0, limit).join("") : full;
+        return {
+            deferred,
+            // The id `DELETE .../send` takes, straight from the payload — the
+            // ONLY thing that says WHICH message to retract (1.8.3
+            // `DequeueRequest`). Null means the server queued it without an id
+            // and there is nothing Remove could name, so the control is not
+            // drawn rather than drawn dead.
+            msgId: session.queued_msg_id || null,
+            text: shown,
+            fullLength: chars.length,
+            cut,
+            limit,
+            // Two promises, two headlines. Both begin "Queued", because both are
+            // facts about the same thing: the agent has not seen this yet.
+            title: deferred
+                ? _t("Queued — held until the running turn finishes, then sent on its own")
+                : _t("Queued — handed to the agent when the current step finishes"),
+            promise: deferred
+                ? _t(
+                      "Held on the deferred-send list, not in the turn: it goes out afterwards as an " +
+                          "ordinary message of its own, with its full text."
+                  )
+                : _t(
+                      "In the running turn's interjection queue: it does not arrive as a message of " +
+                          "its own, and it is not acknowledged separately."
+                  ),
+            merge: deferred
+                ? null
+                : _t(
+                      "If another follow-up is sent before this one lands, the two arrive as ONE " +
+                          "message, joined together — not as two."
+                  ),
+            // What the composer strip adds beyond the promise line. Nothing for
+            // an interjection: the composer's own note, a few pixels below the
+            // strip, already states the coalescing and the 2,000-character cut,
+            // and saying it twice in two adjacent boxes reads as noise rather
+            // than as care.
+            stripNote: deferred
+                ? _t(
+                      "Deferred sends keep their full text. They are held in the server's memory " +
+                          "though: a restart before dispatch loses them."
+                  )
+                : null,
+            truncation: deferred
+                ? _t(
+                      "Deferred sends keep their full text. They are held in the server's memory " +
+                          "though: a restart before dispatch loses them."
+                  )
+                : _t(
+                      "A queued message is cut at 2,000 characters, silently — no warning, no marker."
+                  ),
+            // The tooltip for the Remove control, which has to carry the one
+            // fact that separates it from Stop: the turn keeps running. Said on
+            // the control itself, because "Remove" beside a Stop in the same
+            // header would invite the reading that they are the same act.
+            removeTitle: deferred
+                ? _t("Take this message back — the running turn is not affected")
+                : _t(
+                      "Take this message back. The running turn is not stopped, and the agent is " +
+                          "not told: only this message stops waiting."
+                  ),
+        };
+    }
+
+    /**
+     * The line under the composer when the next send would be QUEUED.
+     *
+     * Stated before the send, because the coalescing and the 2,000-character cut
+     * are facts about what the message becomes, and a disclosure that arrives
+     * with the receipt is a disclosure after the loss. Only two states can queue
+     * a send — `thinking` (a turn is running) and `attention` (a tool call is
+     * parked and the turn is not finished) — which is the same pair the server's
+     * own `_state_in_flight` uses to keep the flag; anything else dispatches a
+     * fresh turn and needs no warning.
+     */
+    get queueDisclosure() {
+        const state = this.state.session?.state;
+        if (state !== "thinking" && state !== "attention") {
+            return null;
+        }
+        const typed = Array.from(this.state.draft || "").length;
+        if (typed > 2000) {
+            // The exact number, when the draft is already over the line: a
+            // general warning beside a 2,400-character message understates it.
+            // Formatted with the reader's own separators, because the limit
+            // beside it is written "2,000" and two spellings of a number in one
+            // sentence is how a person starts doubting both.
+            //
+            // "If it is folded", not "it is": which of the two promises this
+            // send gets is the SERVER's decision, made from the state it holds
+            // when the request lands — the browser only knows a queue is
+            // possible. A deferred send keeps its full text, so claiming the
+            // cut would be a promise broken in the user's favour and a warning
+            // they would learn to ignore.
+            return _t(
+                "The agent is working, so sending this queues it: %(count)s characters, cut to 2,000 " +
+                    "if it is folded into the turn — and merged with any other follow-up into one " +
+                    "message.",
+                { count: typed.toLocaleString() }
+            );
+        }
+        return _t(
+            "The agent is working — a message sent now is queued: it may be merged with another " +
+                "follow-up into one message, and is cut at 2,000 characters."
+        );
+    }
+
+    /**
+     * The line under the composer, once.
      *
      * The keyboard convention is worth stating once (Enter sends, which is not
      * every app's choice) and so is the attach limit, because both are things a
      * person otherwise discovers by losing a message or a file.
+     *
+     * Two other sentences take this slot, both about the queue and both true for
+     * a moment: the warning that the next send will be queued (`queueDisclosure`,
+     * before the send) and the end of a wait this browser watched
+     * (`lastQueueDrain`, after it). They replace the hints rather than stacking
+     * under them: the slot is where someone looks after typing, and three lines
+     * of small print there is a wall. Stop's own acknowledgement (OTI-5949) is
+     * the fourth, and it outranks all of them: it answers a click that just
+     * happened, and `state.busy` carries it for the half-second it is true, so
+     * the queue's sentence is back before anyone could read both.
      */
     get composerNote() {
+        // An acknowledgement at the point of the click, from the same state the
+        // button spins on: the person who pressed Stop reads the answer under
+        // the control they pressed, not in a corner of the screen.
+        if (this.state.busy === "stop") {
+            return _t("Stopping — cancelling the turn now.");
+        }
+        const drain = this.drainNote;
+        if (drain) {
+            return drain;
+        }
+        const queued = this.queueDisclosure;
+        if (queued) {
+            return queued;
+        }
         const keys = _t("Enter to send · Shift+Enter for a new line");
         if (!this.state.session?.supports_attachments) {
             return keys;
@@ -1384,24 +2265,90 @@ export class TurnstoneChat extends RailMixin(Component) {
     }
 
     /**
-     * Whether the composer must not accept a message, and why.
+     * "Waiting is over" — for the conversation it happened in, until the next
+     * send.
      *
-     * A closed session already had its own line; this adds the archived one.
-     * The server refuses a send to a forgotten workstream with a `UserError`
-     * (the honest error, kept), but offering a live-looking composer over a
-     * record of a dead conversation is exactly "presenting history as live" —
-     * the person types, presses send, and learns from a toast that the session
-     * they thought they were in does not exist. Saying it up front is the same
-     * fact, told before the mistake instead of after it.
+     * The drain is a transition this component can SEE (the flag went from true
+     * to false while the same conversation was open), so the wait ends with a
+     * sentence instead of the strip silently vanishing. It is deliberately not a
+     * claim that the message arrived: the API does not report what happened to a
+     * held message, only that no turn is in flight any more, so the one thing
+     * that can be checked is the transcript — and when the text is there, it is
+     * said as evidence rather than as a promise kept.
      */
-    get composerLocked() {
-        if (this.state.session?.state === "closed") {
-            return _t("This conversation is closed — it cannot take a new message.");
+    get drainNote() {
+        const drain = this.state.lastQueueDrain;
+        if (!drain || !this.state.session || drain.sessionId !== this.state.session.id) {
+            return null;
         }
-        if (this.archivedTranscript) {
-            return _t("This is an archived conversation — Turnstone no longer has this workstream, so it cannot take a new message.");
+        if (drain.seen) {
+            return _t("Your queued message is no longer waiting — it is in the thread above.");
         }
-        return null;
+        if (drain.text) {
+            return _t(
+                "Your queued message is no longer waiting: the turn finished, but its text is not in " +
+                    "the thread — Turnstone does not report whether a held message was handed over or " +
+                    "dropped with the turn."
+            );
+        }
+        return _t(
+            "The message that was waiting is no longer waiting: the turn finished. Turnstone does not " +
+                "report whether it was handed over or dropped with the turn."
+        );
+    }
+
+    /**
+     * Does this conversation need carrying on before it can take a message?
+     *
+     * Two states, and they are different questions with the same answer:
+     *
+     * * **`closed`** — the remote workstream was closed. Turnstone may still
+     *   have it (resume, perfect and free) or not (revive from the archive);
+     *   which one applies is decided server-side, not here.
+     * * **an archived transcript** (`archive.available`) — Turnstone answered
+     *   404 for the workstream and what is on screen is Odoo's own copy. The
+     *   only way forward is the archive path.
+     *
+     * The `state === 'closed'` arm used to LOCK the composer with a refusal
+     * ("This conversation is closed — it cannot take a new message"), and the
+     * archived arm did the same. Both were true about the send path they were
+     * written against and both were the wrong answer to the owner's actual
+     * request — pick the conversation back up — so they became a signal to
+     * CONTINUE instead (`design/resurrection-ux.md` §2: typing the reply IS
+     * the continue affordance, so there is no second button).
+     *
+     * Deliberately not `active === false`. Archiving a row is the user's own
+     * tidying of the sidebar (`action_archive`): the remote workstream keeps
+     * running and a message sent to it arrives normally. It never locked the
+     * composer and it does not start now.
+     */
+    get continuesOnSend() {
+        const session = this.state.session;
+        if (!session) {
+            return false;
+        }
+        return session.state === "closed" || !!this.archivedTranscript;
+    }
+
+    /**
+     * What the composer promises, in the words of the thing it will do.
+     *
+     * A live conversation still asks for a task ("Ask the agent to do
+     * something…") — that is what it is for. A closed or archived one is being
+     * picked back up, so the copy says so plainly rather than in the language
+     * of refusal; the one sentence the old lock said is gone everywhere, and
+     * this is its replacement in the only slot a person reads before typing.
+     *
+     * It does not promise HOW the continuation will happen (resume or revive,
+     * condensed or whole). That is the server's decision, it is not known until
+     * Send is pressed, and describing it here would be a promise made on the
+     * client's guess — #5943 owns the disclosure that says what actually
+     * happened.
+     */
+    get composerPlaceholder() {
+        return this.continuesOnSend
+            ? _t("Continue this conversation…")
+            : _t("Ask the agent to do something…");
     }
 
     /** The header glyph: the same initial the rail's row draws for this session. */
@@ -1520,6 +2467,155 @@ export class TurnstoneChat extends RailMixin(Component) {
     }
 
     /**
+     * What the continuation is doing right now, or null when it is not running.
+     *
+     * Criterion 2 of #5943: while the ladder runs, the user sees it — one line,
+     * in the thread, where the conversation is. `design/resurrection-ux.md` §3.2
+     * is explicit that this is the one honest wait in the flow (a resume may
+     * fork, a revive replays or briefs), and equally explicit that it must not
+     * be a modal, a toast, or a spinner over the whole chat: the transcript
+     * above stays readable throughout, which is the property that makes
+     * reopening a three-week-old conversation feel like opening a chat rather
+     * than waiting for a restore.
+     *
+     * Two states, both from `state.continuing` (set by `sendContinuing`):
+     *
+     * * `restoring` — the request is in flight. Covers every rung, because the
+     *   ladder's tiers are the server's business and §3.3 says the text must
+     *   not change per tier; naming a rung here would narrate machinery the
+     *   reader cannot act on and would leak a decision that has not been made
+     *   yet when the request goes out.
+     * * `condensing` — the answer came back and it was condensed, and the
+     *   first message is still being delivered to the new session. This is
+     *   the only moment "condensing" is TRUE rather than a guess: `condensed`
+     *   is the server's own field, read from the stored `revive_tier`
+     *   (`CONDENSED_TIERS`), so the line can never claim a summary that did not
+     *   happen.
+     *
+     * Never drawn as an error and never with a colour of its own: this is a
+     * sentence about time passing, not a fault.
+     */
+    get continuationStatus() {
+        const continuing = this.state.continuing;
+        if (!continuing) {
+            return null;
+        }
+        // A wait belongs to the conversation that asked for it. The request can
+        // outlive a navigation (the sidebar stays usable while a send is in
+        // flight), and a "Restoring…" left on screen under a DIFFERENT thread
+        // would describe work that is not happening here.
+        if (!this.state.session || continuing.sessionId !== this.state.session.id) {
+            return null;
+        }
+        return {
+            restoring: _t("Restoring this conversation…"),
+            condensing: _t("Condensing a long conversation…"),
+        }[continuing.step] || null;
+    }
+
+    /**
+     * What the last continuation did to the conversation now open, or null.
+     *
+     * Criterion 3 of #5943, and the half `design/resurrection-ux.md` warns
+     * about hardest: **a summary must never look like a full transcript.** The
+     * archived history is what is on screen (Odoo's copy, rendered before any
+     * Turnstone call — §1, criterion 4), and the agent that answers the new
+     * message may have been given only a briefing of it (§3.4, tier 3/4). Say
+     * which one, next to the message, once: the reader is then told that the
+     * agent may not remember something, and that the truth is still above them
+     * to scroll.
+     *
+     * Three outcomes, three sentences, and an honest fourth for nothing:
+     *
+     * * `resumed` — Turnstone still had the workstream. Nothing was
+     *   compressed and nothing needs saying, so this returns null: a notice on
+     *   every continuation would be noise on the happy path.
+     * * `revived`, not condensed — the whole transcript was replayed. Worth
+     *   one line, because the conversation the user is in is a NEW row built
+     *   from the old one (`§4`), and knowing that explains the fresh thread.
+     * * `revived`, condensed — the sentence this whole state exists for.
+     * * `impossible` — the explanation stays in the thread for as long as the
+     *   restored draft is in the composer, rather than only in a toast that
+     *   has already faded by the time the user reads the box.
+     *
+     * Scoped to `sessionId`: a fact about one row must not follow the user into
+     * another conversation. `path` is `revived` on the NEW row for a revive, and
+     * that is the row `sendContinuing` navigates to, so the scope is the row the
+     * notice describes rather than the one the send started on.
+     */
+    get continuationNotice() {
+        const last = this.state.lastContinuation;
+        if (!last || !this.state.session || last.sessionId !== this.state.session.id) {
+            return null;
+        }
+        if (last.path === "impossible") {
+            // The same sentence `failedSend` toasted, kept where the draft is.
+            return {
+                kind: "impossible",
+                text: _t("This conversation can no longer be continued. %(reason)s", {
+                    reason:
+                        last.reason ||
+                        _t("Turnstone has no workstream for it, and Odoo has no saved transcript to rebuild it from."),
+                }),
+            };
+        }
+        if (last.path !== "revived") {
+            // Resumed: Turnstone still had the workstream, the full transcript
+            // went back with the message, and there is nothing to disclose. The
+            // status line is gone because the work is done — a notice here would
+            // announce a non-event.
+            return null;
+        }
+        if (last.condensed) {
+            // The one the design insists on, and the reason it insists: the
+            // agent was re-briefed from a SUMMARY, so it may not answer "what
+            // did you tell me earlier" from the same words the user remembers.
+            // — and the codebase's own builder confirms what that summary is: a
+            // shape assembled without a model pass (`_seed_briefing`), not a
+            // narrative. So the notice names the loss rather than softening it.
+            //
+            // The second half is the half §3.4 requires: the full transcript
+            // is NOT gone. Where it is depends on the path, and the two are
+            // different — a resume never condenses (the chooser says so), so
+            // this is always a revive and the full history is on the OLD row,
+            // one click back in the rail, named here so the instruction is
+            // followable rather than vague. It is never this thread: the new
+            // session starts empty by construction (`_revive_closed` copies no
+            // messages), and pretending otherwise would be the summary
+            // masquerading as the transcript.
+            const where = last.from?.name
+                ? _t(
+                      "The full conversation is still saved in “%(name)s” — open it from the sidebar to read the whole transcript.",
+                      { name: last.from.name }
+                  )
+                : _t(
+                      "The full conversation is still saved — open it from the sidebar to read the whole transcript."
+                  );
+            return {
+                kind: "condensed",
+                text: `${_t(
+                    "Earlier conversation summarised. This new session was briefed from a summary of the conversation, not the whole of it — the agent may not remember every detail."
+                )} ${where}`,
+                openId: last.from?.id || null,
+                openLabel: last.from?.name || "",
+            };
+        }
+        return {
+            kind: "replayed",
+            text: last.from?.name
+                ? _t(
+                      "Continued from “%(name)s” — this is a new session, seeded with the full transcript of that one.",
+                      { name: last.from.name }
+                  )
+                : _t(
+                      "Continued from the archived conversation — this is a new session, seeded with the full transcript of that one."
+                  ),
+            openId: last.from?.id || null,
+            openLabel: last.from?.name || "",
+        };
+    }
+
+    /**
      * The line above an archived transcript, or null when the thread is live.
      *
      * Quiet on purpose: a marker, not an alert. It answers the one question a
@@ -1567,6 +2663,12 @@ export class TurnstoneChat extends RailMixin(Component) {
             draft: _t("Not started"),
             idle: _t("Ready"),
             thinking: _t("Working…"),
+            // Present for completeness rather than for today: `_map_state`
+            // currently folds `running` into `thinking`, so the header only
+            // shows this the day that map learns the distinction. Without it,
+            // a `running` session would print its own raw state word in the
+            // header — which is how "running" ends up on screen as "running".
+            running: _t("Running a tool…"),
             attention: _t("Waiting for you"),
             error: _t("Error"),
             closed: _t("Closed"),

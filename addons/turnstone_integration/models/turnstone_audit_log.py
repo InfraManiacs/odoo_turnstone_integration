@@ -34,6 +34,8 @@ class TurnstoneAuditLog(models.Model):
             ("session_retry", "Retried a turn"),
             ("session_rewind", "Rewound a turn"),
             ("session_close", "Closed a session"),
+            ("session_resume", "Continued a session (resumed)"),
+            ("session_revive", "Continued a session (revived)"),
             ("session_rename", "Renamed a conversation"),
             ("session_archive", "Archived a conversation"),
             ("session_unarchive", "Restored a conversation"),

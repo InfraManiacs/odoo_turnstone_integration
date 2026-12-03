@@ -243,12 +243,14 @@
                 </div>
 
                 <t t-else="">
-                    <!-- `railVisibleGroups`, not `railGroups`: any section with
-                         no rows is dropped before a header is drawn for it
-                         (OTI-5932). A label, a count of 0 and a chevron that
-                         opens onto nothing is the one shape worse than a long
-                         list — and a group the caller made and never filled is
-                         a normal thing to have. -->
+                    <!-- `railVisibleGroups`: a section with nothing under it is not
+                         drawn — a label with a count of 0 and a chevron that opens
+                         onto nothing is the one shape worse than a long list
+                         (OTI-5932). The exception is a folder the caller made:
+                         it exists because they created it, not because a row
+                         claims it, so it is drawn empty, with its `0`, until
+                         something is filed into it (OTI-5956). `railVisibleGroups`
+                         is where that distinction lives, not here. -->
                     <t t-foreach="this.railVisibleGroups" t-as="group" t-key="group.key">
                         <div class="o_ts_rail_group">
                             <!-- The label is the section's control, so it is a
@@ -278,12 +280,15 @@
                                       t-out="this.railGroupCollapsed(group) ? 'Collapsed' : 'Expanded'"/>
                                 <span class="o_ts_rail_group_name" t-out="group.label"/>
                                 <!-- The count stays while the section is
-                                     folded, and it is why a folded section
-                                     cannot be mistaken for an empty one: a
-                                     heading that says "238" is a list you can
-                                     open. Same reason it never reads "0" — a
-                                     section with no rows has no header at all
-                                     (`railVisibleGroups`). -->
+                                     folded, and it is what a folded section
+                                     is legible by: a heading that says "238"
+                                     is a list you can open. It reads `0` on one
+                                     kind of section only — a folder the caller
+                                     made and has not filled yet — which is how
+                                     an empty folder says "nothing filed here"
+                                     instead of vanishing (OTI-5956). Every
+                                     derived section with no rows is not drawn
+                                     at all (`railVisibleGroups`). -->
                                 <span class="o_ts_rail_count" t-out="group.rows.length"/>
                                 <!-- The mockup's badge, and the whole point of it:
                                      this list is a note this browser keeps, not a
@@ -295,6 +300,17 @@
                             </button>
 
                             <t t-if="!this.railGroupCollapsed(group)">
+                                <!-- An empty folder opened onto nothing is a
+                                     dead end; say what fills it, in the section
+                                     it belongs to and only while there is
+                                     nothing to list (OTI-5956). A derived
+                                     section never reaches this: it is not drawn
+                                     empty at all. -->
+                                <div t-if="group.mine and !group.rows.length"
+                                     class="o_ts_rail_group_none">
+                                    Nothing filed here yet — open a conversation's
+                                    ··· menu and choose <b>File in a group</b>.
+                                </div>
                                 <t t-foreach="group.rows" t-as="row" t-key="row.id">
                                     <!-- The row is a list item, not a button: a
                                          button cannot contain the kebab button, and
@@ -637,13 +653,22 @@
                         </div>
                     </div>
                     <div class="o_ts_head_acts">
-                        <button t-if="state.session.state === 'thinking'"
+                        <!-- Stop is drawn from `agentIsWorking`, never from a
+                             state string. It used to be `t-if="state.session.state
+                             === 'thinking'"`, which hid the one control a person
+                             needs on a runaway agent in every other working state
+                             — a session parked on an approval, or any state the
+                             server reports that Odoo's map has not learned yet
+                             (OTI-5947 §3.6). The composer has a second Stop from
+                             the same predicate; see `o_ts_working` below for why
+                             it lives there too. -->
+                        <button t-if="this.agentIsWorking"
                                 class="o_ts_head_act o_ts_head_act_text"
                                 t-att-disabled="state.busy"
                                 t-on-click="() => this.cancelGeneration()"
-                                title="Stop the turn in flight">
+                                title="Stop this turn">
                             <i t-if="state.busy === 'stop'" class="fa fa-circle-o-notch fa-spin"/>
-                            Stop
+                            <t t-out="state.busy === 'stop' ? 'Stopping…' : 'Stop'"/>
                         </button>
                         <button t-if="state.session.state === 'idle'"
                                 class="o_ts_head_act"
@@ -787,14 +812,19 @@
                             </div>
                         </t>
 
-                        <!-- Working, now. Same well as a folded run so the eye
-                             reads it as more of the same machinery — but with
-                             no disclosure, because there is nothing stored
-                             inside it to reveal yet. `activity` is the
-                             server's own description of what the agent is
-                             doing; with none, it says only that it is
-                             working. -->
-                        <div t-if="state.session.state === 'thinking'" class="o_ts_think o_ts_think_live">
+                        <!-- Working, now. The same well as a folded run so the
+                             eye reads it as more of the same machinery — but
+                             with no disclosure, because there is nothing stored
+                             inside it to reveal yet. `activity` is the server's
+                             own description of what the agent is doing; with
+                             none, it says only that it is working.
+
+                             Keyed to `showLiveWell` rather than to one state
+                             string: the transcript's working line and the Stop
+                             button then agree, and the approval case is left to
+                             the card below it, which already says what is being
+                             waited on. -->
+                        <div t-if="this.showLiveWell" class="o_ts_think o_ts_think_live">
                             <div class="o_ts_think_sum o_ts_think_sum_static">
                                 <span class="o_ts_think_dot" aria-hidden="true"/>
                                 <span class="o_ts_think_sum_text">
@@ -858,6 +888,137 @@
                             </div>
                         </t>
                     </div>
+
+                    <!-- The message that is WAITING, as a turn of its own.
+                         Its own element, not a `.o_ts_turn_user` with a badge:
+                         a delivered turn and a waiting one must not be the
+                         same object in the transcript, because a person must
+                         never believe a message was acted on while it is still
+                         waiting. No bubble and no card on the text — the
+                         caption around it is the status, drawn quietly the way
+                         the "Working…" well is: this is something the system
+                         is holding, not something the agent said.
+
+                         `queuedMessage` returns null the moment the payload's
+                         `has_queued_message` goes false, and this block goes
+                         with it — this row and the strip above the composer
+                         are the same fact, so they cannot disagree and
+                         neither can outlive the queue. -->
+                    <t t-if="this.queuedMessage">
+                        <t t-set="queued" t-value="this.queuedMessage"/>
+                        <div class="o_ts_queued_turn">
+                            <div class="o_ts_queued_head">
+                                <span class="o_ts_queued_pill"
+                                      t-att-class="'o_ts_queued_pill_' + (queued.deferred ? 'deferred' : 'folded')"
+                                      t-out="queued.deferred ? 'QUEUED · DEFERRED' : 'QUEUED'"/>
+                                <span class="o_ts_queued_head_text" t-out="queued.title"/>
+                            </div>
+                            <div t-if="queued.text" class="o_ts_queued_said"
+                                 t-out="queued.text"/>
+                            <div t-else="" class="o_ts_queued_said o_ts_queued_said_none">
+                                Your message is waiting here. This browser did not send it (another
+                                tab or window did), so it cannot show the text.
+                            </div>
+                            <!-- The cut, said on the thing it happened to. -->
+                            <div t-if="queued.cut" class="o_ts_queued_cut">
+                                Shown to 2,000 characters — that is where a queued message is
+                                cut, whatever the rest of it said.
+                            </div>
+                            <div class="o_ts_queued_promise" t-out="queued.promise"/>
+                            <div t-if="queued.merge" class="o_ts_queued_promise"
+                                 t-out="queued.merge"/>
+                            <div class="o_ts_queued_promise" t-out="queued.truncation"/>
+                            <!-- Remove, on the row that IS the message it takes
+                                 back: this is where a person is looking when
+                                 they decide they did not mean to send it.
+                                 Deliberately NOT in the header beside Stop —
+                                 a Stop is the opposite act (it ends the turn),
+                                 and two controls that look alike and do
+                                 opposite things is how someone kills a turn
+                                 they meant to keep.
+
+                                 Drawn only when the payload carried a
+                                 `queued_msg_id`: `DequeueRequest` requires
+                                 one, so without it there is nothing to name
+                                 and a control that cannot work is worse than
+                                 no control. Both surfaces are inside
+                                 `queuedMessage`, so it disappears with the
+                                 queue it belongs to. -->
+                            <div t-if="queued.msgId" class="o_ts_queued_acts">
+                                <button type="button" class="o_ts_queued_remove"
+                                        t-att-disabled="state.busy"
+                                        t-att-title="queued.removeTitle"
+                                        aria-label="Remove the queued message"
+                                        t-on-click="() => this.removeQueued()">
+                                    <i t-if="state.busy === 'removeQueued'"
+                                       class="fa fa-circle-o-notch fa-spin"/>
+                                    <span t-out="state.busy === 'removeQueued' ? 'Removing…' : 'Remove'"/>
+                                </button>
+                                <!-- Said next to the control, not in a tooltip:
+                                     the difference between this and Stop is the
+                                     whole safety property of the feature. -->
+                                <span class="o_ts_queued_remove_note">
+                                    This takes back the waiting message only — the running turn
+                                    keeps going.
+                                </span>
+                            </div>
+                        </div>
+                    </t>
+
+                    <!-- Restoring, now. The one wait in the resurrection flow
+                         that is honest (`design/resurrection-ux.md` §3.2), so it
+                         is shown — in the thread, where the message will land,
+                         and nowhere else. Not a modal, not a toast, not a
+                         spinner over the chat: everything above this line stays
+                         scrollable and readable for the whole wait, which is the
+                         property that makes reopening an old conversation feel
+                         like opening a chat rather than waiting for a restore.
+
+                         `role="status"` so a screen reader is told the wait
+                         started and ended without stealing focus. The text does
+                         not change per rung of the ladder — the reader is not
+                         shown which tier fell through (§3.3) — it changes once,
+                         and only when the answer says the new session was built
+                         from a summary.
+
+                         Drawn from `state.continuing` alone, which
+                         `sendContinuing()` sets before the request and clears
+                         on every exit, so the line cannot outlive the work it
+                         describes. -->
+                    <div t-if="this.continuationStatus" class="o_ts_restoring" role="status">
+                        <span class="o_ts_restoring_dot" aria-hidden="true"/>
+                        <span class="o_ts_restoring_text" t-out="this.continuationStatus"/>
+                    </div>
+
+                    <!-- What the continuation did, once it is done, kept in the
+                         thread rather than only in a toast: a summary must never
+                         look like a full transcript (§3.4), and on the
+                         `impossible` path the explanation has to stay next to
+                         the draft it gave back. Quiet — the guard-note idiom,
+                         not an alert — because none of these is a fault except
+                         the last one, and even that is a sentence about the
+                         conversation rather than a system error. -->
+                    <t t-if="this.continuationNotice">
+                        <t t-set="contNote" t-value="this.continuationNotice"/>
+                        <div class="o_ts_cont_note" role="note"
+                             t-att-class="'o_ts_cont_note_' + contNote.kind">
+                            <span class="o_ts_cont_note_text" t-out="contNote.text"/>
+                            <!-- The design's "↪ Continued from ‹old name›" chip
+                                 (§4): the archived transcript is NOT in this
+                                 thread — a revive makes a new, empty row — so
+                                 "the full history is saved" needs a control
+                                 that actually opens it. Without this the notice
+                                 would tell a reader where the truth is and then
+                                 leave them to hunt a possibly-archived row by
+                                 name. Same slot as the text, not a button in a
+                                 toolbar: it belongs to the sentence. -->
+                            <button t-if="contNote.openId" type="button"
+                                    class="o_ts_cont_note_open"
+                                    t-on-click="() => this.openSession(contNote.openId)">
+                                <t t-out="contNote.openLabel"/>
+                            </button>
+                        </div>
+                    </t>
                 </div>
 
                 <!-- Subagents. A coordinator delegates; this is where the work
@@ -938,9 +1099,83 @@
                      restyled into one pill. No mic (no speech capture exists)
                      and no suggestion chips (nothing produces them). The
                      textarea stays a textarea: Shift+Enter must not send. -->
+
+                <!-- What you sent is WAITING, said where you are looking after
+                     sending rather than only in the thread above: the transcript
+                     scrolls and the composer does not, so this is the copy that
+                     is always in the same place. Drawn from
+                     `has_queued_message` alone — the flag #5948 made real and
+                     the sync clears when the turn ends — so it cannot get stuck
+                     and there is no second badge that could.
+
+                     No Remove: that is #5951. This says what the promise is,
+                     not how to withdraw from it. -->
+                <t t-if="this.queuedMessage">
+                    <t t-set="queuedStrip" t-value="this.queuedMessage"/>
+                    <div class="o_ts_queued_strip" role="status">
+                        <div class="o_ts_queued_strip_line">
+                            <span class="o_ts_queued_pill"
+                                  t-att-class="'o_ts_queued_pill_' + (queuedStrip.deferred ? 'deferred' : 'folded')"
+                                  t-out="queuedStrip.deferred ? 'QUEUED · DEFERRED' : 'QUEUED'"/>
+                            <span class="o_ts_queued_strip_title" t-out="queuedStrip.title"/>
+                        </div>
+                        <!-- Only what this box adds. For an interjection that is
+                             nothing: the composer's own note, a few pixels
+                             below, already says the merge and the 2,000-character
+                             cut, and repeating it here is two adjacent boxes
+                             saying the same sentence. Deferred has a fact the
+                             composer note does not (full text, in memory only),
+                             so it is said once, here. -->
+                        <div class="o_ts_queued_strip_truth" t-out="queuedStrip.promise"/>
+                        <div t-if="queuedStrip.stripNote" class="o_ts_queued_strip_truth"
+                             t-out="queuedStrip.stripNote"/>
+                    </div>
+                </t>
+
                 <footer class="o_ts_composer">
-                    <div class="o_ts_pill"
-                         t-att-class="{ 'o_ts_pill_off': this.composerLocked }">
+                    <!-- The working bar: what the agent is doing, and the
+                         control that stops it, immediately above the input.
+
+                         WHY HERE, and not only in the header. The header's
+                         actions are a row of small controls competing with
+                         Retry, Rewind and Close, and reaching them means aiming
+                         at a 34px target at the top of a pane that is read from
+                         the bottom. The composer footer is `flex: 0 0 auto` —
+                         it never scrolls away with the thread — and it is where
+                         the hand already is while reading and typing. So the
+                         stop that a person reaches for mid-run is under the
+                         text they are reading, beside the input they were about
+                         to use, and it is a labelled control rather than a
+                         glyph in a row of glyphs.
+
+                         Drawn from `agentIsWorking` — ONE predicate, the same
+                         one the header, the transcript's live line and the
+                         acknowledgement toast read. While `state.busy` is
+                         `stop` it disables and says "Stopping…", which is the
+                         immediate acknowledgement; `withBusy` is what actually
+                         guarantees it cannot fire twice. -->
+                    <div t-if="this.agentIsWorking" class="o_ts_working">
+                        <span class="o_ts_working_dot" aria-hidden="true"/>
+                        <span class="o_ts_working_text" t-out="this.workingLine"/>
+                        <button type="button" class="o_ts_working_stop"
+                                t-att-disabled="state.busy"
+                                t-on-click="() => this.cancelGeneration()"
+                                title="Stop this turn">
+                            <i t-if="state.busy === 'stop'"
+                               class="fa fa-circle-o-notch fa-spin" aria-hidden="true"/>
+                            <svg t-else="" viewBox="0 0 24 24" aria-hidden="true">
+                                <rect x="7" y="7" width="10" height="10" rx="1.5"
+                                      fill="currentColor"/>
+                            </svg>
+                            <t t-out="state.busy === 'stop' ? 'Stopping…' : 'Stop'"/>
+                        </button>
+                    </div>
+                    <!-- No dimming class on the pill. Its faded state was the
+                         closed/archived LOCK (OTI-5942 removed it): a closed or
+                         archived conversation is now the one this composer
+                         exists to carry on, so drawing it faded would say
+                         "unavailable" about the thing it is for. -->
+                    <div class="o_ts_pill">
                         <label t-if="state.session.supports_attachments"
                                class="o_ts_pill_plus"
                                title="Attach a file — images, PDF, text/CSV/JSON">
@@ -954,11 +1189,10 @@
                                    t-on-change="(ev) => this.onFilesPicked(ev)"/>
                         </label>
                         <textarea class="o_ts_pill_input" rows="1"
-                                  placeholder="Ask the agent to do something…"
+                                  t-att-placeholder="this.composerPlaceholder"
                                   aria-label="Message this agent"
                                   t-model="state.draft"
-                                  t-on-keydown="(ev) => this.onKeydown(ev)"
-                                  t-att-disabled="this.composerLocked"/>
+                                  t-on-keydown="(ev) => this.onKeydown(ev)"/>
                         <button type="button" class="o_ts_pill_send"
                                 aria-label="Send" title="Send — Enter · Shift+Enter for a new line"
                                 t-att-disabled="state.sending or state.busy or !state.draft.trim()"
@@ -974,8 +1208,7 @@
                          upload cannot take, said beside the button rather than
                          discovered on failure. -->
                     <div class="o_ts_composer_note">
-                        <span t-if="this.composerLocked" t-out="this.composerLocked"/>
-                        <span t-else="" t-out="this.composerNote"/>
+                        <span t-out="this.composerNote"/>
                     </div>
                 </footer>
             </t>
