@@ -406,7 +406,7 @@ class TestHeadlessPoll(HeadlessPollCase):
         )
 
     def test_closed_and_remote_gone_sessions_are_skipped(self):
-        """The two states the ticket names: finished, and already lost."""
+        """The two answers the ticket names: finished, and already lost."""
         self._seed_pending(ws_id="ws-closed")
         closed = self._session(ws_id="ws-closed", state="closed")
 
@@ -426,6 +426,32 @@ class TestHeadlessPoll(HeadlessPollCase):
         self.assert_mirrored_pending(live)
         self.assertFalse(closed.has_pending_approval)
         self.assertFalse(gone.has_pending_approval)
+
+    def test_an_error_session_is_still_polled(self):
+        """`error` is a failed TURN, not a closed question — so it is read.
+
+        Deliberately separate from the closed/gone case above, and deliberately
+        WITHOUT `remote_gone`: a session that only ever appears in these tests
+        alongside `remote_gone=True` cannot tell the two rules apart, and adding
+        `error` to `POLL_SKIP_STATES` would still pass. Turnstone reports a
+        failed turn as `error` too, a turn can be retried, and the poll is how a
+        recovered session's approval reaches Odoo — so skipping it would blind
+        the poll to exactly the run that needs a person.
+        """
+        self._seed_pending(ws_id="ws-errored")
+        errored = self._session(ws_id="ws-errored", state="error")
+        self._done_run(errored, key="event:errored")
+
+        self.assertFalse(errored.remote_gone, "the fixture already reads as gone")
+
+        polled = self.env[RUN]._poll_launched_sessions()
+
+        self.assertEqual(
+            polled.session_id, errored,
+            "an `error` session was skipped; a failed turn that recovers is "
+            "exactly what this poll exists to notice",
+        )
+        self.assert_mirrored_pending(errored)
 
     def test_the_batch_is_bounded_and_rotates(self):
         """A ceiling, and a rotation: newest-first would starve the backlog.
