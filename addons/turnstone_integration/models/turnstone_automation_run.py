@@ -43,10 +43,21 @@ WHAT A STATE MEANS — AND WHAT IT DOES NOT
 The states describe the *launch*, not the agent's work. `done` means "a
 Turnstone session exists and the prompt was delivered to it"; from there the
 session has its own `state` (`thinking`, `attention`, `closed`, …) and its own
-transcript. This module does not poll headless sessions, so a run cannot
-honestly claim the agent finished — and a run whose session later fails stays
-`done`, because the launch did succeed. `error` therefore answers "why did this
-event not reach an agent", which is the question a person actually asks.
+transcript. A run cannot honestly claim the agent finished — and a run whose
+session later fails stays `done`, because the launch did succeed. `error`
+therefore answers "why did this event not reach an agent", which is the
+question a person actually asks.
+
+**A `done` run's session is polled, and only READ (OTI-5976).** Nothing opens a
+headless chat, so before `_poll_launched_sessions()` existed an automation that
+hit a tool approval sat in `attention` forever: `has_pending_approval` was
+written by `turnstone.session.sync_from_server()` and nothing called it for a
+headless session. The poll walks the sessions of `done` runs through that same
+sync — never a second fetch path, so the bounded retry in the client
+(OTI-5969) applies and one transient 404 cannot clear a transcript — and it
+sends, approves and cancels nothing. It also never moves a run: `done` is
+still the truth about the launch, and "the agent is waiting on a person" is
+the session's own state.
 """
 
 import logging
@@ -56,6 +67,7 @@ from odoo import _, api, fields, models
 from odoo.exceptions import UserError
 
 from .redaction import redact
+from .turnstone_client import TurnstoneError
 
 _logger = logging.getLogger(__name__)
 
@@ -124,6 +136,43 @@ DRAIN_INTERVAL_MINUTES = 1
 #: The cron row's xmlid, so `_sync_drain_interval()` can find the row it is
 #: supposed to configure without a search that could match a hand-made cron.
 DRAIN_CRON_XMLID = "turnstone_integration.ir_cron_turnstone_drain_runs"
+
+# How many launched sessions one poll tick will re-sync. Each one is an HTTP
+# read (up to the client's own retry bound), so this is a ceiling on how long a
+# tick may run rather than a target: a session not reached this time is reached
+# next time, five minutes later, and nothing is lost by waiting.
+POLL_BATCH_SIZE = 50
+
+# The `pg_try_advisory_xact_lock` namespace the poll claims SESSIONS under, for
+# "one poller per session". A third value of its own, not `DRAIN_LOCK_NAMESPACE`
+# and not the session module's `SESSION_LOCK_NAMESPACE`, because advisory locks
+# are keyed on (namespace, id) and the id here is a session id: sharing the
+# drain's namespace would make a poll of session 42 and a drain of run 42 the
+# same lock, and each would refuse the other forever. The mechanism is
+# deliberately the same as `_claim_for_drain()`'s (try, not block; transaction
+# scoped; then a state re-read) — only the key is different.
+POLL_LOCK_NAMESPACE = 0x5453504C  # "TSPL", well inside int4
+
+#: The poll cron's xmlid. Named so a test can read the record it ships, and so a
+#: later change can find it without matching a hand-made cron by name.
+POLL_CRON_XMLID = "turnstone_integration.ir_cron_turnstone_poll_launched"
+
+# Session states the poll skips, and why this is the whole list:
+#
+# * `closed` — the workstream is finished. Nothing will move again, the local
+#   transcript is the only copy there is, and a sync would only ask a server
+#   about a conversation nobody will reply into.
+#
+# Deliberately NOT skipped:
+#
+# * `error` — Turnstone reports a failed TURN that way as well as a lost
+#   workstream, and a turn can be retried and recover. The lost-workstream case
+#   is excluded by `remote_gone` (`_record_remote_gone()` sets it in the same
+#   write), so skipping `error` here would only blind the poll to a session that
+#   is recovering.
+# * `draft` — a draft with no `ws_id` is already excluded by the workstream
+#   check, and one that HAS a workstream is a mirror worth reading.
+POLL_SKIP_STATES = ("closed",)
 
 # What a credential looks like when a client library prints a request lives in
 # `models/redaction.py`, shared with `TurnstoneClient` — the client's own warning
@@ -808,6 +857,240 @@ class TurnstoneAutomationRun(models.Model):
             return minutes
         cron.sudo().write({"interval_number": minutes, "interval_type": "minutes"})
         return minutes
+
+    # -- the poll: keeping a launched session's mirror honest (OTI-5976) ----
+
+    @api.model
+    def _poll_launched_sessions(self, limit=None):
+        """Re-sync the sessions of `done` runs, and return the runs it read.
+
+        **This is the cron's entry point, and it is READ-ONLY towards Turnstone.**
+        Nothing opens a chat: before this existed, an automation that hit a tool
+        approval parked in `attention` forever, because `has_pending_approval`
+        is written by `turnstone.session.sync_from_server()` and no code called
+        it for a headless session (the module docstring's old "does not poll
+        headless sessions", OTI-5976).
+
+        Five properties, each one deliberate:
+
+        1. **Only `done` runs.** `queued` and `running` runs belong to the drain,
+           which is a different cron (a second, and a different lock); `failed`
+           and `skipped` runs never launched a session. A launch's success is
+           permanent, so `done` is exactly the set of runs whose sessions exist.
+        2. **Only sessions that can still answer.** `closed` sessions are
+           skipped (`POLL_SKIP_STATES`), as is any session already recorded
+           `remote_gone` and any with no `ws_id`: those are answers, not work,
+           and reading one again could only repeat what is already known. A
+           session in `error` is NOT skipped — Turnstone reports a failed turn
+           that way too and it can recover — while a lost workstream is excluded
+           by `remote_gone`.
+        3. **The client's bounded retry does the reading.** The sync goes through
+           `session.sync_from_server()`, which calls `_fetch_detail()` →
+           `TurnstoneClient.session_detail()`, so the `GET`-only retry bound from
+           OTI-5969 (3 attempts, a 404 believed only after the last) is the ONE
+           retry path. This method adds no fetch of its own — a second one would
+           be a second place to get "a blip is not an expiry" wrong.
+        4. **It sends, approves and cancels nothing.** The only remote call on
+           this path is the detail `GET`; a session that ends up `attention` is
+           left for a person, which is the whole point of recording it.
+        5. **It never moves a run, and never creates one.** The runs are read,
+           not written: `done` is still the truth about the launch, and "the
+           agent is waiting on somebody" is the session's own state.
+
+        **Access.** The cron runs as `base.user_root`, so the session rows are
+        read with `sudo()` — a run's `run_as` user need not be a Turnstone user,
+        and a poll that could not see its own session would report nothing
+        forever. Every OWNER CHECK is therefore skipped by the same `sudo()`, and
+        nothing here widens who may see the row: the write path in
+        `sync_from_server()` keeps `sudo()` for the same reason it always did
+        (the transcript belongs to the session's owner, and the rule that scopes
+        it is evaluated against `user_id`, which nothing here changes).
+
+        **Contention.** Each session is taken under `_claim_session_for_poll()`, a
+        `pg_try_advisory_xact_lock` on the SESSION id in this module's own
+        namespace, so two overlapping ticks (or a tick racing a user's own 2 s
+        chat poll) never both write one mirror. The loser skips that session and
+        the next tick, five minutes later, reads it; the user's own poll is the
+        one that must win a race, because a person is waiting on it.
+
+        **Bounded batch.** `limit` (default `POLL_BATCH_SIZE`) is how many
+        sessions one tick will read. Each read is an HTTP call with up to three
+        attempts behind it, so a batch is a ceiling on how long the tick runs,
+        not a target: the rest are read by the next tick.
+
+        Ordering is the session's `last_activity` ASCENDING, which makes the poll
+        a fair rotation rather than a starving one: a sync stamps
+        `last_activity`, so a session that was just read goes to the back of the
+        queue and every session is reached in turn however many there are. Newest
+        first would poll the same newest `POLL_BATCH_SIZE` forever and never see
+        the run from last week that just hit an approval.
+
+        Nothing is committed here; the cron worker commits when the job returns,
+        and a test that drives this directly stays in its own transaction.
+        """
+        limit = POLL_BATCH_SIZE if limit is None else max(0, limit)
+        if not limit:
+            return self.browse()
+        polled = self.browse()
+        seen = set()
+        for run in self._poll_candidates(limit):
+            if run.session_id.id in seen:
+                # Two `done` runs naming one session (a relaunch that reused the
+                # draft): one read is the answer, and a second would only
+                # rewrite the same response.
+                continue
+            seen.add(run.session_id.id)
+            session = self._claim_session_for_poll(run.session_id)
+            if not session:
+                # Another poller has this session, or it moved between the
+                # search and the claim. Not an error: somebody else is reading
+                # the same server state, and a second read would only contend
+                # for the same rows.
+                continue
+            self._poll_one(session)
+            polled |= run
+        return polled
+
+    @api.model
+    def _claim_session_for_poll(self, session):
+        """The session if this transaction now owns polling it, or an empty set.
+
+        The same two walls as `_claim_for_drain()`, on the SESSION rather than
+        on a run, because what two workers must not do concurrently is write one
+        session's mirror:
+
+        1. `pg_try_advisory_xact_lock` on the session's id, in this module's own
+           namespace (`POLL_LOCK_NAMESPACE`). *Try*, not block: the loser has
+           nothing useful to do with the answer and must not queue behind it.
+           Transaction-scoped, so it cannot leak if a caller forgets it.
+
+        2. A state re-read **from the database** after the lock is held. The
+           lock says the row is ours; it says nothing about what state the row
+           is in, and this transaction's cache may still hold the `thinking` it
+           was searched with. Only the database decides whether a read is still
+           wanted — otherwise a session a concurrent worker just closed (or
+           whose 404 landed) would be polled again and its loss re-recorded.
+
+        Returns an empty recordset when either wall refuses. That is the answer
+        "somebody else got here first", not an error.
+        """
+        if not session:
+            return session.browse()
+        self.env.cr.execute(
+            "SELECT pg_try_advisory_xact_lock(%s, %s)",
+            (POLL_LOCK_NAMESPACE, session.id),
+        )
+        if not self.env.cr.fetchone()[0]:
+            _logger.info(
+                "Automation poll: session %s is already being read by another "
+                "worker; leaving it to them.", session.id,
+            )
+            return session.browse()
+        claimed = session.sudo().browse(session.id)
+        claimed.invalidate_recordset()
+        if not self._pollable(claimed):
+            return session.browse()
+        return claimed
+
+    @staticmethod
+    def _pollable(session):
+        """Whether a session can still tell us anything (`_claim`'s second wall).
+
+        One definition, used by both the candidate search's filter and the
+        post-lock re-read, so the conditions cannot drift: a session is worth a
+        read only while it has a workstream to ask about, has not been recorded
+        as gone, and is not closed. See `POLL_SKIP_STATES` for the state rule.
+        """
+        if not session:
+            return False
+        return bool(
+            session.ws_id
+            and not session.remote_gone
+            and session.state not in POLL_SKIP_STATES
+        )
+
+    @api.model
+    def _poll_candidates(self, limit):
+        """The `done` runs whose sessions this tick should read, oldest-read first.
+
+        One `SELECT` joining runs to their sessions, because every condition is
+        on the session (its state, `remote_gone`, a non-empty `ws_id`) and a
+        search per state would read every `done` run ever created. The ORM is
+        bypassed on purpose: `LIMIT` has to apply to the JOIN's result (the runs
+        whose session is pollable) rather than to either side alone, and
+        expressing that as two searches would mean passing thousands of session
+        ids around.
+
+        The conditions and their reasons are one definition — `_pollable()` —
+        stated again here in SQL because that is where they run. `IS NOT TRUE`
+        rather than `= FALSE` for `remote_gone` so a row written before the field
+        existed (NULL, impossible for a Boolean but free to be safe about) is
+        read as "not recorded gone" rather than silently skipped.
+        `last_activity` ASC takes the sessions that have waited longest first,
+        which is what keeps the batch rotating (see `_poll_launched_sessions()`):
+        a sync stamps the field, so each read sends its session to the back.
+
+        **`flush_model()` before the query is load-bearing.** Odoo defers ORM
+        writes to the end of the transaction, and raw SQL reads the table as it
+        is on disk — so without the flush a session this transaction has just
+        written (or a run whose `session_id` it has just set) is invisible here,
+        and the poll would silently read a stale snapshot. A cron tick has no
+        caller waiting on a flush, so it costs nothing.
+        """
+        self.env["turnstone.automation.run"].flush_model()
+        self.env["turnstone.session"].flush_model()
+        self.env.cr.execute(
+            """
+            SELECT run.id
+              FROM turnstone_automation_run AS run
+              JOIN turnstone_session AS session ON session.id = run.session_id
+             WHERE run.state = 'done'
+               AND session.ws_id IS NOT NULL
+               AND session.ws_id <> ''
+               AND session.remote_gone IS NOT TRUE
+               AND session.state NOT IN %s
+             ORDER BY session.last_activity ASC NULLS FIRST, session.id ASC
+             LIMIT %s
+            """,
+            (tuple(POLL_SKIP_STATES), limit),
+        )
+        return self.sudo().browse([row[0] for row in self.env.cr.fetchall()])
+
+    @api.model
+    def _poll_one(self, session):
+        """Read one session's detail through `sync_from_server()`, and report.
+
+        One session's failure may not stop the batch: a single unreachable
+        connection would otherwise turn one bad server into a silent poll for
+        everything behind it in the queue. So a `TurnstoneError` is logged and
+        swallowed — nothing was written, `sync_from_server()` raises before any
+        write for exactly this reason — and the next session is read.
+
+        **The read is `sudo()`.** The cron's user is `base.user_root`
+        (`data/ir_cron.xml`), and `sync_from_server()` opens with
+        `_check_owner()`; a run's `run_as` user need not be a Turnstone user at
+        all (a rule set to "Whoever triggered it" can point at a fixed account
+        with no session rights), and the poll has no user of its own to check
+        against. So the poll reads as the process that owns it, which is what a
+        cron run already is.
+
+        That is NOT a widening. The write inside the sync keeps the session's
+        own `user_id`, `_record_remote_gone()` keeps it too, and every record
+        rule that decides who may read a session is untouched — this method
+        grants nobody anything they could not already read.
+
+        The session's own state is not filtered again here: `_poll_candidates()`
+        decided, and this method may be called directly by a test.
+        """
+        try:
+            session.sudo().sync_from_server()
+        except TurnstoneError as exc:
+            _logger.info(
+                "Automation poll: could not read session %s (%s); it is left as it "
+                "was and read again on the next tick.",
+                session.id, exc,
+            )
+        return session
 
     # -- text hygiene -------------------------------------------------------
 
