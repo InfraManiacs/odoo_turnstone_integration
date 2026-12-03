@@ -138,6 +138,9 @@ class ApprovalCase(TransactionCase):
             "name": "Nightly triage",
             "agent_id": cls.agent.id,
             "trigger_type": "manual",
+            # Required on the rule, and deliberately trivial: nothing in this
+            # file launches a run, so the prompt is never rendered.
+            "prompt_template": "Triage this ticket.",
         })
 
     # -- fixtures ----------------------------------------------------------
@@ -719,7 +722,7 @@ class TestApprovalTable(ApprovalCase):
     def test_filtering_by_automation_keeps_only_that_rules_rows(self):
         other_rule = self.env[RULE].create({
             "name": "Another rule", "agent_id": self.agent.id,
-            "trigger_type": "manual",
+            "trigger_type": "manual", "prompt_template": "Another prompt.",
         })
         ours = self.make_session(self.owner, pending=[
             _cycle("cycle-ours", ("call-1", "tool__a", "a", "ask")),
