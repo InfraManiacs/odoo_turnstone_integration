@@ -11,6 +11,20 @@ class ResConfigSettings(models.TransientModel):
         config_parameter="turnstone_integration.default_connection_id",
         help="Used for new chat sessions when the user does not pick one.",
     )
+    turnstone_automation_user_id = fields.Many2one(
+        "res.users",
+        string="Automation User",
+        config_parameter="turnstone_integration.automation_user_id",
+        help="The identity an automation run is made under when its rule's Run "
+             "As is 'The automation user'. A cron or a webhook has no user of "
+             "its own, so this is who such a run is attributed to, and whose "
+             "access every permission check uses: the agent's groups, the "
+             "server's allowed groups and the session's record rules.\n\n"
+             "Leave it empty and a run that asks for it is refused rather than "
+             "falling back to the superuser. A user who cannot use the agent a "
+             "rule points at is refused when this is saved, because the failure "
+             "would otherwise only show up as a run failing unattended.",
+    )
     turnstone_poll_interval = fields.Integer(
         string="Refresh Interval (ms)",
         default=2000,
@@ -46,10 +60,62 @@ class ResConfigSettings(models.TransientModel):
         `interval_number` is what the scheduler reads. Writing the parameter
         alone would change nothing until somebody edited the cron by hand — a
         setting that quietly does nothing — so the two are kept in step here.
+
+        The automation user is validated *before* `super()` writes the
+        parameter, so a refused save leaves the previously configured identity
+        in place rather than storing one that cannot work.
         """
+        self._check_automation_user()
         result = super().set_values()
         self.env["turnstone.automation.run"]._sync_drain_interval()
         return result
+
+    def _check_automation_user(self):
+        """Refuse an automation user who could not do the work they are for.
+
+        `turnstone.automation._automation_user()` only refuses at *launch*, and
+        that is by design: it must never fall back to the superuser. The cost is
+        that a wrong identity would be discovered by a run failing unattended —
+        a cron at 03:00, a webhook nobody is watching — so it is checked here,
+        where a person is looking at the form and can fix it.
+
+        Two walls, both the same ones a launch makes:
+
+        * the Turnstone User group, without which no agent can be started at
+          all — checked even when no rule exists yet, because that is exactly
+          when an administrator is most likely to set this;
+        * every active rule that runs as the automation user, through
+          `_check_launch_allowed()`: the agent's group restriction, the
+          server's allowed groups, and the rule's company. That method's
+          message already says what is wrong; it is re-raised with the user's
+          name in front, because "whose fault is this" is the first question a
+          refused save raises.
+        """
+        user = self.turnstone_automation_user_id
+        if not user:
+            # Clearing it is allowed: the refusal stays, at launch.
+            return True
+        user = user.sudo()
+        if not user.has_group("turnstone_integration.group_turnstone_user"):
+            raise UserError(_(
+                "%(user)s cannot be the Turnstone automation user: they are not "
+                "in the Turnstone User group, so every unattended run would be "
+                "refused. Add them to that group, or pick someone who has it.",
+            ) % {"user": user.display_name})
+        Rule = self.env["turnstone.automation"].sudo()
+        for rule in Rule.search([("run_as", "=", "automation_user")]):
+            try:
+                rule._check_launch_allowed(user)
+            except UserError as exc:
+                raise UserError(_(
+                    "%(user)s cannot be the Turnstone automation user, so "
+                    "%(rule)s could never run: %(reason)s",
+                ) % {
+                    "user": user.display_name,
+                    "rule": rule.name,
+                    "reason": exc,
+                }) from exc
+        return True
 
     def action_open_turnstone_connections(self):
         return {

@@ -4,6 +4,7 @@ from . import test_archive_read_path
 from . import test_automation_core
 from . import test_automation_launch
 from . import test_automation_ui
+from . import test_automation_user_setting
 from . import test_automation_worker
 from . import test_auto_continuation
 from . import test_chat_local_state
