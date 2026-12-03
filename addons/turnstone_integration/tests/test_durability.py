@@ -51,9 +51,14 @@ readable with the server gone. **Displaying** them in the chat is story 720
 3. the history is readable with **no network at all**, which is what "Odoo does
    not depend on Turnstone for history it already holds" means operationally
    (fails today);
-4. sending a new message fails honestly — a user-facing error that says the
-   conversation is gone, no silent no-op, no empty thread, and no false
-   "working" state (passes today — the trigger for resurrection, OTI-5909).
+4. sending a new message REBUILDS the conversation, and says that it did — a
+   new row seeded from the archive and linked to the old one, the old one left
+   exactly as it was and still readable, and a seed that was a summary
+   disclosed rather than passed off as the whole history (OTI-5966 settled that
+   revive is the contract; the refusal this file used to assert was superseded
+   by #5944 and is gone). What must never happen either way is a send that
+   appears to work with nothing behind it, or one that quietly replaces the
+   record of the conversation it continued.
 
 THE MOCK'S RETENTION IS SWITCHED ON, NOT ASSUMED
 
@@ -66,7 +71,6 @@ workstream (tombstone log) rather than that it never existed. `reset()` in
 
 from unittest.mock import patch
 
-from odoo.exceptions import UserError
 from odoo.tests import tagged
 
 from .common import MOCK_BASE_URL, MockTurnstone, TurnstoneTransactionCase
@@ -283,13 +287,33 @@ class TestDurability(TurnstoneTransactionCase):
 
 @tagged("post_install", "-at_install")
 class TestDurabilityIsDisclosed(TurnstoneTransactionCase):
-    """Permanent guards: what must stay true whether or not the gap is fixed.
+    """Permanent guards: what must stay true however the conversation comes back.
 
-    Everything here passes against today's code and must keep passing after
-    OTI-5907. They are the half of the guarantee that is not about the archive —
-    a lost conversation must never be a *silent* one, and a send against a
-    forgotten workstream must fail honestly rather than appear to work.
+    This class used to say "a lost conversation must never be a *silent* one"
+    and keep it with a REFUSAL: a send against a forgotten workstream raised
+    `UserError`. OTI-5944 routed the send through `continue_once()`, so the
+    revival won, and OTI-5966 settled that this is the contract rather than a
+    regression (revive is the feature; the owner's rule is that typing the
+    reply *is* the continue affordance). The guard moved with the behaviour
+    instead of being deleted, because the promise did not change — only the
+    verb did:
+
+    **a reconstructed conversation must never be a silent one.**
+
+    What that forbids now is the same thing in the shape the product actually
+    has: a conversation quietly REPLACED by a reconstruction, a send that
+    vanishes into a row nobody can find, an original tidied up as though the
+    conversation it recorded had not happened, or a briefing passed off as the
+    whole history. Every case here asserts one of those, so the class is a
+    guard rather than a label.
     """
+
+    #: An archive no realistic window can replay: tool rows are costed at 2.5
+    #: characters per token (1.76 when log-shaped), so 60 rows of 4,000
+    #: characters are ~96,000 tokens against the 80,000-token budget a 200k
+    #: window leaves (the fixture size `decisions/002` §3.2 measures with).
+    HEAVY_TOOL_ROWS = 60
+    HEAVY_TOOL_CHARS = 4000
 
     def _forgotten_session(self):
         """A mirrored conversation whose workstream the server then expired."""
@@ -353,55 +377,264 @@ class TestDurabilityIsDisclosed(TurnstoneTransactionCase):
         )
         self.assertIn(WS_ID, rows.detail or "")
 
-    def test_sending_to_a_forgotten_conversation_fails_honestly(self):
-        """AC: the send must fail loudly, and say the conversation is gone.
+    def _session_snapshot(self, session):
+        """Every column a careless revive could touch on the ORIGINAL row.
 
-        This is the trigger for resurrection (OTI-5909). What makes it honest is
-        three things together, and each is asserted because each has a way of
-        going wrong that looks fine:
-
-        * it **raises a `UserError`** — the controller turns that into
-          `{"error": str(exc)}`, which is the toast the user sees. A silent
-          no-op, or a `True` with nothing sent, is the failure mode where the
-          user's message vanishes;
-        * the message **says Turnstone no longer has this conversation**. A
-          failure that surfaces as an unexplained refusal is not an explanation;
-          the user has to be able to tell "the server forgot this chat" from
-          "the network is down" and from "Odoo broke";
-        * the session does **not** end up claiming to be working. `action_send`
-          writes `state="thinking"` only after the send succeeds, so a regression
-          that moved that write earlier would show a spinner over a dead chat;
-        * and the failed send **changes no history** — an error must not be a
-          second way to lose turns.
+        The original is the audit record of a conversation that happened
+        (design/resurrection-ux.md §4, decision 4). A revive builds a new row
+        from it and writes NOTHING here — not `state`, not a timestamp, not a
+        "this was revived" stamp — so "untouched" is asserted over the columns
+        rather than over a summary of them.
         """
-        session = self._forgotten_session()
+        session.invalidate_recordset()
+        return (
+            session.state, session.name, session.ws_id, session.kind,
+            session.connection_id.id, session.agent_id.id, session.user_id.id,
+            session.continuation_path, session.continued_from_id.id,
+            session.remote_gone, session.sync_note or "",
+            session.observed_from_start, session.observed_note or "",
+            session.revive_seed or "", session.revive_tier or "",
+            session.revive_provenance or "",
+            session.token_count, session.context_ratio,
+            str(session.last_activity), str(session.write_date),
+        )
+
+    def _archive_snapshot(self, session):
+        """The original's archived turns: the conversation as it happened.
+
+        `turnstone.turn` is append-only, so "still readable" is asserted as the
+        same rows, in the same order, with the same words — not merely "some
+        rows exist".
+        """
+        rows = self.env[ARCHIVE_MODEL].sudo().search(
+            [("session_id", "=", session.id)], order="observed_seq asc",
+        )
+        return [(row.observed_seq, row.role, row.body) for row in rows]
+
+    def _send_requests(self):
+        return [
+            row for row in self.mock.request_log(limit=500)
+            if row["path"].endswith("/send")
+        ]
+
+    def _workstream(self, ws_id):
+        for row in self.mock.workstreams():
+            if row["id"] == ws_id:
+                return row
+        return None
+
+    def _forgotten_and_archived(self, turns, **vals):
+        """A conversation the server forgot, whose archive Odoo still holds.
+
+        The seed has to come from the archive, so a case that arranges a
+        forgotten session and then asserts a revive must first prove there is
+        something to revive FROM. `sync_from_server()` is what turns the mock's
+        404 into `remote_gone` (the state `action_send()` continues from), and
+        it clears the VIEW — the archive is the copy that survives, which is the
+        whole reason the promise is a data promise.
+        """
+        self.mock.seed_transcript(WS_ID, turns)
+        session = self.make_session(name="Forgotten chat", ws_id=WS_ID, **vals)
         session.sync_from_server()
-        before = [(m.role, m.body) for m in session.message_ids]
+        self.assertEqual(len(session.message_ids), len(turns))
 
-        with self.assertRaises(UserError) as caught:
-            session.action_send("one more question")
-
-        message = str(caught.exception)
-        self.assertTrue(
-            message.strip(),
-            "the send failed with no message; the user sees an empty toast",
-        )
+        self.mock.set_retention(max_workstreams=1)
+        self.mock.expire_workstream(WS_ID, reason="OTI-5967 disclosure")
         self.assertIn(
-            "Turnstone", message,
-            "the error must say who no longer has the conversation: %r" % message,
-        )
-        self.assertTrue(
-            any(word in message.lower() for word in ("no longer", "deleted", "gone")),
-            "the error does not tell the user the conversation is gone on the "
-            "server, which is the whole reason the send failed: %r" % message,
+            WS_ID, [r.get("ws_id") for r in self.mock.retention()["expired"]],
+            "the mock has no tombstone for %s, so this case would revive a "
+            "conversation the server never forgot" % WS_ID,
         )
 
+        session.sync_from_server()
+        self.assertTrue(
+            session.remote_gone,
+            "the 404 did not leave the session marked gone, so the send below "
+            "would not be the send this case is about",
+        )
+        self.assertFalse(
+            session.message_ids,
+            "a forgotten open conversation's view is cleared; a view that "
+            "still holds rows would make the archive assertions vacuous",
+        )
+        self.assertTrue(
+            self._archive_snapshot(session),
+            "Odoo archived nothing, so there is no transcript to revive from",
+        )
+        return session
+
+    def test_sending_to_a_forgotten_conversation_revives_it_and_says_so(self):
+        """The contract that replaced the refusal (OTI-5966, #5944's revive).
+
+        This case used to assert a `UserError`. That was true until OTI-5944
+        routed `action_send()` through `continue_once()`, and OTI-5966 settled
+        which side was right: a send on a conversation Turnstone has forgotten
+        **rebuilds it and delivers the message**, because typing the reply is the
+        owner's continue affordance ("if turnstone doesnt have it well have to
+        start a new session (Making it look like the old one) and then handle
+        having turnstone like re-hydrate the context and history").
+
+        Four things together, each with its own way of looking fine while being
+        wrong:
+
+        * the send **lands on a NEW row** — not this one, and not nowhere. A
+          revive that reused the original would overwrite the record of a
+          conversation with a reconstruction of it;
+        * the **original is untouched and still readable** — every column, and
+          its archived turns. The row a reader trusts a month later does not
+          move, and the transcript that was reconstructed from is still there
+          to check the reconstruction against;
+        * the user's message was **delivered exactly once**, to the new row's
+          workstream — a revive that made the row and dropped the message would
+          pass a row-count assertion and lose the thing the user typed;
+        * and **nothing was summarised**, so no notice is owed. The condensed
+          half is `test_a_condensed_revive_says_the_conversation_was_summarised`.
+
+        The durability intent survives in its new form. The old guard said "a
+        lost conversation must never be a silent one" and kept it with a
+        refusal; the promise is the same and the verb is not, because the
+        conversation now comes BACK: **a reconstructed conversation must never
+        be a silent one.**
+        """
+        session = self._forgotten_and_archived(_transcript(0, TURNS))
+        sessions_before = self.env["turnstone.session"].sudo().search_count([])
+        before = self._session_snapshot(session)
+        archive_before = self._archive_snapshot(session)
+
+        payload = session.action_send("one more question")
+
+        # 1. A NEW row, and the lineage that makes it the same work.
         self.assertNotEqual(
-            session.state, "thinking",
-            "a send that failed must not leave the chat claiming to be working",
+            payload["id"], session.id,
+            "the send stayed on the original row; a revive is a NEW row and "
+            "reusing the original would overwrite the conversation it rebuilt",
+        )
+        landed = self.env["turnstone.session"].sudo().browse(payload["id"])
+        self.assertTrue(landed.exists(), "the send named a row that does not exist")
+        self.assertEqual(
+            self.env["turnstone.session"].sudo().search_count([]),
+            sessions_before + 1,
+            "a revive is exactly one new row",
+        )
+        self.assertEqual(landed.continued_from_id, session)
+        self.assertEqual(landed.continuation_path, "revived")
+        self.assertTrue(
+            landed.ws_id,
+            "the revived row has no workstream behind it, so the message has "
+            "nowhere to have gone",
+        )
+        self.assertNotEqual(landed.state, "error", "the new conversation is not usable")
+        self.assertNotIn(
+            landed.revive_tier, landed.CONDENSED_TIERS,
+            "six short turns fit any window, so this revive replayed the whole "
+            "transcript and no summary notice is owed — a notice here would "
+            "tell the user their history was compressed when it was not",
+        )
+
+        # 2. The original is the audit record, and nothing touched it.
+        self.assertEqual(
+            self._session_snapshot(session), before,
+            "the revive wrote on the original row; a conversation that happened "
+            "does not stop having happened because it was reconstructed",
         )
         self.assertEqual(
-            [(m.role, m.body) for m in session.message_ids], before,
-            "a failed send changed the stored transcript; an error path must "
-            "not be a second way to lose turns",
+            self._archive_snapshot(session), archive_before,
+            "the revive changed the archive it rebuilt the conversation from",
         )
+        self.assertFalse(
+            session.message_ids,
+            "the revive wrote a copy of the transcript into the original's view",
+        )
+
+        # 3. The message was delivered, once, into the new conversation.
+        sends = self._send_requests()
+        self.assertEqual(
+            len(sends), 1,
+            "the user's message did not reach the revived conversation exactly "
+            "once (saw %d sends)" % len(sends),
+        )
+        self.assertIn(
+            landed.ws_id, sends[0]["path"],
+            "the message went to a workstream that is not the revived row's",
+        )
+        revived = self._workstream(landed.ws_id)
+        self.assertIsNotNone(revived, "the revive created no workstream")
+        self.assertIn(
+            "one more question",
+            [row["content"] for row in revived["messages"]],
+            "the seed was delivered but the message the user typed was not",
+        )
+
+    def test_a_condensed_revive_says_the_conversation_was_summarised(self):
+        """The disclosure half: a summary must never pass for the transcript.
+
+        A seed that does not fit the window is a briefing (#5943's notice): the
+        agent may not be able to answer "what did you tell me earlier" from the
+        same words the user remembers, and the user is owed that fact at the
+        moment they are put in the reconstructed conversation.
+
+        Asserted in two places because the notice depends on both:
+
+        * the row the send landed in **records** the tier, so the fact survives
+          the request; and
+        * the continuation answer **reports** `condensed` for that row, which is
+          the flag `continuationNotice` reads (#5943). `action_send()` runs that
+          continuation inside itself and does not hand its answer back, so the
+          answer is taken from the same entry point it called — which ADOPTS the
+          row the send made rather than continuing again, and that is asserted
+          too, or this would be testing a second revive rather than the first
+          one's disclosure.
+        """
+        tool_rows = [
+            {"role": "tool", "content": '{"rows": [%s]}' % ("x" * 4000)}
+            for _ in range(self.HEAVY_TOOL_ROWS)
+        ]
+        turns = []
+        for index, row in enumerate(tool_rows):
+            turns.append({"role": "user", "content": "please run step %d" % index})
+            turns.append(row)
+
+        session = self._forgotten_and_archived(turns)
+        # A 200k window (`tokens / ratio`), written AFTER the 404 because a 404
+        # clears the counters it would otherwise be measuring — the same fixture
+        # #5945 uses for the condensed tier. At 40% the budget is 80,000 tokens
+        # and 60 tool rows of 4,000 characters are ~96,000: this transcript
+        # genuinely cannot be replayed.
+        session.write({"token_count": 20_000, "context_ratio": 0.1})
+        self.assertIn(
+            session._plan_revive_seed()["tier"], session.CONDENSED_TIERS,
+            "the fixture must genuinely not fit, or this case asserts nothing "
+            "about the condensed tier",
+        )
+
+        payload = session.action_send("and what about this week?")
+
+        landed = self.env["turnstone.session"].sudo().browse(payload["id"])
+        self.assertNotEqual(landed.id, session.id, "the send did not revive")
+        # Read AFTER the send, because a revive legitimately adds its own row:
+        # this count is what the disclosure call below must not change.
+        sessions_after_send = self.env["turnstone.session"].sudo().search_count([])
+        self.assertIn(
+            landed.revive_tier, landed.CONDENSED_TIERS,
+            "the row does not record that its seed was a summary, so nothing "
+            "downstream could disclose it",
+        )
+
+        # The answer the notice is built from, for the row the send landed in.
+        # A second call ADOPTS that row: it must not make a second one, or the
+        # disclosure would be about a different conversation than the message.
+        disclosure = session.continue_once()
+        self.assertTrue(disclosure.get("adopted"), disclosure)
+        self.assertEqual(disclosure["session_id"], landed.id, disclosure)
+        self.assertTrue(
+            disclosure["condensed"],
+            "a condensed revive reported a full replay, so the notice that "
+            "keeps the promise honest would never be shown",
+        )
+        self.assertEqual(
+            self.env["turnstone.session"].sudo().search_count([]),
+            sessions_after_send,
+            "asking for the disclosure continued the conversation a second "
+            "time; one revive is one row",
+        )
+
