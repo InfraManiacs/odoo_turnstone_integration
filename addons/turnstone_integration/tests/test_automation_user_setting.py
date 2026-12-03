@@ -235,13 +235,23 @@ class TestAutomationUserSetting(TurnstoneTransactionCase):
         )
 
     def test_unconfigured_it_still_refuses_rather_than_running_as_root(self):
-        """The refusal this ticket makes satisfiable is never removed."""
+        """The refusal this ticket makes satisfiable is never removed.
+
+        And it must be *shown*. Odoo 19's `_()` reads a local named `user` out
+        of the caller's frame to find the language, so a refusal whose frame
+        holds `user = None` raises `TypeError` instead and the run records that
+        instead of the sentence an administrator needs.
+        """
         rule = self._rule_as_automation_user()
 
         run = rule._launch_for_record(idempotency_key="evt-unconfigured")
 
         self.assertEqual(run.state, "failed")
-        self.assertIn("automation user", run.error)
+        self.assertIn(
+            "Set the automation user in the Turnstone settings", run.error,
+            "the refusal must be the message that says what to do, not a "
+            "TypeError from the frame walk `_()` does",
+        )
         self.assertEqual(self.mock.workstreams(), [],
                          "a refused launch must make no remote call")
         with self.assertRaisesRegex(UserError, "Turnstone settings"):
@@ -260,4 +270,4 @@ class TestAutomationUserSetting(TurnstoneTransactionCase):
 
         refused = rule._launch_for_record(idempotency_key="evt-after-clear")
         self.assertEqual(refused.state, "failed")
-        self.assertIn("automation user", refused.error)
+        self.assertIn("Set the automation user in the Turnstone settings", refused.error)

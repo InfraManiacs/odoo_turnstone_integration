@@ -896,18 +896,29 @@ class TurnstoneAutomation(models.Model):
         Deliberately refused when it is not configured. Falling back to the
         superuser would make every unattended run pass every check, and leave
         the audit trail naming nobody.
+
+        The local is called `configured`, not `user`, and that is load-bearing.
+        Odoo 19's `_()` finds the translation language by walking the caller's
+        frame and doing `int(frame.f_locals['user'])`; a local named `user`
+        holding `None` turns the refusal below into
+        `TypeError: int() argument must be ... not 'NoneType'`, so the one
+        message telling an administrator what to do would never be shown — and
+        it is this refusal, the unconfigured case, that reaches that code. A
+        recordset survives the cast (it defines `__int__`), `None` does not.
         """
         raw = self.env["ir.config_parameter"].sudo().get_param(
             "turnstone_integration.automation_user_id"
         )
-        user = self.env["res.users"].sudo().browse(int(raw)) if raw else None
-        if not user or not user.exists():
+        configured = (
+            self.env["res.users"].sudo().browse(int(raw)) if raw else None
+        )
+        if not configured or not configured.exists():
             raise UserError(_(
                 "This automation runs as the automation user, but none is "
                 "configured. Set the automation user in the Turnstone settings to "
                 "someone who may use the agent, or give the rule a run-as user.",
             ))
-        return user
+        return configured
 
     def _dedupe_since(self):
         """Earliest run time that still suppresses a repeat, or `None`.

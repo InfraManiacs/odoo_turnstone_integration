@@ -91,27 +91,27 @@ class ResConfigSettings(models.TransientModel):
           name in front, because "whose fault is this" is the first question a
           refused save raises.
         """
-        user = self.turnstone_automation_user_id
-        if not user:
+        candidate = self.turnstone_automation_user_id
+        if not candidate:
             # Clearing it is allowed: the refusal stays, at launch.
             return True
-        user = user.sudo()
-        if not user.has_group("turnstone_integration.group_turnstone_user"):
+        candidate = candidate.sudo()
+        if not candidate.has_group("turnstone_integration.group_turnstone_user"):
             raise UserError(_(
                 "%(user)s cannot be the Turnstone automation user: they are not "
                 "in the Turnstone User group, so every unattended run would be "
                 "refused. Add them to that group, or pick someone who has it.",
-            ) % {"user": user.display_name})
+            ) % {"user": candidate.display_name})
         Rule = self.env["turnstone.automation"].sudo()
         for rule in Rule.search([("run_as", "=", "automation_user")]):
             try:
-                rule._check_launch_allowed(user)
+                rule._check_launch_allowed(candidate)
             except UserError as exc:
                 raise UserError(_(
                     "%(user)s cannot be the Turnstone automation user, so "
                     "%(rule)s could never run: %(reason)s",
                 ) % {
-                    "user": user.display_name,
+                    "user": candidate.display_name,
                     "rule": rule.name,
                     "reason": exc,
                 }) from exc
