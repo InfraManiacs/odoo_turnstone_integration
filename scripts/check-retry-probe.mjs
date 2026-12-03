@@ -3,8 +3,9 @@
  * check-retry-probe — prove BY CONTENT that the RUNNING Odoo process retries a
  * 404'd read, instead of assuming it from the mount, the branch or `git log`.
  *
- *   node scripts/check-retry-probe.mjs --ws ws-dev-1
- *   node scripts/check-retry-probe.mjs --ws ws-dev-6 --expect-turns 2
+ *   node scripts/check-retry-probe.mjs --ws ws-dev-1 --expect-turns 2
+ *   node scripts/check-retry-probe.mjs --ws ws-dev-6 --expect-turns 2 \
+ *        --login oti-user --password user
  *
  * WHY THIS EXISTS
  * ---------------------------------------------------------------------------
@@ -52,8 +53,6 @@ const BASE = process.env.OTI_DEV_URL || "http://localhost:8169";
 const MOCK = process.env.OTI_DEV_MOCK_URL || "http://localhost:8199";
 const TOKEN = process.env.OTI_DEV_MOCK_TOKEN || "dev-local-mock-token";
 const DB = process.env.OTI_DEV_DB || "turnstone_dev";
-const LOGIN = process.env.OTI_DEV_ADMIN_LOGIN || "oti-admin";
-const PASSWORD = process.env.OTI_DEV_ADMIN_PASSWORD || "admin";
 
 const arg = (n, d) => {
   const i = process.argv.indexOf(`--${n}`);
@@ -61,6 +60,12 @@ const arg = (n, d) => {
 };
 const WS = arg("ws", "ws-dev-1");
 const EXPECT_TURNS = arg("expect-turns", null);
+// The caller must be able to SEE the session: `/turnstone/bootstrap` scopes the
+// rail to the caller's own sessions even for a manager (`_session_list()` adds
+// the owner term deliberately), so ws-dev-2/4/6 need the ordinary login.
+// `--login oti-user --password user`.
+const LOGIN = arg("login", process.env.OTI_DEV_ADMIN_LOGIN || "oti-admin");
+const PASSWORD = arg("password", process.env.OTI_DEV_ADMIN_PASSWORD || "admin");
 
 const H = { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -100,7 +105,12 @@ async function rpc(path, params) {
 
 const row = ((await rpc("/turnstone/bootstrap", {})).result?.sessions || []).find((s) => s.ws_id === WS);
 if (!row) {
-  console.error(`check-retry-probe: no Odoo session for ${WS}. Seen: ${((await rpc("/turnstone/bootstrap", {})).result?.sessions || []).map((s) => s.ws_id).join(", ")}`);
+  const seen = ((await rpc("/turnstone/bootstrap", {})).result?.sessions || []).map((s) => s.ws_id).filter(Boolean);
+  console.error(
+    `check-retry-probe: ${LOGIN} cannot see ${WS} in /turnstone/bootstrap. It sees: ${seen.join(", ")}.\n` +
+    `  The rail is scoped to the caller's OWN sessions (managers included), so the ordinary ` +
+    `user's sessions need --login oti-user --password user.`);
+  process.exit(2);
   process.exit(2);
 }
 
