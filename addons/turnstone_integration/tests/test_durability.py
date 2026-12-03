@@ -67,13 +67,41 @@ would pass against a mock that never forgets and prove nothing. Every case here
 enables the policy at runtime and then asserts the mock really did forget the
 workstream (tombstone log) rather than that it never existed. `reset()` in
 `setUp` restores the startup policy, so nothing leaks into another suite.
+
+A 404 IS BELIEVED ONLY WHEN EVERY ATTEMPT SAID SO (OTI-5971, decision 004)
+
+Decision 004 moved the retry into the client, so the session layer still clears
+on exactly one thing — `TurnstoneNotFound`, raised only after the last attempt
+failed. `TestDurabilityIsDisclosed` asserts both directions **through
+`sync_from_server()`**, the method the chat polls, rather than at the client
+boundary: a 404 that heals on the retry leaves `message_ids` intact and
+`remote_gone` false; one that survives all three attempts still clears and still
+says why; a session already closed keeps its copy; and no write is retried while
+the reads are. Asserting on the transcript rather than on the client's return
+value is deliberate — "the conversation survived" is a fact about the rows.
 """
 
+import io
+import urllib.error
+from contextlib import contextmanager
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from odoo.tests import tagged
 
-from .common import MOCK_BASE_URL, MockTurnstone, TurnstoneTransactionCase
+from odoo.addons.turnstone_integration.models.turnstone_client import (
+    RETRY_ATTEMPTS,
+    RETRY_BACKOFF_SECONDS,
+    TurnstoneClient,
+    TurnstoneError,
+)
+
+from .common import (
+    MOCK_BASE_URL,
+    MockTurnstone,
+    TurnstoneTransactionCase,
+    _mock_only_urlopen,
+)
 
 #: The workstream every case in this file kills. Named, not generated, so a
 #: failing run's tombstone log is readable without cross-referencing.
@@ -99,6 +127,79 @@ def _transcript(start, count):
         {"role": "user" if n % 2 == 0 else "assistant", "content": "turn %d" % n}
         for n in range(start, start + count)
     ]
+
+
+#: The body every read surface answers for a workstream the server does not
+#: hold. The console's own wording, so the scripted failure is the shape the
+#: product actually sees: `_request_once` logs and classifies from this body.
+NOT_FOUND_BODY = b'{"error": "workstream not found"}'
+
+
+def _detail_404(request):
+    """The `HTTPError` a console or route proxy answers for a workstream it will not serve."""
+    return urllib.error.HTTPError(
+        request.full_url, 404, "Not Found", {}, io.BytesIO(NOT_FOUND_BODY),
+    )
+
+
+class Scripted404:
+    """`urllib.request.urlopen` with the session-detail read failing on demand.
+
+    The failure is injected at the ONE seam the client's retry loop wraps, so
+    everything that decides what a 404 *means* runs unmodified: the real
+    `TurnstoneClient._request`, its real backoff, `_fetch_detail`'s catch, and
+    `_record_remote_gone`'s destructive write. A case that stubbed the client
+    instead could not tell "the session cleared the transcript" from "the
+    session was handed an exception" — which is the whole distinction OTI-5971
+    is about.
+
+    ``detail_failures`` is how many detail reads answer 404 before the real mock
+    is reached; ``None`` means every one does, for the persistent case.
+    ``writes_404`` additionally 404s every non-GET, so the single-shot rule can
+    be asserted on the same transport that proves the retry machinery is armed —
+    without that control, "nothing was retried" would also pass on a client that
+    retries nothing at all.
+
+    Everything not scripted goes to `_mock_only_urlopen`, the fixture's own pin,
+    so this cannot become a way to reach a host the suite is not pinned to, and
+    the transcript it serves is the mock's real one.
+
+    ``attempts`` is every request that reached this seam, as ``(method, path)``,
+    in order. "How many times did this reach the server" belongs here and not
+    inside the client: counting there would count what the client *meant* to do.
+    """
+
+    def __init__(self, detail_failures=0, writes_404=False):
+        self.detail_failures = detail_failures
+        self.writes_404 = writes_404
+        self.attempts = []
+
+    def __call__(self, request, *args, **kwargs):
+        method = request.get_method()
+        path = urlsplit(request.full_url).path
+        self.attempts.append((method, path))
+        if method == "GET" and path.endswith("/detail") and self._fails():
+            raise _detail_404(request)
+        if self.writes_404 and method != "GET":
+            raise _detail_404(request)
+        return _mock_only_urlopen(request, *args, **kwargs)
+
+    def _fails(self):
+        if self.detail_failures is None:
+            return True
+        if self.detail_failures > 0:
+            self.detail_failures -= 1
+            return True
+        return False
+
+    # -- reading what arrived ---------------------------------------------
+
+    def attempts_to(self, suffix, method="POST"):
+        """Every attempt with this method whose path ends in ``suffix``."""
+        return [
+            row for row in self.attempts
+            if row[0] == method and row[1].endswith(suffix)
+        ]
 
 
 @tagged("post_install", "-at_install")
@@ -376,6 +477,328 @@ class TestDurabilityIsDisclosed(TurnstoneTransactionCase):
             "the forgetting is recorded once, not once per poll",
         )
         self.assertIn(WS_ID, rows.detail or "")
+
+    # -- a 404 is believed only when every attempt said so (OTI-5971) -------
+    #
+    # Decision 004 put the retry in the client and left the session layer alone,
+    # so these cases are the proof of that claim at the layer that does the
+    # destructive write. Each drives `sync_from_server()` — what the chat polls
+    # every two seconds — with the failure scripted at the transport, and
+    # asserts on `message_ids` and `remote_gone` rather than on what the client
+    # returned: the conversation and the reason it is empty are the two things a
+    # user can actually lose.
+
+    def _live_session(self):
+        """A conversation fully mirrored from a live mock workstream.
+
+        Seeded BEFORE anything opens the session, so the first sync is the real
+        thing: an HTTP detail response through `TurnstoneClient` into
+        `_replace_transcript`. Nothing is stubbed — the failure is injected
+        later, per case, and only into what the server answers.
+        """
+        self.mock.seed_transcript(WS_ID, _transcript(0, TURNS))
+        session = self.make_session(name="Live chat", ws_id=WS_ID)
+        session.sync_from_server()
+        self.assertEqual(
+            len(session.message_ids), TURNS,
+            "the fixture did not mirror, so no case below could prove anything",
+        )
+        return session
+
+    def _bodies(self, session):
+        """The stored transcript, re-read from the database rather than cached."""
+        session.invalidate_recordset()
+        return [message.body for message in session.message_ids]
+
+    def _gone_rows(self, session):
+        """The `sync_remote_gone` audit rows for this session."""
+        return self.env["turnstone.audit.log"].search([
+            ("session_id", "=", session.id),
+            ("action", "=", "sync_remote_gone"),
+        ])
+
+    @contextmanager
+    def _scripted(self, transport):
+        """Run with the transport scripted and the client's wait seam recorded.
+
+        `TurnstoneClient._sleep` — not `time.sleep` — is the method replaced: it
+        is the one place a retry waits, and patching the `time` module instead
+        would also freeze the fixture's own timeouts. Recording it keeps a 2 s
+        worst-case backoff out of the run AND lets a case assert the retry really
+        happened, rather than inferring it from an attempt count alone.
+        """
+        sleeps = []
+
+        def record_sleep(_client, seconds):
+            sleeps.append(seconds)
+
+        with patch("urllib.request.urlopen", transport), \
+                patch.object(TurnstoneClient, "_sleep", record_sleep):
+            yield sleeps
+
+    def test_a_404_that_heals_on_the_retry_leaves_the_transcript_intact(self):
+        """AC 1: one transient 404 must cost nothing.
+
+        The shape OTI-5729 reports: the route proxy picks a node that does not
+        host the workstream and answers 404 once; the next attempt reaches the
+        node that does and serves the conversation. Before decision 004 the
+        session obeyed the first of those and unlinked the transcript, so the
+        retry is what makes the second answer reachable at all.
+
+        The workstream stays on the mock throughout — nothing here expired it —
+        so this case cannot pass by being about a real expiry. And because
+        `_record_remote_gone` is guarded by `if not self.remote_gone`, the guard
+        firing would be invisible in the flag alone: it is asserted as "no audit
+        row and no note", which is what the guard existing actually means.
+        """
+        session = self._live_session()
+        mirrored = self._bodies(session)
+
+        # ONE detail read answers 404, exactly as a routing miss does; every
+        # later attempt (and every other call) reaches the mock unmodified.
+        transport = Scripted404(detail_failures=1)
+        with self._scripted(transport) as sleeps:
+            payload = session.sync_from_server()
+
+        self.assertIn(
+            WS_ID, self.mock.workstream_ids(),
+            "the workstream is not on the mock, so this case would be about a "
+            "real expiry rather than a blip",
+        )
+        detail_attempts = transport.attempts_to("/detail", method="GET")
+        self.assertEqual(
+            len(detail_attempts), 2,
+            "the sync made %d detail attempt(s); a 404 that heals on attempt 2 "
+            "must be attempted twice and no more (attempts: %r)"
+            % (len(detail_attempts), transport.attempts),
+        )
+        self.assertEqual(
+            sleeps, [RETRY_BACKOFF_SECONDS[0]],
+            "the retry did not wait the first backoff step",
+        )
+
+        self.assertEqual(
+            self._bodies(session), mirrored,
+            "a transient 404 cleared the transcript: %d turns were mirrored and "
+            "the blip cost them. A 404 that heals on retry is not evidence "
+            "about the workstream (decision 004)." % len(mirrored),
+        )
+        self.assertFalse(
+            session.remote_gone,
+            "`remote_gone` is set, so the session believed a 404 the client "
+            "had already healed",
+        )
+        self.assertNotEqual(
+            session.state, "error",
+            "a session whose 404 healed is not 'Error'",
+        )
+        self.assertFalse(
+            session.sync_note,
+            "the sync wrote a note explaining an empty transcript it did not "
+            "produce: %r" % (session.sync_note,),
+        )
+        self.assertEqual(
+            len(self._gone_rows(session)), 0,
+            "`_record_remote_gone` ran on the healed attempt — the "
+            "`if not self.remote_gone` guard is not what kept this session "
+            "intact, the 404 was simply recorded anyway",
+        )
+        self.assertFalse(payload["remote_gone"])
+        self.assertEqual(
+            len(payload["messages"]), TURNS,
+            "the payload the chat renders lost turns the database still holds",
+        )
+
+    def test_a_404_that_persists_across_every_retry_still_clears_the_transcript(self):
+        """AC 2: when the retries are exhausted the old behaviour stands, exactly.
+
+        Decision 004 narrows *when* a 404 is believed, not what happens once it
+        is. A workstream Turnstone really has forgotten must still clear the
+        disposable view and say why, or an expired conversation would keep
+        offering a transcript nobody can refresh and the archive would be read
+        forever for a session that is not coming back.
+
+        The mock never forgets this workstream — the *client* is scripted to
+        answer 404 on every attempt — which is the point: the session acts on
+        the verdict the client reached after its last attempt, so this proves
+        the boundary sits where the decision put it and not wherever a status
+        code happens to appear.
+        """
+        session = self._live_session()
+        mirrored = self._bodies(session)
+
+        transport = Scripted404(detail_failures=None)
+        with self._scripted(transport) as sleeps:
+            payload = session.sync_from_server()
+
+        self.assertIn(
+            WS_ID, self.mock.workstream_ids(),
+            "the mock expired the workstream; this case is about the client's "
+            "verdict, not about retention",
+        )
+        detail_attempts = transport.attempts_to("/detail", method="GET")
+        self.assertEqual(
+            len(detail_attempts), RETRY_ATTEMPTS,
+            "the 404 was believed after %d attempt(s); it must be believed only "
+            "after the last of %d (attempts: %r)"
+            % (len(detail_attempts), RETRY_ATTEMPTS, transport.attempts),
+        )
+        self.assertEqual(
+            sleeps, list(RETRY_BACKOFF_SECONDS),
+            "the full backoff schedule did not run before the 404 was believed",
+        )
+
+        self.assertEqual(
+            self._bodies(session), [],
+            "a persistent 404 left %d of %d turns behind; the view is cleared "
+            "when the workstream is really gone, and the archive is the copy "
+            "that survives (decision 001)" % (len(self._bodies(session)), len(mirrored)),
+        )
+        self.assertTrue(
+            session.remote_gone,
+            "the transcript was cleared and nothing says why, so the empty "
+            "chat reads as data loss",
+        )
+        self.assertEqual(
+            session.state, "error",
+            "a session whose workstream is gone is not 'Ready'",
+        )
+        self.assertIn(
+            WS_ID, session.sync_note or "",
+            "the note must name the workstream it is about",
+        )
+        self.assertEqual(
+            len(self._gone_rows(session)), 1,
+            "the forgetting must be recorded exactly once, however many "
+            "attempts it took to establish it",
+        )
+        self.assertTrue(payload["remote_gone"])
+        self.assertEqual(payload["messages"], [])
+
+    def test_a_closed_session_keeps_its_transcript_on_a_persistent_404(self):
+        """AC 3: `keep_transcript=True` — a closed session's copy is the only one.
+
+        A session already closed this side treats its workstream being gone as
+        expected rather than as news: the local transcript is the only copy left
+        and unlinking it would throw away the thing the user came to read. The
+        outcome is still recorded — `remote_gone`, a note naming the workstream,
+        one audit row saying the transcript was kept — because "why is this
+        greyed out and unsyncable" still needs an answer.
+
+        Driven through the same persistent 404 as AC 2, so the two cases differ
+        only in the session's state and therefore only in what the 404 does to
+        it. `state` staying `closed` is asserted too: `keep_transcript` skips
+        the `error` write along with the unlink, and a row that said "Error"
+        about a conversation that is merely over would be the same lie in the
+        other direction.
+        """
+        session = self._live_session()
+        mirrored = self._bodies(session)
+        session.sudo().write({"state": "closed"})
+
+        transport = Scripted404(detail_failures=None)
+        with self._scripted(transport) as sleeps:
+            payload = session.sync_from_server()
+
+        self.assertEqual(
+            len(transport.attempts_to("/detail", method="GET")), RETRY_ATTEMPTS,
+            "a closed session must reach the same verdict by the same route",
+        )
+        self.assertEqual(sleeps, list(RETRY_BACKOFF_SECONDS))
+
+        self.assertEqual(
+            self._bodies(session), mirrored,
+            "a closed session lost its transcript to a 404: %d turns were "
+            "mirrored and %d survive. This copy is the only one there is."
+            % (len(mirrored), len(self._bodies(session))),
+        )
+        self.assertTrue(
+            session.remote_gone,
+            "the transcript was kept but the reason was not recorded, so "
+            "nothing downstream can explain why the row cannot sync",
+        )
+        self.assertEqual(
+            session.state, "closed",
+            "`keep_transcript` kept the transcript but rewrote the state: a "
+            "closed conversation that ended is not in 'Error'",
+        )
+        self.assertIn(
+            WS_ID, session.sync_note or "",
+            "the note must name the workstream it is about",
+        )
+        rows = self._gone_rows(session)
+        self.assertEqual(
+            len(rows), 1, "the forgetting is recorded once, not once per poll",
+        )
+        self.assertIn(
+            "kept", (rows.detail or "").lower(),
+            "the audit row must say the transcript was kept, or it reads as a "
+            "clear that silently did nothing: %r" % (rows.detail,),
+        )
+        self.assertTrue(payload["remote_gone"])
+        self.assertEqual(len(payload["messages"]), TURNS)
+
+    def test_no_write_is_retried_while_the_reads_are(self):
+        """AC 4: `send`, `cancel` and `approve` are attempted exactly once.
+
+        The retry lives in `TurnstoneClient._request`, one branch away from every
+        write, and the tempting version of the fix — a bound on "all calls" —
+        would make a 404 on a send a duplicate message and one on an approve a
+        second decision the user never made.
+
+        Each write is driven through the SESSION (`action_send`,
+        `action_cancel_generation`, `action_approve`), because that is where the
+        chat's calls land, and each is scripted to answer 404 — the one status
+        that IS retried — so a retry leaking to a POST would fire here.
+
+        The control at the end is not decoration: the same transport retries the
+        detail GET `RETRY_ATTEMPTS` times. Without it this case would pass
+        against a client that retried nothing, which is the bug OTI-5969 fixed.
+        """
+        session = self._live_session()
+        transport = Scripted404(detail_failures=None, writes_404=True)
+
+        writes = [
+            ("send", lambda: session.action_send("are you there?"), "/send"),
+            ("cancel", session.action_cancel_generation, "/cancel"),
+            ("approve", lambda: session.action_approve(True), "/approve"),
+        ]
+        with self._scripted(transport):
+            for label, call, suffix in writes:
+                with self.subTest(write=label):
+                    before = len(transport.attempts)
+                    with self.assertRaises(TurnstoneError):
+                        call()
+                    made = transport.attempts[before:]
+                    self.assertEqual(
+                        len(made), 1,
+                        "%s reached the server %d times; a write is single-shot "
+                        "because a retried one is a duplicate (attempts: %r)"
+                        % (label, len(made), made),
+                    )
+                    self.assertEqual(
+                        made[0][0], "POST",
+                        "%s went out as %s" % (label, made[0][0]),
+                    )
+                    self.assertTrue(
+                        made[0][1].endswith(suffix),
+                        "%s did not reach %s (saw %s)" % (label, suffix, made[0][1]),
+                    )
+
+            # The control: the retry these writes must NOT inherit is armed on
+            # this very transport. A GET 404 is attempted RETRY_ATTEMPTS times.
+            mark = len(transport.attempts)
+            session.sync_from_server()
+            detail_attempts = [
+                row for row in transport.attempts[mark:]
+                if row[0] == "GET" and row[1].endswith("/detail")
+            ]
+            self.assertEqual(
+                len(detail_attempts), RETRY_ATTEMPTS,
+                "the read was not retried on this transport, so the cases above "
+                "prove nothing about writes: a client that retries nothing is "
+                "single-shot too (attempts: %r)" % (transport.attempts[mark:],),
+            )
 
     def _session_snapshot(self, session):
         """Every column a careless revive could touch on the ORIGINAL row.
