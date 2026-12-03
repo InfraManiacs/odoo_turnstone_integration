@@ -19,6 +19,7 @@ from . import test_queue_drain
 from . import test_queued_message_surface
 from . import test_queued_remove
 from . import test_queued_state
+from . import test_retry_on_transient_404
 from . import test_send_idempotency
 from . import test_session_archive
 from . import test_session_connection_state
