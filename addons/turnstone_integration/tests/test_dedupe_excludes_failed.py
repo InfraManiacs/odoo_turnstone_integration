@@ -371,9 +371,15 @@ class TestDedupeExcludesFailed(TurnstoneTransactionCase):
         self._deliver()
         self.assertEqual(answered.id, run.id)
         self.assertEqual(answered.state, "done")
-        self.assertEqual(len(self.mock.workstreams()), 1,
-                         "a done event is answered from its run, never re-sent")
-        self.assertEqual(len(self._creates()), creates_after_first)
+        self.assertEqual(
+            len(self.mock.workstreams()), 1,
+            "a done event is answered from its run, never re-sent",
+        )
+        self.assertEqual(
+            len(self._creates()), len(creates_after_first),
+            "the server was asked to create once, and the duplicate asked again "
+            "for nothing",
+        )
 
     # -- criterion 3: the unique constraint is unchanged --------------------
 
