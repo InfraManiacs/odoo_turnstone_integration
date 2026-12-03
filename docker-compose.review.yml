@@ -1,0 +1,91 @@
+# Throwaway review stack for OTI-5970, from this worktree.
+#
+# Same three services as docker-compose.dev.yml, under their OWN project name and
+# port block, because the oti_dev stack is a singleton: `dev-up.sh` from a
+# worktree re-points it at that worktree and every later reader is served the
+# wrong revision (OTI-5952, and how-to/local-dev-environment.md says so). This
+# file is what lets one ticket's code run in a browser without touching it.
+name: oti5970_review
+
+# Its own subnet, so it cannot collide with the dozen other stacks on this host
+# (the default pools are usually exhausted here) and cannot adopt another
+# project's network.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${OTI_REVIEW_SUBNET:-10.42.197.0/24}
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: odoo
+      POSTGRES_PASSWORD: odoo
+      POSTGRES_DB: postgres
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - db-data:/var/lib/postgresql/data/pgdata
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U odoo -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  mock-turnstone:
+    image: python:3.12-slim
+    environment:
+      MOCK_TURNSTONE_HOST: 0.0.0.0
+      MOCK_TURNSTONE_PORT: "8099"
+      MOCK_TURNSTONE_TOKEN: ${OTI_DEV_MOCK_TOKEN:?set OTI_DEV_MOCK_TOKEN}
+      MOCK_TURNSTONE_HEALTH_PUBLIC: "1"
+      # INFO so the request log names every path the mock answered — which is how
+      # the keepalive's absence or presence on the wire is read.
+      MOCK_TURNSTONE_LOG_LEVEL: ${OTI_DEV_MOCK_LOG_LEVEL:-INFO}
+    volumes:
+      - ./docker/mock-turnstone:/app:ro
+    working_dir: /app
+    command: ["python", "server.py"]
+    ports:
+      - "127.0.0.1:${OTI_DEV_MOCK_PORT:-8197}:8099"
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8099/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  odoo:
+    image: ${OTI_DEV_ODOO_IMAGE:-odoo:19.0-20260926}
+    depends_on:
+      db:
+        condition: service_healthy
+      mock-turnstone:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${OTI_DEV_ODOO_PORT:-8170}:8069"
+      - "127.0.0.1:${OTI_DEV_LONGPOLL_PORT:-8173}:8072"
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGUSER: odoo
+      PGPASSWORD: odoo
+    volumes:
+      - ./addons:/mnt/extra-addons:rw
+      - ./config:/etc/odoo:ro
+      - odoo-data:/var/lib/odoo
+    command: >
+      odoo
+      --config=/etc/odoo/odoo.conf
+      --database=${OTI_DEV_DB:-turnstone_5970}
+      --db_host=db
+      --db_port=5432
+      --db_user=odoo
+      --db_password=odoo
+      --dev=reload,qweb,xml
+
+volumes:
+  db-data:
+    name: oti5970_review_db-data
+  odoo-data:
+    name: oti5970_review_odoo-data
