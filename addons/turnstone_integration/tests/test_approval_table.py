@@ -165,18 +165,25 @@ class ApprovalCase(TransactionCase):
         })
         return session
 
-    def make_run(self, session, state="done"):
-        """The `done` run that started `session`."""
-        return self.env[RUN].create({
-            "automation_id": self.rule.id,
-            "idempotency_key": "key-%s" % session.id,
-            "state": state,
-            "session_id": session.id,
+    def make_run(self, session, rule=None):
+        """The `done` run that started `session`, made the way a launch makes one.
+
+        `turnstone.automation.run.create()` refuses a state other than `queued`
+        on purpose ("a row that claims to have started has to have something to
+        show for it"), so the fixture goes through the same transitions the
+        launch service uses rather than writing `done` and hoping. That also
+        means this fixture would break if the state graph changed, which is the
+        behaviour we want from a fixture.
+        """
+        run = self.env[RUN].create({
+            "automation_id": (rule or self.rule).id,
+            "idempotency_key": "key-%s-%s" % (session.id, session.ws_id),
         })
+        return run._mark_running()._mark_done(session)
 
     def rows(self, user=None, **kw):
         """The rows a user's browser would get, through the real entry point."""
-        model = self.env(APPROVAL).with_user(user or self.manager)
+        model = self.env[APPROVAL].with_user(user or self.manager)
         return model.web_search_read(
             kw.pop("domain", []),
             {"id": {}, "cycle_id": {}, "tool_name": {}, "intent_summary": {},
@@ -329,7 +336,7 @@ class TestApprovalTable(ApprovalCase):
             _cycle("cycle-2", ("call-2", "tool__b", "b", "ask")),
         ], name="Busy session")
 
-        model = self.env(APPROVAL).with_user(self.manager)
+        model = self.env[APPROVAL].with_user(self.manager)
         page = model.web_search_read([], {"id": {}}, limit=1)
 
         self.assertEqual(len(page["records"]), 1)
@@ -342,7 +349,7 @@ class TestApprovalTable(ApprovalCase):
                 _cycle("cycle-%s" % index, ("call-%s" % index, "t__x", "p", "ask")),
             ], name="Session %s" % index)
 
-        model = self.env(APPROVAL).with_user(self.manager)
+        model = self.env[APPROVAL].with_user(self.manager)
         page = model.web_search_read([], {"id": {}}, offset=1, limit=1)
 
         self.assertEqual(page["length"], 3)
@@ -499,16 +506,16 @@ class TestApprovalTable(ApprovalCase):
             _cycle("cycle-theirs", ("call-2", "tool__b", "b", "ask")),
         ])
 
-        model = self.env(APPROVAL).with_user(self.owner)
+        model = self.env[APPROVAL].with_user(self.owner)
         rows = model.search_read([], ["session_id", "cycle_id"])
         count = model.search_count([])
 
         self.assertEqual([r["session_id"] for r in rows], [mine.id])
         self.assertEqual(count, 1)
         with self.assertRaises(AccessError):
-            self.env(APPROVAL).with_user(self.outsider).search_read([], ["id"])
+            self.env[APPROVAL].with_user(self.outsider).search_read([], ["id"])
         with self.assertRaises(AccessError):
-            self.env(APPROVAL).with_user(self.outsider).search_count([])
+            self.env[APPROVAL].with_user(self.outsider).search_count([])
 
     def test_read_by_id_cannot_be_used_to_open_another_users_row(self):
         """The `read` path decodes the id and re-checks the session's rules.
@@ -522,7 +529,7 @@ class TestApprovalTable(ApprovalCase):
         ])
         forged_id = theirs.id * _ID_WIDTH  # the first cycle's synthetic id
 
-        model = self.env(APPROVAL).with_user(self.owner)
+        model = self.env[APPROVAL].with_user(self.owner)
         values = model.browse(forged_id).read(["cycle_id", "session_id"])
 
         self.assertEqual(values, [{"id": forged_id}],
@@ -536,7 +543,7 @@ class TestApprovalTable(ApprovalCase):
         ])
         row_id = mine.id * _ID_WIDTH
 
-        model = self.env(APPROVAL).with_user(self.manager)
+        model = self.env[APPROVAL].with_user(self.manager)
         values = model.browse(row_id).read(["cycle_id", "session_id"])
 
         self.assertEqual(values[0]["cycle_id"], "cycle-mine")
@@ -565,7 +572,7 @@ class TestApprovalTable(ApprovalCase):
         self.make_session(self.owner, pending=[
             _cycle("cycle-1", ("call-1", "tool__a", "a", "ask")),
         ])
-        model = self.env(APPROVAL).with_user(self.manager)
+        model = self.env[APPROVAL].with_user(self.manager)
 
         with self.assertRaises(AccessError):
             model.create({"cycle_id": "forged"})
@@ -591,7 +598,7 @@ class TestApprovalTable(ApprovalCase):
         ])
         row_id = session.id * _ID_WIDTH
 
-        action = self.env(APPROVAL).with_user(self.manager).browse(row_id) \
+        action = self.env[APPROVAL].with_user(self.manager).browse(row_id) \
             .action_open_session()
 
         self.assertEqual(action["type"], "ir.actions.client")
@@ -606,7 +613,7 @@ class TestApprovalTable(ApprovalCase):
         second = self.make_session(self.owner, pending=[
             _cycle("cycle-2", ("call-2", "tool__b", "b", "ask")),
         ], name="Second")
-        model = self.env(APPROVAL).with_user(self.manager)
+        model = self.env[APPROVAL].with_user(self.manager)
 
         opened = {
             model.browse(session.id * _ID_WIDTH).action_open_session()["params"]["session_id"]
@@ -632,7 +639,7 @@ class TestApprovalTable(ApprovalCase):
             _cycle("cycle-1", ("call-1", "tool__a", "a", "ask")),
         ])
 
-        action = self.env(APPROVAL).with_user(self.owner) \
+        action = self.env[APPROVAL].with_user(self.owner) \
             .browse(session.id * _ID_WIDTH).action_open_session()
 
         self.assertEqual(action["params"]["session_id"], session.id)
@@ -663,7 +670,7 @@ class TestApprovalTable(ApprovalCase):
 
     def test_an_empty_table_is_an_empty_result_not_an_error(self):
         """No sessions, no rows, no exception — and the count agrees."""
-        model = self.env(APPROVAL).with_user(self.manager)
+        model = self.env[APPROVAL].with_user(self.manager)
 
         result = model.web_search_read([], {"id": {}})
 
@@ -731,8 +738,7 @@ class TestApprovalTable(ApprovalCase):
             _cycle("cycle-theirs", ("call-2", "tool__b", "b", "ask")),
         ], name="Theirs")
         self.make_run(ours)
-        run = self.make_run(theirs)
-        run.automation_id = other_rule
+        self.make_run(theirs, rule=other_rule)
 
         result = self.rows(domain=[("automation_id", "=", self.rule.id)])
 
