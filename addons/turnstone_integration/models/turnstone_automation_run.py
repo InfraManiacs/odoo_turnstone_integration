@@ -454,17 +454,16 @@ class TurnstoneAutomationRun(models.Model):
         place where the unique constraint cannot help — the row already exists,
         so two callers retrying one run would both find it `failed` and both
         move it — and it takes `SELECT … FOR UPDATE` and re-reads the state from
-        the database, so the loser of a real race sees a run that is no longer
-        failed and is refused here. A second lock would be a second place to get
-        that wrong.
+        the database. A second lock would be a second place to get that wrong.
 
-        **It returns the run to `queued`, and never to `running`.** A click is
-        not a launch: there is no transaction holding a permission check, no
+        **It returns the run to `queued`, and never to `running`.** A retry is
+        a person's click: there is no transaction holding a permission check, no
         rendered prompt and no HTTP client here, and jumping to `running` would
         claim an attempt that nothing made. `queued` is the state the drain owns
         (`_drain_queue()` searches exactly it), so the next tick makes the real
-        attempt, through `_attempt_launch()` — the one implementation of "what a
-        launch does".
+        attempt through `_attempt_launch()` — the one implementation of "what a
+        launch does". Nothing calls this automatically: an automatic retry is
+        the drain's job and already has its own bound (`MAX_DRAIN_ATTEMPTS`).
 
         **`attempt_count` goes to 0 even when it already is 0.** A run refused
         before anything was tried (a `run_as` of "whoever triggered it" on an
@@ -477,36 +476,29 @@ class TurnstoneAutomationRun(models.Model):
         precisely why somebody is retrying, and it is the only record of that
         attempt. `_mark_failed()` restamps it when this attempt ends.
 
-        **Only `failed` may be retried.** Every other state is refused with a
-        message naming it — `queued` and `running` are already somebody's, and
-        `done` and `skipped` are terminal: a later event is a new run, not a
-        reopened one.
+        **Only `failed` may be retried**, and the order of the checks matters:
 
-        **A retry is a person's click, and nothing may call it automatically.**
-        No cron, no hook: an automatic retry is the drain's job and already has
-        its own bound (`MAX_DRAIN_ATTEMPTS`).
+        * **Flush first.** Both existence checks below read the table with raw
+          SQL, and raw SQL does not see this transaction's pending writes — a
+          failure recorded in this same transaction would look like a run that
+          is not there (`_poll_candidates()` flushes for the same reason).
+        * **Permission next, in the CALLER's environment.** `_lock_for_retry()`
+          browses as superuser because the drain and the launch service both
+          need it to, so without the explicit `check_access("write")` an
+          ordinary Turnstone User — read-only on runs — could retry one over
+          RPC, and a retry sends a prompt to an agent, which is a write.
+        * **Existence before the lock.** `automation_id` cascades, so a screen
+          left open over a deleted rule holds a run the database no longer has;
+          that click gets a sentence rather than a `MissingError`.
+        * **State before the lock, and again after it.** Before, so a person
+          pressing Retry on the wrong row is told which state it is in; after,
+          because the loser of a real race must name what it now is rather than
+          repeat what this transaction remembered.
         """
         self.ensure_one()
-        # Flushed before anything reads the row with raw SQL (`exists()`, and the
-        # `SELECT … FOR UPDATE` inside `_lock_for_retry()`), because those see the
-        # table as it is on disk, not this transaction's pending writes. Without
-        # it a retry in the same transaction that recorded the failure would look
-        # for a row that is not there yet and answer "no longer exists" about a
-        # run sitting in front of the caller. (Same reason `_poll_candidates()`
-        # flushes before its JOIN.)
         self.flush_recordset()
-        # The permission is checked first, in the CALLER's environment, before the
-        # lock hands back a `sudo()` recordset: `_lock_for_retry()` browses as
-        # superuser (the drain and the launch service both need to), so without
-        # this an ordinary Turnstone User — read-only on runs — could retry one
-        # over RPC. A retry sends a prompt to an agent, which is a write.
         self.check_access("write")
-        # Then the existence questions, before anything else: a click on a screen
-        # left open over a deleted rule gets a sentence rather than a
-        # `MissingError` from the lock. They are one condition because they are
-        # one outcome — `automation_id` cascades, so a run row that has gone went
-        # with its rule, and a rule that has gone took its runs with it, and
-        # either way there is nothing left to launch.
+        labels = dict(self._fields["state"]._description_selection(self.env))
         if not self.exists() or not self.automation_id.exists():
             raise UserError(_(
                 "This run cannot be retried: the automation it belongs to no "
@@ -514,7 +506,6 @@ class TurnstoneAutomationRun(models.Model):
                 "that produced it. Configure the automation again and let a new "
                 "event fire it.",
             ))
-        labels = dict(self._fields["state"]._description_selection(self.env))
         if self.state != "failed":
             raise UserError(_(
                 "Run %(run)s is %(state)s, and only a failed run can be retried. "

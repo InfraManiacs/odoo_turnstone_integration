@@ -6,23 +6,29 @@ with its reason, and the drain deliberately never touched it again once
 again is not going to help") and wrong for the person who has just fixed the
 thing the error named. `action_retry()` is their way to say "try it now".
 
-The five criteria, and where each one is asserted:
+The five criteria are five groups of cases in `TestRetryFailedRun`:
 
 1. **`action_retry()` takes `_lock_for_retry()` and moves `failed → queued` with
-   `attempt_count` 0.** `TestTheRetryMovesTheRun` — including a spy that proves
-   the existing lock is the one taken, because a second lock would be a second
-   place to get "two retries, one launch" wrong.
+   `attempt_count` 0.** Including a spy that proves the existing lock is the one
+   taken, because a second lock would be a second place to get "two retries, one
+   launch" wrong.
 2. **A Retry button on the run form and the run list, visible only on `failed`.**
-   `TestTheButtonIsOnTheFailedRows` — asserted on the arch the web client
-   actually receives (through `get_views`), for the manager the screens are for.
+   Asserted on the arch the web client actually receives (through `get_views`),
+   for the manager the screens are for.
 3. **Every other state refused, and a run whose rule is gone refused cleanly.**
-   `TestOnlyAFailedRunMayBeRetried`.
-4. **The same row, the same session, the same transcript.** `TestNothingIsDuplicated`
-   — no second run, no new session, no message added or restored.
-5. **The drain picks a retried run up and counts the attempt.**
-   `TestTheDrainPicksItUp` — a real `_drain_queue()` against the mock server: the
-   run that was `failed` with `attempt_count == 0` ends `done` with
-   `attempt_count == 1`, one workstream created, one run row.
+4. **The same row, the same session, the same transcript.** No second run, no new
+   session, no message added or restored.
+5. **The drain picks a retried run up and counts the attempt.** A real
+   `_drain_queue()` against the mock server: the run that was `failed` with
+   `attempt_count == 0` ends `done` with `attempt_count == 1`, one workstream
+   created, one run row.
+
+ONE CLASS, NAMED FOR THE TICKET'S TEST COMMAND
+
+`--test-tags /turnstone_integration:TestRetryFailedRun` matches a CLASS by name.
+Split into five classes named for their criterion, the command collects nothing,
+Odoo reports "0 failed of 0 tests", and the run looks green while proving
+nothing — so the five criteria are five groups of cases inside one class.
 
 WHY THE END-TO-END CASE FIXES A RULE RATHER THAN PATCHING THE LAUNCH
 
@@ -87,8 +93,18 @@ def _shown_for(button, state):
     return not hidden
 
 
-class RetryCase(TurnstoneTransactionCase):
-    """A rule the drain can really launch, and runs in each state it can hold."""
+@tagged("post_install", "-at_install")
+class TestRetryFailedRun(TurnstoneTransactionCase):
+    """A person's retry of a failed run, end to end.
+
+    One class, because the ticket's test command names it
+    (`--test-tags /turnstone_integration:TestRetryFailedRun`) and a case in a
+    class with another name is a case that command does not run — the run would
+    report "0 failed of 0 tests" and look green while proving nothing.
+
+    The fixtures are a rule the drain can really launch (pointed at the mock
+    connection) and runs in each state the model can hold.
+    """
 
     def _rule(self, **vals):
         defaults = {
@@ -128,10 +144,7 @@ class RetryCase(TurnstoneTransactionCase):
     def _run_count(self, rule):
         return self.env[RUN].search_count([("automation_id", "=", rule.id)])
 
-
-@tagged("post_install", "-at_install")
-class TestTheRetryMovesTheRun(RetryCase):
-    """Criterion 1: through the one retry lock, `failed → queued`, count 0."""
+    # -- criterion 1: through the one retry lock, failed -> queued, count 0 --
 
     def test_a_failed_run_goes_back_to_the_queue(self):
         rule = self._rule()
@@ -246,10 +259,7 @@ class TestTheRetryMovesTheRun(RetryCase):
 
         self.assertEqual(run.state, "failed", "the refusal changed nothing")
 
-
-@tagged("post_install", "-at_install")
-class TestOnlyAFailedRunMayBeRetried(RetryCase):
-    """Criterion 3: every other state refuses, naming itself."""
+    # -- criterion 3: every other state refuses, naming itself ---------------
 
     def _assert_refused(self, run, label):
         with self.assertRaises(UserError) as caught:
@@ -313,10 +323,7 @@ class TestOnlyAFailedRunMayBeRetried(RetryCase):
 
         self.assertIn("no longer exists", str(caught.exception))
 
-
-@tagged("post_install", "-at_install")
-class TestNothingIsDuplicated(RetryCase):
-    """Criterion 4: the same row, the same session, the same transcript."""
+    # -- criterion 4: the same row, the same session, the same transcript ----
 
     def test_a_retry_reuses_the_row_session_and_transcript(self):
         rule = self._rule()
@@ -368,9 +375,7 @@ class TestNothingIsDuplicated(RetryCase):
         self.assertEqual(other.attempt_count, 1)
 
 
-@tagged("post_install", "-at_install")
-class TestTheButtonIsOnTheFailedRows(RetryCase):
-    """Criterion 2: the button is on the form and the list, and only on `failed`."""
+    # -- criterion 2: the button is on the form and list, only on failed -----
 
     def _buttons_for(self, model, view_xmlid, view_type):
         root = _arch(model, self.env(user=self.admin_user), view_xmlid, view_type)
@@ -427,9 +432,7 @@ class TestTheButtonIsOnTheFailedRows(RetryCase):
         )
 
 
-@tagged("post_install", "-at_install")
-class TestTheDrainPicksItUp(RetryCase):
-    """Criterion 5: `failed` (count 0) → retry → drained → `done` (count 1)."""
+    # -- criterion 5: failed (count 0) -> retry -> drained -> done (count 1) --
 
     def test_a_retried_run_is_drained_and_the_attempt_is_counted(self):
         rule = self._rule(run_as="triggering_user", run_as_user_id=False)
