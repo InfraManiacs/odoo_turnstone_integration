@@ -68,7 +68,6 @@ APPROVAL = "turnstone.approval"
 SESSION = "turnstone.session"
 RUN = "turnstone.automation.run"
 RULE = "turnstone.automation"
-MODULE = "odoo.addons.turnstone_integration.tests.test_approval_table"
 TEST_MODULE = "odoo.addons.turnstone_integration.tests.test_approval_table"
 
 
@@ -185,8 +184,21 @@ class ApprovalCase(TransactionCase):
 
 
 @tagged("standard", "-at_install", "post_install")
-class TestApprovalTableRows(ApprovalCase):
-    """Criterion 1: one row per pending cycle, carrying what the decision asks."""
+class TestApprovalTable(ApprovalCase):
+    """The whole table, as ONE class — the name `--test-tags` matches.
+
+    **Do not split this into a class per criterion.** Odoo's tag selector matches
+    a test by its CLASS name, so `/turnstone_integration:TestApprovalTable`
+    collects every case in a class with that name and nothing else. Splitting
+    into `TestApprovalTableRows`, `TestApprovalAccess`, … makes the command
+    collect nothing, and Odoo reports "0 failed of 0 tests" — a green run that
+    proved nothing. OTI-5988 hit exactly this and its fix is the same: the
+    criteria are blocks of cases inside the one class, not classes.
+
+    The blocks below are labelled with the criterion each one proves.
+    """
+
+    # ================= criterion 1: one row per pending cycle =================
 
     def test_one_pending_cycle_is_one_row_with_every_column(self):
         """The row is a projection of the session's payload, field by field.
@@ -334,8 +346,7 @@ class TestApprovalTableRows(ApprovalCase):
         self.assertEqual(len(page["records"]), 1)
 
 
-@tagged("standard", "-at_install", "post_install")
-class TestApprovalIntent(ApprovalCase):
+    # ================= criterion 3 (honest "not assessed") and what the payload can say =================
     """Criterion 3 (honest "not assessed") and what the payload can say."""
 
     def test_absent_judge_verdict_says_not_assessed(self):
@@ -416,8 +427,7 @@ class TestApprovalIntent(ApprovalCase):
         self.assertEqual(row["intent_summary"], NOT_ASSESSED)
 
 
-@tagged("standard", "-at_install", "post_install")
-class TestApprovalAccess(ApprovalCase):
+    # ================= criterion 3: manager all, owner own, nobody else nothing =================
     """Criterion 3: manager all, owner own, nobody else nothing.
 
     Every case goes through `web_search_read`, `search_read` or `read` — the
@@ -562,8 +572,7 @@ class TestApprovalAccess(ApprovalCase):
             model.browse(1).unlink()
 
 
-@tagged("standard", "-at_install", "post_install")
-class TestApprovalOpensTheChat(ApprovalCase):
+    # ================= criterion 2: the row links to the chat that resolves it =================
     """Criterion 2: the row links to the chat where it can be resolved."""
 
     def test_the_row_opens_its_own_session(self):
@@ -626,8 +635,7 @@ class TestApprovalOpensTheChat(ApprovalCase):
         self.assertEqual(action["params"]["session_id"], session.id)
 
 
-@tagged("standard", "-at_install", "post_install")
-class TestApprovalEmptyState(ApprovalCase):
+    # ================= criterion 4: an empty table explains what it means =================
     """Criterion 4: an empty table explains what it means."""
 
     def test_the_empty_state_says_what_empty_means(self):
@@ -705,8 +713,7 @@ class TestApprovalEmptyState(ApprovalCase):
         self.assertEqual([r["cycle_id"] for r in result["records"]], ["cycle-2"])
 
 
-@tagged("standard", "-at_install", "post_install")
-class TestApprovalSearch(ApprovalCase):
+    # ================= the filters the view offers must filter, not pass everything =================
     """The filters the view offers must filter, not silently pass everything."""
 
     def test_filtering_by_automation_keeps_only_that_rules_rows(self):
@@ -776,9 +783,7 @@ class TestApprovalSearch(ApprovalCase):
             self.assertIn("group_by", context)
 
 
-@tagged("standard", "-at_install", "post_install")
-class TestApprovalUi(ApprovalCase):
-    """The screens exist, load, and offer no edit."""
+    # ================= the screens exist, load, and offer no edit =================
 
     def test_the_list_and_form_views_load(self):
         """`_get_view` is the same lookup the web client does.
@@ -831,15 +836,14 @@ class TestApprovalUi(ApprovalCase):
         self.assertIn("Nothing waiting is the healthy state", action["help"])
 
 
-@tagged("standard", "-at_install", "post_install")
-class TestApprovalTableIsCollected(TransactionCase):
-    """Criterion 5's precondition: the module really is collected.
-
-    The silent failure this catches: without the import in `tests/__init__.py`,
-    `--test-tags /turnstone_integration:TestApprovalTable` matches NOTHING and
-    the run is green because nothing ran. Asking Odoo's own loader is the only
-    way to tell that apart from a pass.
-    """
+    # ================= criterion 5: the module really is collected =================
+    #
+    # The silent failure these catch: without the import in `tests/__init__.py`,
+    # `--test-tags /turnstone_integration:TestApprovalTable` matches NOTHING and
+    # the run is green because nothing ran. Asking Odoo's own loader is the only
+    # way to tell that apart from a pass — and the class this file's cases live
+    # in being ONE class is what makes the filter match at all (see the class
+    # docstring).
 
     def test_this_module_is_collected(self):
         found = loader.get_test_modules("turnstone_integration")
@@ -856,6 +860,6 @@ class TestApprovalTableIsCollected(TransactionCase):
         case_ids = [case.id() for case in loader.get_module_test_cases(module)]
 
         self.assertIn(
-            "%s.%s" % (TEST_MODULE, "TestApprovalTableRows.test_one_pending_cycle_is_one_row_with_every_column"),
+            "%s.%s" % (TEST_MODULE, "TestApprovalTable.test_one_pending_cycle_is_one_row_with_every_column"),
             case_ids,
         )
