@@ -157,22 +157,22 @@ POLL_LOCK_NAMESPACE = 0x5453504C  # "TSPL", well inside int4
 #: later change can find it without matching a hand-made cron by name.
 POLL_CRON_XMLID = "turnstone_integration.ir_cron_turnstone_poll_launched"
 
-# Session states the poll skips, and why each one is a closed question rather
-# than work:
+# Session states the poll skips, and why this is the whole list:
 #
-# * `closed` — the workstream is finished; nothing will move again, and the
-#   local transcript is the only copy there is.
-# * `draft` — no workstream exists yet, so there is nothing to read; a draft that
-#   belongs to a `done` run is a launch that has not committed its `ws_id` yet.
+# * `closed` — the workstream is finished. Nothing will move again, the local
+#   transcript is the only copy there is, and a sync would only ask a server
+#   about a conversation nobody will reply into.
 #
-# `remote_gone` is checked separately (and as well as the state), because that is
-# the honest marker of a workstream Turnstone answered 404 for: a session whose
-# workstream is gone can only answer the same 404 again, and re-recording it once
-# per tick would bury the audit row that says it happened. `error` is deliberately
-# NOT skipped: Turnstone reports a failed turn as `error` too, the session can be
-# retried and recover, and the run-level 404 case is already covered by
-# `remote_gone` (which `_record_remote_gone()` sets in the same write).
-POLL_SKIP_STATES = ("closed", "draft")
+# Deliberately NOT skipped:
+#
+# * `error` — Turnstone reports a failed TURN that way as well as a lost
+#   workstream, and a turn can be retried and recover. The lost-workstream case
+#   is excluded by `remote_gone` (`_record_remote_gone()` sets it in the same
+#   write), so skipping `error` here would only blind the poll to a session that
+#   is recovering.
+# * `draft` — a draft with no `ws_id` is already excluded by the workstream
+#   check, and one that HAS a workstream is a mirror worth reading.
+POLL_SKIP_STATES = ("closed",)
 
 # What a credential looks like when a client library prints a request lives in
 # `models/redaction.py`, shared with `TurnstoneClient` — the client's own warning
@@ -877,13 +877,13 @@ class TurnstoneAutomationRun(models.Model):
            which is a different cron (a second, and a different lock); `failed`
            and `skipped` runs never launched a session. A launch's success is
            permanent, so `done` is exactly the set of runs whose sessions exist.
-        2. **Only sessions that can still answer.** `closed` and `draft` are
-           skipped (`POLL_SKIP_STATES`), and so is any session already recorded
-           `remote_gone`: those are answers, not work, and reading them again
-           can only repeat what is already known. A session in `error` is NOT
-           skipped — Turnstone reports a failed turn that way too, and it can
-           recover — while a session whose workstream Turnstone answered 404 for
-           is `remote_gone` and excluded by that flag.
+        2. **Only sessions that can still answer.** `closed` sessions are
+           skipped (`POLL_SKIP_STATES`), as is any session already recorded
+           `remote_gone` and any with no `ws_id`: those are answers, not work,
+           and reading one again could only repeat what is already known. A
+           session in `error` is NOT skipped — Turnstone reports a failed turn
+           that way too and it can recover — while a lost workstream is excluded
+           by `remote_gone`.
         3. **The client's bounded retry does the reading.** The sync goes through
            `session.sync_from_server()`, which calls `_fetch_detail()` →
            `TurnstoneClient.session_detail()`, so the `GET`-only retry bound from
@@ -999,8 +999,7 @@ class TurnstoneAutomationRun(models.Model):
         One definition, used by both the candidate search's filter and the
         post-lock re-read, so the conditions cannot drift: a session is worth a
         read only while it has a workstream to ask about, has not been recorded
-        as gone, and is in a state that can still move. See `POLL_SKIP_STATES`
-        for why each of those exclusions is an answer rather than work.
+        as gone, and is not closed. See `POLL_SKIP_STATES` for the state rule.
         """
         if not session:
             return False
@@ -1027,11 +1026,19 @@ class TurnstoneAutomationRun(models.Model):
         rather than `= FALSE` for `remote_gone` so a row written before the field
         existed (NULL, impossible for a Boolean but free to be safe about) is
         read as "not recorded gone" rather than silently skipped.
-
         `last_activity` ASC takes the sessions that have waited longest first,
         which is what keeps the batch rotating (see `_poll_launched_sessions()`):
         a sync stamps the field, so each read sends its session to the back.
+
+        **`flush_model()` before the query is load-bearing.** Odoo defers ORM
+        writes to the end of the transaction, and raw SQL reads the table as it
+        is on disk — so without the flush a session this transaction has just
+        written (or a run whose `session_id` it has just set) is invisible here,
+        and the poll would silently read a stale snapshot. A cron tick has no
+        caller waiting on a flush, so it costs nothing.
         """
+        self.env["turnstone.automation.run"].flush_model()
+        self.env["turnstone.session"].flush_model()
         self.env.cr.execute(
             """
             SELECT run.id
