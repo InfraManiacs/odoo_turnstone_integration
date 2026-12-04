@@ -62,8 +62,8 @@ implementations satisfy and the naive fix breaks:
     `failed`
 
 - today (the scanner drops the record): no run is returned, so it holds;
-- OTI-6022 (the record is re-armed to `queued` before it is returned): it holds,
-  and the guard does not need editing;
+- OTI-6022, landed (the record is re-armed to `queued` before it is returned):
+  it holds, and the guard needed no edit;
 - the naive fix alone (the failed run comes back as "queued"): it fails, with
   the sentence the naive-fix author needs to read.
 
