@@ -141,17 +141,92 @@ than in the client:
   owner their own, by construction — re-deriving "who is allowed" here is how
   the two rules come to disagree. The automation user is not a person and gets
   no special case.
+
+WHAT THE NOTICE SAYS, AND WHAT IT REFUSES TO SAY (OTI-6010)
+
+Decision 005 §2 asks every `group_turnstone_manager` member to be told, by Odoo
+notification and by email, that an automation is waiting for a tool approval —
+naming the run and, "at a high level", what the tool is trying to do. This half
+of the job renders that notice; the other half (#6011) delivers it. Nothing here
+sends, and nothing here is triggered.
+
+Three boundaries are deliberate:
+
+* **The statement is the judge's, or it is the honest absence of one.**
+  `statement` is the verdict's `intent_summary` when a verdict reached Odoo, and
+  otherwise exactly `NOTICE_NOT_ASSESSED` — "intent not assessed (judge
+  disabled)". It is never the tool name, and never the argument preview,
+  dressed up as an explanation: a person reading "odoo_write" in the sentence
+  slot would reasonably believe something had assessed the call. Production runs
+  `judge.enabled: false` (§7.3), so the absence is the common case and it is
+  said in words.
+
+  Why "judge disabled" and not "not assessed"? Because Odoo never reads
+  `judge.enabled` — that would be a remote admin call for a sentence — so it
+  cannot tell "the judge is switched off" from "the judge ran and summarised
+  nothing". Both mean no summary arrived, and in the deployment this was
+  written for the reason is the disabled setting. The sentence names the reason
+  Odoo can stand behind (`discoveries/turnstone-approval-policy.md` §7.3) and
+  the row's `intent_summary` column keeps the shorter `NOT_ASSESSED` for the
+  table, where there is no room to explain.
+
+* **The audience is resolved here, the delivery is not.** `_notice_recipients()`
+  answers "which people is this notice for": every active
+  `group_turnstone_manager` member, minus the automation user (it is not a
+  person — nothing in a mailbox belongs to it), minus anyone with no email
+  address, who is **logged** rather than raised over. The render returns those
+  ids, so #6011 can loop over them without re-deriving the rule; this half never
+  loops to send.
+
+* **The body is a template the module ships, not a second renderer.**
+  `data/mail_templates.xml` holds the page-break body (the untrusted preview
+  starts on its own page, so the part a person reads in a mail client's preview
+  pane is the statement rather than somebody's tool arguments). `_notice_body()`
+  renders *that* template with the notice's values — one body, editable by an
+  administrator, not a second hard-coded copy in Python that a template edit
+  would silently not reach. A template that cannot render falls back to a plain
+  body and logs: a broken template must not become a silent non-notification.
+
+Nothing in this section writes. The rows stay derived, the session is untouched,
+and `render_notice()` is a pure projection of a payload Odoo already holds.
 """
 
 import json
 import logging
 
+from lxml import html
+from markupsafe import escape
+
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, UserError
+from odoo.tools.misc import format_datetime
 
 _logger = logging.getLogger(__name__)
 
 SESSION = "turnstone.session"
+
+#: The `ir.config_parameter` the installation-wide automation identity lives in.
+#: Shared with `turnstone.automation._automation_user()`, the trigger adapters
+#: and the settings form — one key, so "who is the automation user" has one
+#: answer everywhere (`models/res_config_settings.py`).
+AUTOMATION_USER_PARAM = "turnstone_integration.automation_user_id"
+
+#: The xmlid of the notice body this module ships.
+#:
+#: Named as a constant rather than repeated as a string in two places so the
+#: template and the renderer cannot come to disagree about which body is "the"
+#: body — the failure that would look like a notification whose text nobody can
+#: find in the template.
+NOTICE_TEMPLATE = "turnstone_integration.mail_template_turnstone_approval_notice"
+
+#: What the notice says about intent when no judge summary reached Odoo.
+#:
+#: The exact sentence decision 005 §2 / OTI-6010 asks for. Deliberately not
+#: `NOT_ASSESSED` ("not assessed"): the column distinguishes nothing else and
+#: has no room to explain, while the notice is read by someone deciding whether
+#: to approve a write, and "not assessed (judge disabled)" tells them whose
+#: silence it is. Never replaced by the tool name.
+NOTICE_NOT_ASSESSED = "intent not assessed (judge disabled)"
 
 #: How many cycles one session's synthetic ids are spread over.
 #:
@@ -837,4 +912,274 @@ class TurnstoneApproval(models.TransientModel):
             "when an automated session stops for a tool approval — the session "
             "parks in Turnstone and the row appears here. Nothing waiting is "
             "the healthy state.",
+        )
+
+    # -- the notice (OTI-6010) ---------------------------------------------
+
+    def render_notice(self):
+        """What the approval notification says, for THIS row — or None.
+
+        The one rendering entry point, and the sibling ticket's first call: it
+        returns a dict rather than a single string because the notice has two
+        consumers — a person reading an email body, and a client drawing an Odoo
+        notification — and flattening it to one string would force the second
+        consumer to parse the first one's prose.
+
+        Returns ``None`` for a row whose cycle has gone, the same honest answer
+        `action_transcript()` gives for something that no longer exists. Never
+        raises for a missing automation, run or session: the notice is fired
+        from a cron (#6011), and a notice that raised there would be a
+        non-notification with a traceback.
+
+        Read-only, by construction: every field is derived from the session's
+        stored payload (see `_notice_vals()`), and nothing is written back to
+        the session or the transcript.
+        """
+        row = self._one_row()
+        if row is None:
+            return None
+        # In the caller's env, so a session they may not read is refused with
+        # AccessError — reading the notice IS reading the session, exactly as
+        # `action_transcript()` says it is for the stream.
+        self.env[SESSION].browse(row["session_id"]).check_access("read")
+        return self._notice_vals(row)
+
+    @api.model
+    def _notice_vals(self, row):
+        """One row dict's notice, as values — the renderer's pure core.
+
+        ``row`` is what `_rows_for()` emits (or `_row_by_id()` returns), which is
+        what lets #6011 render the notice for a cycle it has just detected
+        without a second decode and without this method needing a browsed
+        record that the transient table never stores.
+
+        Every value is a fact from the payload or a name resolved by id:
+
+        * ``automation`` / ``run`` / ``session_name`` — what fired, and where.
+          Read with ``sudo()`` and ``exists()``: these are configuration names,
+          and a run whose rule was deleted, or a session the notice's reader
+          cannot otherwise open, must still produce a notice that names nothing
+          false rather than raising inside a cron.
+        * ``tool`` — the tool that is waiting (`func_name`, or the label the
+          server gave), the thing a person is deciding about.
+        * ``statement`` — see `_statement()`: the judge's summary or the exact
+          "intent not assessed (judge disabled)".
+        * ``preview`` — Turnstone's own rendering of the call's arguments, kept
+          separate from the statement because it is *untrusted evidence*, not an
+          explanation: it can contain whatever the agent read. The body puts it
+          after a page break for that reason.
+        * ``recipient_ids`` / ``skipped_recipient_ids`` — from
+          `_notice_recipients()`. Returned rather than sent; see the module
+          docstring on the split with #6011.
+        """
+        automation = self.env["turnstone.automation"].sudo().browse(
+            row.get("automation_id") or []
+        ).exists()
+        run = self.env["turnstone.automation.run"].sudo().browse(
+            row.get("automation_run_id") or []
+        ).exists()
+        session = self.env[SESSION].sudo().browse(
+            row.get("session_id") or []
+        ).exists()
+        tool = (row.get("tool_name") or "").strip()
+        statement = self._statement(row.get("intent_summary"))
+        waiting_since = fields.Datetime.to_datetime(row.get("waiting_since"))
+        recipients, skipped = self._notice_recipients()
+        values = {
+            "row_id": row.get("id"),
+            "cycle_id": row.get("cycle_id") or "",
+            "call_id": row.get("call_id") or "",
+            "automation": automation.display_name or "",
+            "run": run.display_name or "",
+            "tool": tool or _("(the tool Turnstone did not name)"),
+            "statement": statement,
+            "preview": (row.get("preview") or "").strip(),
+            "session_name": (
+                session.name if session else (row.get("session_name") or "")
+            ),
+            "waiting_since": waiting_since,
+            "waiting_since_text": (
+                format_datetime(self.env, waiting_since) if waiting_since else ""
+            ),
+            "recipient_ids": recipients.ids,
+            "skipped_recipient_ids": skipped.ids,
+        }
+        values["subject"] = self._notice_part("subject", values)
+        values["body"] = self._notice_part("body_html", values)
+        return values
+
+    @staticmethod
+    def _statement(intent_summary):
+        """The notice's one-line answer to "what is it trying to do".
+
+        The judge's `intent_summary` where one reached Odoo, and
+        `NOTICE_NOT_ASSESSED` otherwise. A summary is the only thing in the
+        payload that is an *assessment*; the tool name is what the call is, and
+        the preview is what the call's arguments look like — neither answers the
+        question, so neither is ever substituted for the answer.
+
+        `_intent()` already refuses to treat the heuristic string `"ask"` as a
+        summary, so the value arriving here is a real summary or `NOT_ASSESSED`;
+        checking both spellings keeps this honest if a caller hands it a raw
+        `_intent()` result or an empty string.
+        """
+        summary = (intent_summary or "").strip()
+        if summary and summary != NOT_ASSESSED:
+            return summary
+        return NOTICE_NOT_ASSESSED
+
+    @api.model
+    def _notice_automation_user(self):
+        """The configured automation identity, or an empty recordset.
+
+        Read from the same `ir.config_parameter` the launch service refuses
+        without (`turnstone.automation._automation_user()`), and deliberately
+        tolerant: an unreadable value means "no automation user configured",
+        never an exception, because this is answering a question about an
+        audience, not launching anything.
+        """
+        raw = self.env["ir.config_parameter"].sudo().get_param(
+            AUTOMATION_USER_PARAM
+        )
+        if not raw:
+            return self.env["res.users"]
+        try:
+            return self.env["res.users"].sudo().browse(int(raw)).exists()
+        except (TypeError, ValueError):
+            _logger.warning(
+                "%s is not a user id; the approval notice treats it as no "
+                "automation user configured.",
+                AUTOMATION_USER_PARAM,
+            )
+            return self.env["res.users"]
+
+    @api.model
+    def _notice_recipients(self):
+        """Who the notice is FOR: the managers, minus machines, minus no-email.
+
+        Returns ``(recipients, skipped)``:
+
+        * ``recipients`` — active `group_turnstone_manager` members with an email
+          address: the audience decision 005 §2 names (every admin).
+        * ``skipped`` — those members who have no email address. They are
+          returned rather than dropped so the delivery half can still reach them
+          by Odoo notification, and each one is **logged**: a person who is owed
+          a notice and cannot be emailed is an operational fact an administrator
+          needs to see, and raising here would turn it into no notice at all for
+          everybody.
+
+        The **automation user is removed even when it is in the group**. It is an
+        identity the launch service runs as, not a person; it has no inbox to
+        open and no judgement to make about a tool call. Excluding it here rather
+        than in the delivery loop is what keeps the rule true for every caller
+        (#6011 does not have to remember).
+
+        Group membership is read through ``sudo()``: the audience is a property
+        of the installation's configuration, and the notice is rendered by a
+        cron whose own user is not in the group.
+        """
+        group = self.env.ref(
+            "turnstone_integration.group_turnstone_manager",
+            raise_if_not_found=False,
+        )
+        if not group:
+            _logger.warning(
+                "The Turnstone administrator group is missing; the approval "
+                "notice has no audience."
+            )
+            return self.env["res.users"], self.env["res.users"]
+
+        configured = self._notice_automation_user()
+        recipients = self.env["res.users"]
+        skipped = self.env["res.users"]
+        for member in group.sudo().users.filtered("active"):
+            if configured and member == configured:
+                # Not a person: no notification, no email, no "why did I get
+                # this" from a machine identity.
+                continue
+            if not (member.email or "").strip():
+                skipped |= member
+                _logger.warning(
+                    "Turnstone approval notice: %s (user %s) administers "
+                    "Turnstone but has no email address, so the email half of "
+                    "the notice cannot reach them. The Odoo notification is "
+                    "unaffected.",
+                    member.display_name,
+                    member.id,
+                )
+                continue
+            recipients |= member
+        return recipients, skipped
+
+    @api.model
+    def _notice_part(self, field, values):
+        """One field of the shipped template, rendered with the notice values.
+
+        The template is the body (and subject) an administrator can edit; this
+        renders *that* rather than a second copy of the wording in Python, so an
+        edit in Settings › Technical › Email Templates actually reaches the mail.
+
+        A template that cannot render — deleted, or broken by an edit — logs and
+        falls back to a plain body built from the same values. That is a load-
+        bearing choice: the notice exists because nothing told anybody an
+        automation was stuck, and a template error must not put that silence
+        back. The fallback still says everything the template said, and the
+        warning names the template so the breakage is findable.
+        """
+        template = self.env.ref(NOTICE_TEMPLATE, raise_if_not_found=False)
+        source = template[field] if template else ""
+        if source:
+            try:
+                node = html.fragment_fromstring(str(source), create_parent="div")
+                rendered = self.env["ir.qweb"]._render(node, dict(values))
+                # `fragment_fromstring` wrapped the fragment in a ``<div>``;
+                # strip it back off exactly as `mail.render.mixin` does.
+                text = str(rendered)
+                if text.startswith("<div>") and text.endswith("</div>"):
+                    text = text[5:-6]
+                return text
+            except Exception:  # noqa: BLE001 - a broken template must not
+                # silence the notice; see the docstring.
+                _logger.warning(
+                    "Approval notice: %s could not render %s; using the plain "
+                    "body.",
+                    NOTICE_TEMPLATE,
+                    field,
+                    exc_info=True,
+                )
+        return self._notice_fallback_part(field, values)
+
+    @staticmethod
+    def _notice_fallback_part(field, values):
+        """The plain wording used when the shipped template cannot render.
+
+        Escaped deliberately: `preview` is a tool call's arguments, i.e. content
+        the agent read, and this string ends up in an email.
+        """
+        if field == "subject":
+            return _("Turnstone approval waiting: %(tool)s") % {
+                "tool": values["tool"]
+            }
+        rows = [
+            (_("Automation"), values["automation"]),
+            (_("Run"), values["run"]),
+            (_("Tool"), values["tool"]),
+            (_("Session"), values["session_name"]),
+            (_("Waiting since"), values["waiting_since_text"]),
+        ]
+        facts = "".join(
+            "<li><strong>%s:</strong> %s</li>" % (escape(label), escape(value))
+            for label, value in rows
+            if value
+        )
+        return (
+            "<p><strong>%s</strong></p>"
+            "<ul>%s</ul>"
+            "<div style=\"page-break-after: always;\"></div>"
+            "<p><strong>%s</strong></p><pre style=\"white-space: pre-wrap;\">%s</pre>"
+        ) % (
+            escape(values["statement"]),
+            facts,
+            escape(_("The call, as Turnstone rendered it")),
+            escape(values["preview"]),
         )
