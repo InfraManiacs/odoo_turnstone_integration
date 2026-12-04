@@ -1212,7 +1212,39 @@ class TurnstoneAutomationRun(models.Model):
                 "was and read again on the next tick.",
                 session.id, exc,
             )
+            return session
+        # The approval is FIRST recorded by the sync above, so this is where the
+        # notice fires — there is no separate timer (OTI-6011). It is outside the
+        # `try`: a sync that failed recorded no new approval, so there is nothing
+        # to announce, and announcing from a failed read would be a notice about
+        # a payload Odoo does not have. The call is idempotent per cycle (its own
+        # guard), so the next tick announcing the same cycle sends nothing.
+        self._notify_new_approvals(session)
         return session
+
+    @api.model
+    def _notify_new_approvals(self, session):
+        """Tell the administrators about any NEW pending cycle on `session`.
+
+        A thin seam rather than a call inline above, for two reasons: the
+        session model must not learn about mail (the approval model owns the
+        audience and the wording), and a failure here must not be able to stop
+        the poll. So it is logged and swallowed — the same rule `_poll_one()`
+        already applies to a `TurnstoneError`: one session's trouble may not
+        silence the rest of the batch.
+
+        A session with nothing pending is the common case and returns without
+        doing anything: `notify_pending_approvals()` builds no rows for an empty
+        payload, so the cost is one JSON parse.
+        """
+        try:
+            self.env["turnstone.approval"].notify_pending_approvals(session)
+        except Exception:  # noqa: BLE001 - see the docstring: the poll survives.
+            _logger.warning(
+                "Automation poll: could not announce the pending approvals on "
+                "session %s; they stay unannounced and the next tick retries.",
+                session.id, exc_info=True,
+            )
 
     # -- text hygiene -------------------------------------------------------
 

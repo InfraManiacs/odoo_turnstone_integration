@@ -196,6 +196,7 @@ import logging
 
 from lxml import html
 from markupsafe import escape
+from psycopg2 import errors as psycopg2_errors
 
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, UserError
@@ -227,6 +228,42 @@ NOTICE_TEMPLATE = "turnstone_integration.mail_template_turnstone_approval_notice
 #: to approve a write, and "not assessed (judge disabled)" tells them whose
 #: silence it is. Never replaced by the tool name.
 NOTICE_NOT_ASSESSED = "intent not assessed (judge disabled)"
+
+#: The unique constraint that IS the once-per-cycle guard.
+#:
+#: Named so `_notify_one()` can tell "this cycle is already claimed" (the
+#: expected, common answer on a re-sync) from any other integrity failure inside
+#: the same insert, which is a bug and must not be swallowed as a duplicate. The
+#: value is ``<table>_<attribute>``, which is how Odoo names a
+#: `models.Constraint` (`table_objects.Constraint.full_name()`).
+NOTICE_CYCLE_CONSTRAINT = "turnstone_approval_notice_notice_cycle_uniq"
+
+# -- the delivery half (OTI-6011) ------------------------------------------
+
+
+def _notice_bus_message(values):
+    """The payload one administrator's Odoo notification carries.
+
+    ``simple_notification`` is the bus type the web client already draws as a
+    toast (`bus/static/src/simple_notification_service.js`), so this needs no
+    client code of its own and lands in whatever page the administrator has
+    open — which is the point: the complaint this epic answers is that an
+    automation parked on an approval was invisible, and a notice you only see
+    if you are already looking at the approvals table is nearly as invisible.
+
+    The message is the statement and the tool, because those are what a person
+    triaging from a toast needs. It is NOT the preview: that is untrusted tool
+    arguments and belongs in the mail's second page, not in a one-line toast.
+    """
+    return {
+        "type": "warning",
+        "title": _("Turnstone approval waiting: %(tool)s") % {
+            "tool": values.get("tool") or _("a tool"),
+        },
+        "message": values.get("statement") or "",
+        "sticky": False,
+    }
+
 
 #: How many cycles one session's synthetic ids are spread over.
 #:
@@ -1183,3 +1220,295 @@ class TurnstoneApproval(models.TransientModel):
             escape(_("The call, as Turnstone rendered it")),
             escape(values["preview"]),
         )
+
+    # -- sending the notice, once per cycle (OTI-6011) ----------------------
+
+    @api.model
+    def notify_pending_approvals(self, sessions):
+        """Announce every not-yet-announced pending cycle on `sessions`.
+
+        **This is the delivery half, and it is called from the poll**, not from
+        a timer of its own: an approval is first recorded when
+        `turnstone.session.sync_from_server()` writes the payload, and
+        `turnstone.automation.run._poll_launched_sessions()` is the code that
+        drives that sync for a session nobody has open. A separate cron would
+        be a second thing to configure and a second clock to be wrong, and it
+        could announce a cycle the poll had not recorded yet.
+
+        **Once per cycle, and the guard is the notice row.** `_rows_for()` is
+        re-derived on every read from a payload the server re-sends unchanged,
+        so "have we announced this" cannot be answered from the session. It is
+        answered from `turnstone.approval.notice`, keyed on (session, cycle):
+        a cycle that already has a row is skipped and sends nothing. That is
+        what makes a re-sync — the same approval read again five minutes later
+        — a no-op rather than a second mail.
+
+        **A late-joining manager is not retro-notified.** The recipients are the
+        group as it is when the cycle is first announced; that set is written
+        onto the notice row, so who was told is a fact rather than a re-derived
+        guess. A manager added tomorrow has no row for this cycle and, by the
+        guard above, does not get one.
+
+        **Nothing here may raise for a person.** A manager with no email address
+        is logged and skipped for the email half (they still get the Odoo
+        notification), and a single failed mail must not stop the notice for
+        everybody else: the failure is logged and the loop continues, because a
+        notice that reached nobody is the original defect.
+
+        Returns the notice rows it created, so a caller (and a test) can see
+        exactly what was sent without re-reading the database by hand.
+        """
+        if not sessions:
+            return self.env["turnstone.approval.notice"]
+        created = self.env["turnstone.approval.notice"]
+        for session in sessions.sudo():
+            for row in self._rows_for(session):
+                created |= self._notify_one(row, session)
+        return created
+
+    @api.model
+    def _notify_one(self, row, session):
+        """Announce ONE pending cycle, or return an empty set if already done.
+
+        The guard is checked and claimed in the same step, because the check and
+        the claim are not atomic on their own: two pollers can both find no
+        notice row and both send. ``_claim_session_for_poll()``'s advisory lock
+        prevents most of it, but a direct call (a test, a retry, a future
+        caller) need not hold it, so the guard does not lean on the lock.
+
+        The first send and the row that guards it must therefore be decided
+        together. Order:
+
+        * **cheap pre-check** — an existing row for this cycle returns at once,
+          WITHOUT rendering. That is the common case on every poll tick after
+          the first, and `_notice_vals()` renders the whole mail body through
+          `ir.qweb`, so skipping it is what keeps a re-sync cheap.
+        * **claim with the insert** — the notice row is created *before* any
+          mail goes out, inside a savepoint. The pre-check cannot see a row a
+          concurrent transaction is inserting, so the unique constraint has the
+          last word: the loser gets an `IntegrityError` and reads it as
+          "already announced" rather than escaping the poll batch.
+        * **then deliver** — a delivery failure is logged per manager and does
+          not roll back the claim, because a cycle that was claimed but whose
+          mail failed is visible on the notice row (an operator can see it and
+          resend); re-firing it on every poll tick forever is worse.
+        """
+        cycle_id = row.get("cycle_id")
+        if not cycle_id:
+            # A cycle with no id cannot be guarded, and an unguarded notice
+            # fires on every tick. `_rows_for()` already skips these; this is
+            # the second reader saying the same thing rather than a new rule.
+            return self.env["turnstone.approval.notice"]
+        notice_model = self.env["turnstone.approval.notice"]
+        already = notice_model.sudo().search([
+            ("session_id", "=", session.id),
+            ("cycle_id", "=", cycle_id),
+        ], limit=1)
+        if already:
+            # The whole point of the ticket: this cycle was announced before,
+            # so a re-sync sends nothing. Not a warning — it is the common case.
+            # Empty rather than `already`, because the caller's return value is
+            # "notices THIS call created": a later re-sync must not look like
+            # a fresh send to whatever reads the result.
+            return notice_model
+
+        values = self._notice_vals(row)
+        recipients = self.env["res.users"].sudo().browse(values["recipient_ids"])
+        skipped = self.env["res.users"].sudo().browse(values["skipped_recipient_ids"])
+        try:
+            with self.env.cr.savepoint():
+                notice = notice_model.sudo().create({
+                    "session_id": session.id,
+                    "cycle_id": cycle_id,
+                    "tool_name": values.get("tool") or False,
+                    "automation_run_id": row.get("automation_run_id") or False,
+                    "notified_user_ids": [(6, 0, recipients.ids)],
+                    "skipped_user_ids": [(6, 0, skipped.ids)],
+                })
+        except psycopg2_errors.UniqueViolation as exc:
+            # The constraint is the statement "this cycle is already claimed".
+            # Told apart by name so a violation from some other constraint in
+            # the same insert is re-raised rather than read as a duplicate.
+            if getattr(exc.diag, "constraint_name", None) != NOTICE_CYCLE_CONSTRAINT:
+                raise
+            # Not a warning: it is the common case on every poll tick after the
+            # first, and the whole point of the guard. Nothing is returned,
+            # because this call did not create the notice.
+            return notice_model
+
+        for manager in recipients:
+            self._notify_manager(manager, values)
+        for manager in skipped:
+            # Odoo notification only: the address is missing, not the person.
+            # `_notice_recipients()` has already logged the gap.
+            self._notify_manager(manager, values, email=False)
+        return notice
+
+    @api.model
+    def _notify_manager(self, manager, values, email=True):
+        """One administrator's notification and (optionally) one email.
+
+        Two separate deliveries, and the failure of one must not stop the other:
+        the Odoo notification needs no address and no mail server, while the
+        email needs both. So the bus send is attempted first and its failure is
+        logged, then the mail — because a person who sees the toast and gets no
+        mail is still told, and the reverse is true as well.
+
+        ``email=False`` is the no-address case: the Odoo notification still
+        goes, because a manager who cannot be emailed is exactly the person who
+        most needs the in-app one.
+
+        Nothing here is allowed to raise: this runs inside the poll cron, whose
+        job is to read sessions, and an exception escaping here would take the
+        whole batch down and leave the next session unpolled. Every failure is
+        logged against the manager it happened to.
+        """
+        try:
+            manager.sudo()._bus_send(
+                "simple_notification", _notice_bus_message(values)
+            )
+        except Exception:  # noqa: BLE001 - see the docstring: the poll must survive.
+            _logger.warning(
+                "Turnstone approval notice: could not send the in-app "
+                "notification to %s (user %s); the email is still attempted.",
+                manager.display_name, manager.id, exc_info=True,
+            )
+        if not email:
+            return
+        try:
+            self._notify_manager_by_email(manager, values)
+        except Exception:  # noqa: BLE001 - one bad mailbox is not everybody's.
+            _logger.warning(
+                "Turnstone approval notice: could not send the email to %s "
+                "(user %s); the other administrators are unaffected.",
+                manager.display_name, manager.id, exc_info=True,
+            )
+
+    @api.model
+    def _notify_manager_by_email(self, manager, values):
+        """One `mail.mail` for one administrator, rendered by #6010's body.
+
+        `mail.mail` rather than `mail.template.send_mail()`: the body is
+        already rendered (`_notice_part()` renders the shipped template with the
+        notice's values), and `send_mail()` would render it a second time with a
+        different context — two renderings of one notice is how the mail and the
+        toast come to say different things.
+
+        The mail is created and `send()` called on it directly rather than
+        `send_after_commit()`: this runs in a cron with no user waiting, the
+        notice is the cron's whole product, and a mail left queued for a commit
+        that a later exception rolls back would be a notice that never went.
+
+        **`recipient_ids` is deliberately NOT set.** Odoo builds one outgoing
+        message for `email_to` AND one per `recipient_ids` partner
+        (`mail.mail._prepare_outgoing_list()`), so setting both to the same
+        person sends them the notice twice from a single `mail.mail` row. A
+        `mail.mail` count therefore cannot prove "one email per manager"; only
+        `_prepare_outgoing_list()` can, which is what
+        `test_one_mail_row_sends_one_message_not_two` measures.
+
+        **The author is the sending identity, not the recipient.** Setting
+        `author_id` to the manager's partner would address the notice *from* the
+        person receiving it; `mail.message.default_get()` fills both `author_id`
+        and `email_from` from `env.user` (the cron's `base.user_root`, whose
+        partner carries the instance's operational address), which is who the
+        mail is actually from.
+        """
+        body = values.get("body") or ""
+        subject = values.get("subject") or _("Turnstone approval waiting")
+        mail = self.env["mail.mail"].sudo().create({
+            "subject": subject,
+            "body_html": body,
+            "email_to": manager.email,
+            "auto_delete": True,
+        })
+        mail.send()
+        return mail
+
+
+class TurnstoneApprovalNotice(models.Model):
+    """One pending cycle that has been announced: the once-per-cycle guard.
+
+    WHY THIS IS STORED WHEN THE APPROVAL ROW IS NOT
+
+    `turnstone.approval` derives its rows from the session's payload on every
+    read (see that model's docstring), so it has nowhere to keep "we already
+    told somebody about this cycle" — and the cycle's payload is re-sent
+    unchanged by every sync, so nothing on the session distinguishes "first
+    time I see this approval" from "the same approval, read again five minutes
+    later". Without a record of its own the notification fires on every poll
+    tick, which is not a smaller version of the bug — it is a mailbox full of
+    the same notice every five minutes until somebody acts.
+
+    So this is the one stored fact the delivery half owns: one row per
+    (session, cycle) that has been announced, with the managers it was
+    announced to. The guard is therefore on the CYCLE, not on the sync:
+    re-syncing a session whose cycle is already here matches this row and
+    sends nothing, however many times it is read.
+
+    WHY THE MANAGER SET IS ON THE ROW
+
+    Decision 005 §2 says every administrator is told. It does not say a person
+    who joins the group tomorrow is owed yesterday's approvals — and a guard
+    that only remembered "announced: yes" would have no way to answer "to
+    whom", so a later re-sync could not tell a new manager from one already
+    told. Recording the audience makes "who was told" a fact instead of an
+    inference, and it is what lets a reviewer answer "was I supposed to get
+    this?" without replaying the cron.
+
+    A cycle that is resolved and then re-raised arrives with a NEW `cycle_id`
+    (Turnstone's own id for one gate thread), so it is announced again — which
+    is right: it is a new decision, not a repeat of the old one.
+    """
+
+    _name = "turnstone.approval.notice"
+    _description = "Turnstone Approval Notice Sent"
+    _order = "notified_at desc, id desc"
+
+    session_id = fields.Many2one(
+        SESSION, string="Session", required=True, ondelete="cascade",
+        index=True, readonly=True,
+        help="The chat whose cycle was announced. Cascades with the session: a "
+             "session that is deleted takes its notices with it, because a "
+             "notice for a session nobody can open is not a record of anything.",
+    )
+    cycle_id = fields.Char(
+        required=True, index=True, readonly=True,
+        help="Turnstone's id for the approval cycle that was announced — the "
+             "same value `turnstone.approval` shows and the approve call echoes "
+             "back, so a notice and a row name one thing the same way.",
+    )
+    tool_name = fields.Char(readonly=True)
+    automation_run_id = fields.Many2one(
+        "turnstone.automation.run", string="Run", readonly=True,
+        ondelete="set null", index=True,
+    )
+    notified_at = fields.Datetime(
+        required=True, readonly=True, default=fields.Datetime.now,
+        help="When the notice was sent. A cycle announced once stays announced: "
+             "this is the field that makes the second send a no-op.",
+    )
+    notified_user_ids = fields.Many2many(
+        "res.users", "turnstone_approval_notice_user_rel",
+        "notice_id", "user_id", string="Notified Managers", readonly=True,
+        help="The `group_turnstone_manager` members this notice reached, by "
+             "Odoo notification and — where they have an address — by email. "
+             "Recorded rather than re-derived so a manager added to the group "
+             "later is not retro-notified, and so the question 'who was told "
+             "about this cycle' has an answer.",
+    )
+    skipped_user_ids = fields.Many2many(
+        "res.users", "turnstone_approval_notice_skipped_rel",
+        "notice_id", "user_id", string="Managers Without Email", readonly=True,
+        help="Administrators who were owed the notice and have no email address. "
+             "They still got the Odoo notification; the email half could not "
+             "reach them, and that is logged when it happens rather than raised "
+             "— one manager's missing address must not silence the notice for "
+             "everybody else.",
+    )
+
+    _notice_cycle_uniq = models.Constraint(
+        "unique(session_id, cycle_id)",
+        "This approval cycle has already been announced.",
+    )
+

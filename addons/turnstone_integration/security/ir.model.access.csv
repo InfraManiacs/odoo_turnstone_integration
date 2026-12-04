@@ -28,3 +28,4 @@ access_turnstone_session_group_user,turnstone.session.group user,model_turnstone
 access_turnstone_session_group_manager,turnstone.session.group manager,model_turnstone_session_group,group_turnstone_manager,1,1,1,1
 access_turnstone_approval_user,turnstone.approval user,model_turnstone_approval,group_turnstone_user,1,0,0,0
 access_turnstone_approval_manager,turnstone.approval manager,model_turnstone_approval,group_turnstone_manager,1,0,0,0
+access_turnstone_approval_notice_manager,turnstone.approval.notice manager,model_turnstone_approval_notice,group_turnstone_manager,1,0,0,0
