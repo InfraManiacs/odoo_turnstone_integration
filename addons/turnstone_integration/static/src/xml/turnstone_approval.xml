@@ -1,0 +1,213 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<templates xml:space="preserve">
+
+<!--
+    The approval row, opened: review a read-only stream, then Approve or Deny.
+
+    THIS FILE DRAWS THREE PROPERTIES, because they are promises to a person and
+    not implementation notes:
+
+    1. **Read-only, said in words.** There is no composer, no send, no retry and
+       no cancel on this screen, and the line above the transcript says so. A
+       pane that merely *happens* to have no input box reads as a pane that is
+       still loading one, and somebody waits for it.
+
+    2. **The stream first, the decision controls second.** Nothing that decides
+       is drawn until the stream has an answer — a transcript, or the server's
+       honest "there is nothing to show here". Approving a tool call you could
+       not read is the failure this ordering exists to prevent.
+
+    3. **The tool call above the conversation.** `preview` is Turnstone's own
+       rendering of the arguments and it is untrusted content, so it is a `<pre>`
+       (nothing in it is interpreted) and the note beside it says as much.
+
+    EVERY CLASS HERE ALREADY EXISTS in `scss/turnstone_chat.scss`, under
+    `.o_turnstone_chat` — the same block that scopes the palette. That is why
+    the root carries that class: this screen is drawn on the same field, in the
+    same two themes, and it must not grow a second set of colours to drift from
+    them. The `.o_ts_thread` / `.o_ts_measure` / `.o_ts_turn` / `.o_ts_who` /
+    `.o_ts_said` column is deliberately the chat's own transcript column: one
+    reading measure, one type scale, and no second renderer (which is the same
+    rule the server side obeys — see `turnstone_approval._stream_vals`).
+-->
+<t t-name="turnstone_integration.TurnstoneApproval">
+    <div class="o_turnstone_chat d-flex flex-column h-100"
+         t-att-data-bs-theme="this.themeAttr">
+
+        <!-- What is waiting, and the two ways out of this screen. `Open the
+             chat` is the row's own `action_open_session()` reused, so this pane
+             and the table's button cannot name different places. -->
+        <div class="o_ts_header">
+            <div class="o_ts_measure d-flex align-items-center justify-content-between"
+                 style="padding-top: 16px; padding-bottom: 8px;">
+                <div class="min-w-0">
+                    <div class="o_ts_apv_head_lbl">A tool call is waiting for you</div>
+                    <div class="o_ts_apv_head">
+                        <span class="o_ts_apv_tool" t-out="this.toolName"/>
+                    </div>
+                    <div class="text-muted small" t-if="state.session">
+                        <span t-out="state.session.session_name"/>
+                        <t t-if="this.intentSummary"> · <t t-out="this.intentSummary"/></t>
+                    </div>
+                </div>
+                <div class="d-flex gap-2 align-items-center flex-none">
+                    <button type="button" class="btn btn-sm btn-secondary"
+                            t-if="state.session"
+                            t-on-click="() => this.openChat()">
+                        <i class="fa fa-comments me-1"/>Open the chat
+                    </button>
+                    <button type="button" class="btn btn-sm btn-link"
+                            t-on-click="() => this.backToTable()">
+                        Back to Pending Approvals
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- The scrolling half: the call, then the stream. -->
+        <div class="o_ts_thread">
+            <div class="o_ts_measure">
+
+                <!-- The call itself, first. It arrives in the same response as
+                     the stream, so drawing it costs nothing and a person can
+                     start reading what they are deciding about immediately. -->
+                <div class="o_ts_apv_card" t-if="state.session">
+                    <div class="o_ts_apv_head">
+                        <span class="o_ts_apv_head_lbl">The call</span>
+                        <span class="o_ts_apv_tool" t-out="this.toolName"/>
+                    </div>
+                    <pre t-if="this.hasPreview" class="o_ts_apv_preview"
+                         t-out="this.preview"/>
+                    <div t-else="" class="o_ts_apv_preview o_ts_apv_preview_none">
+                        Turnstone sent no argument preview for this call, so its
+                        arguments are not shown here.
+                    </div>
+                    <div class="o_ts_apv_truth">
+                        This is the agent's own rendering of the call's arguments,
+                        quoted as it was sent — untrusted content, which may contain
+                        whatever the agent read.
+                    </div>
+                </div>
+
+                <!-- Loading. The decision controls are absent for this state,
+                     and that is the point (see the component's docstring). -->
+                <div t-if="state.loading" class="o_ts_restoring">
+                    <span class="o_ts_restoring_dot" aria-hidden="true"/>
+                    <span class="o_ts_restoring_text">Reading the conversation…</span>
+                </div>
+
+                <!-- The stream could not be read at all. Say why; draw no
+                     decision, because a decision taken with the stream hidden
+                     behind an error is one nobody could make honestly. -->
+                <div t-elif="state.error" class="alert alert-danger mt-3">
+                    <strong>This approval could not be opened.</strong>
+                    <div t-out="state.error"/>
+                </div>
+
+                <!-- The row named a cycle that is gone: not an error, and not a
+                     decision. The table is the answer. -->
+                <div t-elif="state.gone" class="mt-3">
+                    <p class="o_ts_apv_truth">
+                        This request is no longer waiting: it was answered already, or
+                        the session that held it has gone. Nothing was recorded here.
+                    </p>
+                    <button type="button" class="btn btn-primary btn-sm"
+                            t-on-click="() => this.backToTable()">
+                        Back to Pending Approvals
+                    </button>
+                </div>
+
+                <t t-else="">
+                    <!-- The read-only promise, in words, above the transcript.
+                         Not a badge and not a disabled composer: a sentence. -->
+                    <div class="o_ts_apv_line" t-if="this.messages.length">
+                        <i class="fa fa-lock" aria-hidden="true"/>
+                        <span class="o_ts_apv_line_text">
+                            Read-only. This is the conversation as it happened; you
+                            cannot reply, retry or continue it from this screen.
+                        </span>
+                    </div>
+
+                    <!-- The coverage note, when the archive begins late (§7),
+                         and the bound, disclosed rather than applied silently. -->
+                    <div class="o_ts_apv_truth" t-if="this.coverageNote"
+                         t-out="this.coverageNote"/>
+                    <div class="o_ts_apv_truth" t-if="this.hiddenOlderNote"
+                         t-out="this.hiddenOlderNote"/>
+
+                    <!-- The transcript: the chat's own column, one spoken turn
+                         at a time. Which record it came from is stated, because
+                         "the archive" and "the live view" are different
+                         evidence and a reader is entitled to know which. -->
+                    <div t-if="this.messages.length">
+                        <div t-foreach="this.messages" t-as="message" t-key="message.id"
+                             class="o_ts_turn"
+                             t-att-class="'o_ts_turn_' + message.role">
+                            <div class="o_ts_who" t-out="this.speakerFor(message)"/>
+                            <div class="o_ts_said o_ts_md"
+                                 t-out="this.renderBody(message)"/>
+                            <div t-if="message.truncated" class="o_ts_apv_truth">
+                                This turn was cut to the length Odoo keeps; the rest
+                                is not stored.
+                            </div>
+                        </div>
+                        <div class="o_ts_apv_truth" t-if="this.sourceNote"
+                             t-out="this.sourceNote"/>
+                    </div>
+
+                    <!-- No transcript, for one of three reasons, and the pane
+                         says which: a bare "no records" over a session that is
+                         plainly running reads as a broken screen, which is
+                         exactly what somebody would go and report. -->
+                    <div t-else="" class="mt-3">
+                        <p class="o_ts_apv_truth" t-out="this.noTranscriptReason"/>
+                        <button type="button" class="btn btn-sm btn-secondary"
+                                t-if="state.session"
+                                t-on-click="() => this.openChat()">
+                            <i class="fa fa-comments me-1"/>Open the chat to read it
+                        </button>
+                    </div>
+                </t>
+            </div>
+        </div>
+
+        <!-- The decision. Drawn only once the stream has an answer: an errored
+             load or a gone row draws neither button (see `canDecide`). -->
+        <div class="o_ts_header" t-if="this.canDecide">
+            <div class="o_ts_measure" style="padding-top: 12px; padding-bottom: 14px;">
+                <label class="o_ts_apv_truth d-block" for="o_ts_apv_feedback">
+                    Why, if you deny (optional)
+                </label>
+                <textarea id="o_ts_apv_feedback" class="form-control form-control-sm"
+                          rows="2"
+                          placeholder="Tell the agent what to do instead."
+                          t-att-disabled="state.busy"
+                          t-model="state.feedback"/>
+                <div class="o_ts_apv_acts">
+                    <button type="button" class="o_ts_apv_go"
+                            t-att-disabled="state.busy"
+                            t-on-click="() => this.decide(true)">
+                        <i t-if="state.busy === 'approve'"
+                           class="fa fa-circle-o-notch fa-spin"/>
+                        Approve
+                    </button>
+                    <button type="button" class="o_ts_apv_no"
+                            t-att-disabled="state.busy"
+                            t-on-click="() => this.decide(false)">
+                        <i t-if="state.busy === 'deny'"
+                           class="fa fa-circle-o-notch fa-spin"/>
+                        Deny
+                    </button>
+                    <span t-if="state.busy" class="o_ts_apv_sending">
+                        sending your decision…
+                    </span>
+                </div>
+                <div class="o_ts_apv_truth">
+                    A decision is final, and it is recorded against your name.
+                </div>
+            </div>
+        </div>
+    </div>
+</t>
+
+</templates>

@@ -97,6 +97,50 @@ buttons are #5979, which also has to prove locally that `always: true` actually
 stops the prompt before it can offer "don't ask again" (decision 005 §5). An
 approve button here would ship an unproven mechanism behind a screen that looks
 finished.
+
+THE ROW IS WHERE A DECISION IS MADE (OTI-5979)
+
+Decision 005 §3's flow is "sees the table, opens a row, reviews a read-only
+stream, approves or denies". #5977 built the table and the open; this ticket is
+the review and the decision, and three things about it are decided here rather
+than in the client:
+
+* **The stream is the chat's own accessor, not a second renderer.**
+  `action_transcript()` chooses between the same two records the chat's
+  `threadMessages` getter does, in the same precedence: `session.archive` when
+  `available` (#5918 — the server answered 404 and Odoo archived live turns),
+  the session's stored view (`session._as_dict()["messages"]`) otherwise. Never
+  both and never merged, because a half-live, half-archive thread is a
+  conversation that never existed.
+
+  Which arm renders here is decided by the row's own existence: a forgotten
+  session CLEARS `pending_approval_json` (`_record_remote_gone()` — the prompt
+  is gone with the workstream), so **an approval row can never coexist with an
+  available archive**. In practice the stored view is therefore what renders,
+  and the archive arm is the shared precedence that keeps this pane and the chat
+  from disagreeing the day that changes. A stream that read the archive
+  unconditionally would render an empty pane over every live approval — the
+  "safe fallback" that tells a person nothing exactly when they are deciding.
+
+  And there is **no remote call** in the stream: both records are Odoo's own,
+  and `_archive_payload()` returns ``available: False`` without querying while
+  the remote is alive. So the pane renders on open, BEFORE anything is asked of
+  Turnstone — the property that lets a person read what they are approving
+  without waiting on the thing they are deciding about.
+
+* **The decision is `turnstone.session.action_approve()`, reused whole.** This
+  model never talks to the client itself: `action_approve()` owns the owner
+  check, the 409 → `already_resolved` no-op, the audit row and the final
+  `sync_from_server()`, and calling it is the only way the two surfaces cannot
+  drift. It is called exactly once per click.
+
+* **Who may decide is the session's question, not a new one.**
+  `action_approve()` already calls `_check_owner()`, which lets a
+  `group_turnstone_manager` member through and refuses everyone who is not the
+  owner with `AccessError`. So an admin may decide any automation session and an
+  owner their own, by construction — re-deriving "who is allowed" here is how
+  the two rules come to disagree. The automation user is not a person and gets
+  no special case.
 """
 
 import json
@@ -564,6 +608,202 @@ class TurnstoneApproval(models.TransientModel):
         self._deny_write("unlink")
 
     # -- what a person does with a row -------------------------------------
+
+    def action_transcript(self):
+        """The read-only stream a person reviews before deciding, or None.
+
+        ONE accessor, and it is the chat's own precedence: the archive when the
+        server offers it, the stored view otherwise. See `_stream_vals()` for
+        why the two can never be merged, and why the archive alone would render
+        an empty pane over every live approval.
+
+        **No remote call.** Everything here is Odoo's own: the row is decoded
+        from the synthetic id (`_row_by_id()`), the session is browsed through
+        `self.env` so its record rules apply, and `_archive_payload()` returns
+        ``available: False`` without querying while the remote is alive. So the
+        pane renders on open, before anything is asked of Turnstone.
+
+        The response carries ``read_only: True``, because a pane that merely
+        *happens* to draw no composer reads as a pane that is still loading one.
+
+        A row whose cycle has gone has no transcript to offer and returns None:
+        the honest answer for something that no longer exists.
+        """
+        row = self._one_row()
+        if row is None:
+            return None
+        # In the caller's env, so a session they may not read is refused with
+        # AccessError: reading the stream IS reading the session.
+        session = self.env[SESSION].browse(row["session_id"])
+        session.check_access("read")
+        return self._stream_vals(row, session)
+
+    def action_decide(self, approved, feedback=None):
+        """Approve or deny this cycle, through the session's own `action_approve()`.
+
+        ONE call to `action_approve()` per decision, never two: it ends in
+        `sync_from_server()`, so a second call doubles the remote reads and can
+        race #detect into a duplicate turn.
+
+        Called as an object method on the row (`browse(row_id).action_decide(…)`)
+        so a forged id can only ever name a cycle on a session the caller may
+        already read. Access is then `action_approve()`'s own `_check_owner()` —
+        a manager may decide any automation session, an owner their own, and
+        anyone else is refused with `AccessError` there rather than by a second
+        check here that could drift from it.
+
+        Returns ``{"answered": bool, "answered_elsewhere": bool, "session":
+        <payload>}`` — or ``None`` for a row that no longer exists.
+        ``answered_elsewhere`` is the server's ``already_resolved``: the decision
+        was recorded before this click (a second tab, a retry), so nothing was
+        logged and the row has already left the table. The client says so rather
+        than showing an error for a click that worked the first time. It is read
+        from the ``already_resolved`` key `turnstone.session.action_approve()`
+        puts on its payload — the one place that knows the click was a no-op —
+        never from a second request.
+
+        ``feedback`` is passed through only when it is a string. An empty string
+        is the ordinary "no feedback".
+        """
+        if not isinstance(approved, bool):
+            # The client sends a boolean; anything else is a caller that guessed,
+            # and a "true" string read as approvable would record the opposite of
+            # what was meant.
+            raise UserError(_("Approved must be true or false."))
+        if feedback is not None and not isinstance(feedback, str):
+            raise UserError(_("Feedback must be a string."))
+        row = self._one_row()
+        if row is None:
+            return None
+        # `self.env`, never `self.sudo()`: the browse is harmless but the
+        # check_access() that follows is the whole access decision, and it must
+        # run as the caller — a manager may decide any automation session, an
+        # owner their own, and anyone else is refused with AccessError here.
+        session = self.env[SESSION].browse(row["session_id"])
+        session.check_access("write")
+        result = session.action_approve(approved, feedback=feedback or None) or {}
+        # Which way the click went. The only thing that can tell "I resolved it"
+        # from "it was already resolved" is the server's answer, and
+        # `action_approve()` is where that distinction still exists: a 409
+        # "stale cycle_id" becomes the `already_resolved` key it puts on the
+        # payload it returns. Reading it downstream is impossible — the payload
+        # shows the same resolved state either way, because the cycle is gone
+        # from `pending_approval_json` in both cases (the rows are derived, so
+        # "the row is gone" and "the cycle was resolved" are the same fact) —
+        # and asking the server twice is exactly what this ticket may not do.
+        answered_elsewhere = bool(result.get("already_resolved"))
+        return {
+            "answered": not answered_elsewhere,
+            "answered_elsewhere": answered_elsewhere,
+            "session": result,
+        }
+
+    def _one_row(self):
+        """This recordset's one row, or None.
+
+        A decision is one row's, and a recordset holding more than one would make
+        "which cycle was decided" a question; answering it by taking `self[0]` is
+        how a click decides about a row a person was never shown. So anything but
+        exactly one row is None.
+        """
+        if len(self) != 1:
+            return None
+        # Decoded in sudo so the SESSION can be found even when the caller may
+        # not read it yet: "this is not yours" is then said as `AccessError` by
+        # the `check_access()` the callers below make, not as the silence a
+        # rule-filtered search would give. A cycle that really is gone is None
+        # either way, which is its own answer (see the callers).
+        return self.sudo()._row_by_id(self.id)
+
+    def _stream_vals(self, row, session):
+        """What the stream says, in the chat's own precedence.
+
+        * **The archive**, when `_archive_payload()` offers it — Turnstone
+          answered 404 and Odoo archived live turns. Its `a<id>` row ids, its
+          supersession semantics and its coverage note are the chat's, verbatim,
+          because a second shaping of the same turns is how this pane and the
+          chat come to disagree about what the conversation is.
+        * **The chat's stored view**, otherwise — `_as_dict()["messages"]`, the
+          same rows the thread renders on a live workstream. Read here rather
+          than re-shaped, because a second shaping is a second thing that can
+          drift.
+
+        The two are never merged: a half-live, half-archive thread is a
+        conversation that never existed. `source` names which one was chosen, so
+        the pane can say it on screen rather than leaving the reader to infer it
+        from the ids. An approval row can never meet an available archive (a 404
+        clears the row's payload — see the module docstring), so `source` is
+        ``view`` for every row that exists; the archive arm is the same
+        precedence the chat applies, kept so the two cannot disagree.
+        """
+        archive = session._archive_payload()
+        if archive["available"]:
+            messages, source = archive["messages"], "archive"
+            hidden_older = archive["hidden_older"]
+        else:
+            messages = session._as_dict()["messages"]
+            source = "view" if messages else None
+            hidden_older = 0
+        observed_from_start = archive["observed_from_start"]
+        observed_note = archive["observed_note"]
+        return {
+            "session_id": session.id,
+            "session_name": session.name,
+            "cycle_id": row["cycle_id"],
+            "call_id": row["call_id"],
+            "tool_name": row["tool_name"],
+            "intent_summary": row["intent_summary"],
+            # The call's own argument preview, so the pane can show what is being
+            # decided about from the SAME response as the conversation — a second
+            # call for one row would be a second read of one decision's evidence.
+            "preview": row["preview"] or "",
+            # The caller's chat palette, so this screen draws on the chat's field
+            # in the chat's theme. Read here rather than in the browser because
+            # `res.users.turnstone_chat_theme` is a stored preference the client
+            # has no other cheap way to reach, and an extra round trip for a
+            # colour is one this pane does not need to make.
+            "theme": (
+                "dark"
+                if self.env.user.turnstone_chat_theme == "dark"
+                else "light"
+            ),
+            # The session's own three facts, unchanged: they are what makes an
+            # empty stream a stated one, rather than looking like data loss.
+            "remote_gone": session.remote_gone,
+            "sync_note": session.sync_note or "",
+            "state": session.state,
+            "read_only": True,
+            # Which record was chosen (`archive` or `view`), and the archive
+            # arm's own payload verbatim when it was — `available: False`
+            # is the server's honest answer for a live remote, not an empty
+            # pane, and the pane reads `hidden_older`/`observed_note` from
+            # here to say what it is not showing.
+            "archive": archive,
+            "source": source,
+            "messages": messages,
+            "hidden_older": hidden_older,
+            "observed_from_start": observed_from_start,
+            "observed_note": observed_note,
+        }
+
+    def action_open_approval(self):
+        """Open the review-and-decide screen for this row.
+
+        The row is the unit of decision (#5977), so the screen is opened BY ROW
+        ID and never by session: one session can hold several pending cycles and
+        ``params: {"session_id": …}`` would leave the screen to guess which one
+        it was opened for. The id is the synthetic one the table handed out, and
+        the screen re-reads it through `action_transcript()` — so a forged id is
+        refused there, by the same decode every other entry point uses, rather
+        than by a second check here that could drift from it.
+        """
+        self.ensure_one()
+        return {
+            "type": "ir.actions.client",
+            "tag": "turnstone_integration.approval",
+            "name": _("Review approval"),
+            "params": {"row_id": self.id},
+        }
 
     def action_open_session(self):
         """Open the chat where this approval can be resolved.

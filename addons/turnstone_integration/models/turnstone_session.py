@@ -956,7 +956,18 @@ class TurnstoneSession(models.Model):
             # Someone (probably this user, twice) resolved it already. Do not
             # log a second decision for one approval, and do not claim the
             # agent is working — just show whatever is actually true now.
-            return self.sync_from_server()
+            #
+            # The flag is carried on the payload because this is the ONLY place
+            # that knows the click was a no-op: `sync_from_server()` reports the
+            # same state afterwards (the cycle is gone from the payload either
+            # way), so a caller cannot tell "I resolved it" from "it was already
+            # resolved" by looking at the result. The approvals table's
+            # `action_decide()` needs exactly that difference to say *your click
+            # worked the first time* instead of *your decision failed*, so it is
+            # stated here rather than inferred downstream (OTI-5979).
+            payload = self.sync_from_server()
+            payload["already_resolved"] = True
+            return payload
         # The decision is recorded remotely from here on: the local half loses
         # races quietly rather than raising (`_no_replay`), because a raise is
         # what makes Odoo re-run the handler and deliver it again.

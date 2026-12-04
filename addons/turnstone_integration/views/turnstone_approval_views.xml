@@ -10,14 +10,17 @@
            each session's `pending_approval_json` — see
            `models/turnstone_approval.py` for why a stored copy is the thing that
            goes wrong. Nothing here creates or edits a row: `create="false"`,
-           `edit="false"`, `delete="false"` is the whole of it, and there is no
-           approve button because #5979 owns that (decision 005 §5 has to prove
-           `always: true` first).
+           `edit="false"`, `delete="false"` is the whole of it. The decision
+           itself is `action_decide()` on the model, reached from the row's own
+           screen (OTI-5979), never written to the row: it has nothing to write
+           to.
 
-        2. **Every row opens the chat it came from.** That is criterion 2: the
-           row is a pointer to where the approval can be resolved today, and
-           `action_open_session` returns the same client action the session's own
-           button uses.
+        2. **Every row opens the conversation it came from**, and the decision has
+           a screen of its own. `action_open_approval` (OTI-5979) is where a
+           person reads the stream and answers; `action_open_session` is the chat
+           itself, for the live thread and anything the approval screen is not
+           showing. Both are on the row, because they answer different questions:
+           "what am I deciding about" and "what is the agent doing now".
 
         3. **The empty state says what it means.** "No tool call is waiting on a
            person right now… Nothing waiting is the healthy state." An empty
@@ -44,6 +47,15 @@
                 <field name="preview" optional="hide"/>
                 <field name="connection_id" optional="hide"
                        groups="turnstone_integration.group_turnstone_manager"/>
+                <!-- The decision (OTI-5979). Two buttons, and they open the
+                     row's own screen rather than deciding from the list: the
+                     person has to read the conversation before they answer, and
+                     a button in a list row is a button whose stream is one click
+                     further away than the thing it approves. `action_open_approval`
+                     returns the client action for `action_decide()`'s own row id. -->
+                <button name="action_open_approval" type="object" string="Review and decide"
+                        icon="fa-check" class="btn-link"
+                        groups="turnstone_integration.group_turnstone_user"/>
                 <button name="action_open_session" type="object" string="Open Chat"
                         icon="fa-comments" class="btn-link"/>
             </list>
@@ -61,8 +73,15 @@
         <field name="arch" type="xml">
             <form string="Pending Approval" create="false" edit="false" delete="false">
                 <header>
+                    <!-- The decision belongs on its own screen (OTI-5979): the
+                         stream has to be read before it is answered, and a
+                         form's header cannot hold a conversation. This button
+                         opens that screen; `action_decide()` is reachable only
+                         from it. -->
+                    <button name="action_open_approval" type="object"
+                            string="Review and decide" class="btn-primary" icon="fa-check"/>
                     <button name="action_open_session" type="object"
-                            string="Open Chat" class="btn-primary" icon="fa-comments"/>
+                            string="Open Chat" icon="fa-comments"/>
                 </header>
                 <sheet>
                     <div class="oe_title">
@@ -127,10 +146,30 @@
             <p>
                 No tool call is waiting on a person right now. This table fills when an
                 automated session stops for a tool approval: the session parks in Turnstone,
-                the poll records the approval here, and the row links to the chat where it can
-                be resolved. Nothing waiting is the healthy state.
+                the poll records the approval here, and the row opens the conversation it came
+                from so it can be read and answered. Nothing waiting is the healthy state.
             </p>
         </field>
+    </record>
+
+    <!--
+        The decision screen (OTI-5979): a read-only stream, then Approve or Deny.
+
+        A client action rather than a wizard, because what it draws is a
+        conversation — the chat's own transcript column, at the chat's reading
+        measure, in the chat's palette — and a modal form is the wrong shape for
+        reading something before deciding about it. The JS is
+        `static/src/js/turnstone_approval.js`; the template is
+        `static/src/xml/turnstone_approval.xml`.
+
+        `row_id` is the table's synthetic id, not a session id: one session can
+        hold several pending cycles and the decision is per cycle (#5977). It is
+        passed by `action_open_approval()` on the row, which is the only caller —
+        a hand-typed row id is decoded and refused like any other forged one.
+    -->
+    <record id="action_turnstone_approval_decide" model="ir.actions.client">
+        <field name="name">Review approval</field>
+        <field name="tag">turnstone_integration.approval</field>
     </record>
 
 </odoo>
