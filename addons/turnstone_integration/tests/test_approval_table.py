@@ -104,6 +104,24 @@ def _root(arch):
     return etree.fromstring(arch)
 
 
+def _client_arch(model, view_xmlid, view_type):
+    """The arch the web client receives for one view, as an etree.
+
+    `get_views()` on the **model** — the RPC a menu open makes — not
+    `ir.ui.view._get_view`, which is a private method on `Base` that returns
+    `(arch_etree, view_record)` and has not been group- or ACL-processed. The
+    view is asked for by its **id**, so the declared screen is the one that
+    comes back rather than the model's generated default.
+
+    `_postprocess_access_rights` runs inside `get_view`, so the arch here is
+    what survives group processing: a button the person cannot see is not a
+    button, and asserting on the raw `ir.ui.view.arch` would claim otherwise.
+    """
+    view = model.env.ref(view_xmlid)
+    result = model.get_views([(view.id, view_type)])
+    return _root(result["views"][view_type]["arch"])
+
+
 class ApprovalCase(TransactionCase):
     """The two users, a rule, a run and a session with a payload on it."""
 
@@ -624,10 +642,8 @@ class TestApprovalTable(ApprovalCase):
 
     def test_the_list_view_renders_the_button(self):
         """The arch really carries `action_open_session`, so the click exists."""
-        arch = self.env["ir.ui.view"]._get_view(
-            APPROVAL, "list", "turnstone_integration.view_turnstone_approval_list",
-        )
-        root = _root(arch["arch"])
+        root = _client_arch(self.env[APPROVAL],
+                            "turnstone_integration.view_turnstone_approval_list", "list")
         buttons = root.xpath("//button[@name='action_open_session']")
         self.assertEqual(len(buttons), 1,
                          "every row needs a way into the chat it came from")
@@ -777,10 +793,8 @@ class TestApprovalTable(ApprovalCase):
         Killing the drift at its source: a view that offered a filter this model
         cannot evaluate would be a search box that raises when used.
         """
-        arch = self.env["ir.ui.view"]._get_view(
-            APPROVAL, "search", "turnstone_integration.view_turnstone_approval_search",
-        )
-        root = _root(arch["arch"])
+        root = _client_arch(self.env[APPROVAL],
+                            "turnstone_integration.view_turnstone_approval_search", "search")
         names = {node.get("name") for node in root.iter("field")}
         model_fields = set(self.env[APPROVAL]._fields)
         self.assertTrue(names, "the search view declares no fields")
@@ -795,23 +809,28 @@ class TestApprovalTable(ApprovalCase):
     # ================= the screens exist, load, and offer no edit =================
 
     def test_the_list_and_form_views_load(self):
-        """`_get_view` is the same lookup the web client does.
+        """`get_views` is the same lookup the web client does.
 
         "The XML parsed at install" is not the claim — a view that references a
         field the model does not have installs fine and breaks in the browser.
+        Asked by view **id**, so the answer is the screen this addon declared.
         """
-        views = self.env["ir.ui.view"]._get_views([
-            (APPROVAL, "list"), (APPROVAL, "form"),
-        ])
-        self.assertIn("list", views)
-        self.assertIn("form", views)
+        model = self.env[APPROVAL]
+        declared = {
+            "list": self.env.ref("turnstone_integration.view_turnstone_approval_list").id,
+            "form": self.env.ref("turnstone_integration.view_turnstone_approval_form").id,
+        }
+        views = model.get_views([(view_id, kind) for kind, view_id in declared.items()])
+
+        for kind, view_id in declared.items():
+            self.assertIn(kind, views["views"])
+            self.assertEqual(views["views"][kind]["id"], view_id,
+                             "the %s the client renders is not the declared one" % kind)
 
     def test_the_list_offers_no_create_edit_or_delete(self):
         """Read-only, at the view level as well as the ACL."""
-        arch = self.env["ir.ui.view"]._get_view(
-            APPROVAL, "list", "turnstone_integration.view_turnstone_approval_list",
-        )
-        root = _root(arch["arch"])
+        root = _client_arch(self.env[APPROVAL],
+                            "turnstone_integration.view_turnstone_approval_list", "list")
         for attribute in ("create", "edit", "delete"):
             self.assertEqual(root.get(attribute), "false",
                              "the list must be read-only (%s)" % attribute)
@@ -822,16 +841,15 @@ class TestApprovalTable(ApprovalCase):
         self.assertEqual(menu.parent_id, self.env.ref("turnstone_integration.menu_turnstone_root"))
         action = menu.action
         self.assertEqual(action.res_model, APPROVAL)
-        self.assertIn("group_turnstone_manager", menu.group_ids.mapped(
+        self.assertIn("turnstone_integration.group_turnstone_manager", menu.group_ids.mapped(
             lambda g: g.get_external_id().get(g.id) or "",
-        ))
+        ),
+            "the approvals menu must be restricted to the manager group")
 
     def test_the_automation_form_offers_its_pending_approvals(self):
         """The decision attaches the table to the automation record."""
-        arch = self.env["ir.ui.view"]._get_view(
-            RULE, "form", "turnstone_integration.view_turnstone_automation_form",
-        )
-        root = _root(arch["arch"])
+        root = _client_arch(self.env[RULE],
+                            "turnstone_integration.view_turnstone_automation_form", "form")
         buttons = root.xpath("//button[@name='action_view_approvals']")
         self.assertEqual(len(buttons), 1,
                          "the automation form must offer its pending approvals")
