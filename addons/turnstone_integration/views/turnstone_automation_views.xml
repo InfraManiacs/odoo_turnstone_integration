@@ -57,6 +57,15 @@
                                 icon="fa-history" invisible="not id">
                             <field name="run_count" widget="statinfo" string="Runs"/>
                         </button>
+                        <!-- The pending-approval table, from the rule it belongs
+                             to (OTI-5977). A plain button rather than a statinfo:
+                             the count would be a search on a derived model for
+                             every render of this form, and the number is not
+                             what a person opens it to learn - which calls are
+                             waiting is. -->
+                        <button name="action_view_approvals" type="object"
+                                class="oe_stat_button" icon="fa-hand-paper-o"
+                                string="Pending Approvals" invisible="not id"/>
                     </div>
                     <field name="active" invisible="1"/>
                     <widget name="web_ribbon" title="Archived" bg_color="text-bg-danger"

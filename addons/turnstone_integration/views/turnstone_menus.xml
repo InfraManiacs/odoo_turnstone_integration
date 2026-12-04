@@ -59,6 +59,24 @@
               sequence="26"
               groups="turnstone_integration.group_turnstone_manager"/>
 
+    <!--
+        Pending Approvals sits next to Runs and above Live Activity, and it is
+        Administrator-only for the reason decision 005 §1 gives: automated
+        sessions are global, so the people who own them are the Turnstone
+        administrators, not the user a run happens to be attributed to. An
+        ordinary User sees their own sessions in the chat; what they must not
+        meet is a table of everybody's pending tool calls.
+
+        Sequence 27 fills the gap Runs (26) leaves; no number repeats within
+        this parent.
+    -->
+    <menuitem id="menu_turnstone_approvals"
+              name="Pending Approvals"
+              parent="menu_turnstone_root"
+              action="action_turnstone_approval"
+              sequence="27"
+              groups="turnstone_integration.group_turnstone_manager"/>
+
     <menuitem id="menu_turnstone_live"
               name="Live Activity"
               parent="menu_turnstone_root"

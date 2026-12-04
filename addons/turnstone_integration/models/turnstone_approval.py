@@ -1,0 +1,600 @@
+"""The pending-approval table: one row per tool call waiting on a human.
+
+WHY THE ROWS ARE DERIVED AND NOT STORED
+
+Decision 005 §3 says approvals are *rows*: one row per pending approval cycle,
+linked to the session and to its automation run and rule. What it does not say,
+and what this file decides, is that the rows are **derived on read** rather than
+stored.
+
+The reason is that a stored row would be a second copy of a fact that already
+exists, and the copy is the one that goes wrong. `turnstone.session` already
+holds the authoritative payload — `pending_approval_json`, written by
+`sync_from_server()` from Turnstone's own `live.pending_approval_details`
+(`turnstone_session.py:3185`), with `has_pending_approval` computed from it and
+stored. A stored `turnstone.approval` row would have to be created and deleted
+in step with every sync, on every session, including by the headless poll cron
+(OTI-5976) which runs as `base.user_root` — and every one of those is a write
+path that can drop a row or leave one behind. A row that outlives its approval
+tells an administrator to resolve something that no longer exists; a row that
+never arrives is the original defect (an approval nobody sees) wearing a table.
+
+So the table reads through to the session payload. There is exactly one place a
+pending approval is recorded — the sync — and this model only shapes it.
+
+WHY THE READ ENTRY POINTS ARE OVERRIDDEN
+
+A derived row has no row in this model's own table, so the ORM's default
+`search()` has nowhere to put a result: the only way to give a client ids would
+be to `create()` rows, which is the stored copy this model exists to avoid. So
+the calls a client actually makes are answered directly:
+
+* ``web_search_read()`` — Odoo 19's list-view call (`web/models/models.py:66`);
+* ``search_read()`` / ``search_count()`` — the classic RPC and the pager;
+* ``read()`` — one row, which is what ``web_read()`` falls back to
+  (``models.py:web_read`` calls ``self.read(fields, load=None)``).
+
+THE SYNTHETIC ID, AND WHY IT IS DECODED RATHER THAN TRUSTED
+
+The id is ``session.id * _ID_WIDTH + ordinal``, where the ordinal is the cycle's
+position in that session's payload. Turnstone sends one envelope per cycle,
+oldest first (`discoveries/turnstone-approval-policy.md` §4), so the ordinal is
+stable between two calls — which is what lets a re-read resolve to the same row.
+
+Every read decodes the id back to ``(session, ordinal)`` and re-reads that
+session's payload through ``self.env`` (so the session's record rules apply)
+instead of looking up a position in a freshly built list. An id the browser made
+up can therefore only ever name a cycle that really exists, on a session the
+caller may already read.
+
+VISIBILITY IS THE SESSION'S, BY CONSTRUCTION
+
+Read access is checked against `turnstone.session` (`_check_read_access`), so
+`rule_session_own` and `rule_session_manager` (`security/turnstone_security.xml`)
+decide who sees a row: a manager sees every row, an owner sees their own, an
+outsider sees neither, because the session read is refused before any row is
+built. There is no second rule here that could drift from the first.
+
+(``_check_access`` — the ORM hook — is deliberately NOT overridden. Its contract
+in Odoo 19 is to return a ``(records, raiser)`` pair or ``None``
+(``orm/models.py:4141``), and it is called by ``has_access()`` and
+``_filtered_access()`` as well as by ``check_access()``. An override that raised
+would make ``has_access()`` raise instead of answering False. The model-level ACL
+row plus the session check below are the two gates, and both are declarative.)
+
+`cycle_id` is unique per session without a constraint: a cycle lives in exactly
+one JSON list on exactly one session row, and `_rows_for()` emits one row per
+(session, cycle_id). Two rows for one cycle is not prevented by an index; it is
+unrepresentable.
+
+WHY THE ROW IS BUILT FROM `_flatten_approvals()` AND NOT A SECOND PARSER
+
+`turnstone.session._flatten_approvals()` (`:4064`) is already the one place that
+knows Turnstone nests the tool call under `items[]` and that the tool label is
+`func_name or approval_label` (§4). Writing a second flattener is how the chat
+pane and the table come to disagree about what is pending — the "wrong indicator
+is worse than none" failure the live-state work (OTI-5947) keeps warning about.
+This model calls it.
+
+WHAT THE ROW CAN HONESTLY SAY, AND WHAT IT CANNOT
+
+The payload carries `cycle_id`, `call_id`, `func_name`/`approval_label`,
+`preview` and the judge verdict. It does **not** carry a matched policy rule —
+§4 says so explicitly ("there is no matched-rule field") — so no column here
+claims to name one.
+
+The intent summary comes from the verdict's `intent_summary` when a judge verdict
+exists. Production runs `judge.enabled: false` (§7.3), so in practice there is
+usually no verdict, and the row says **"not assessed"** rather than inventing a
+summary or showing a blank that reads as "the judge thought about it and had
+nothing to say". See `_intent()` for why a heuristic `"ask"` marker is not
+rendered as a summary.
+
+NO APPROVE OR DENY HERE
+
+This ticket is the table (decision 005 §3's "sees the table, opens a row"). The
+buttons are #5979, which also has to prove locally that `always: true` actually
+stops the prompt before it can offer "don't ask again" (decision 005 §5). An
+approve button here would ship an unproven mechanism behind a screen that looks
+finished.
+"""
+
+import json
+import logging
+
+from odoo import _, api, fields, models
+from odoo.exceptions import AccessError, UserError
+
+_logger = logging.getLogger(__name__)
+
+SESSION = "turnstone.session"
+
+#: How many cycles one session's synthetic ids are spread over.
+#:
+#: The id is ``session.id * _ID_WIDTH + ordinal``, so this is the ceiling on
+#: pending cycles per session before two synthetic ids collide. Turnstone parks
+#: a session on ONE gate thread at a time (`PendingApprovalDetail` is "one entry
+#: per live approval CYCLE") and the observed payloads carry one or two, so 1000
+#: is three orders of magnitude of headroom. Exceeding it would not hide a row —
+#: every row is still returned — it would only make two ids repeat.
+_ID_WIDTH = 1000
+
+#: What the intent column says when no judge verdict reached Odoo.
+#:
+#: A sentence rather than an empty cell, because the two are read differently:
+#: an empty cell looks like missing data, while "not assessed" is the actual
+#: fact.
+NOT_ASSESSED = "not assessed"
+
+
+class TurnstoneApproval(models.TransientModel):
+    """One pending approval cycle, derived from its session's stored payload."""
+
+    _name = "turnstone.approval"
+    _description = "Turnstone Pending Approval"
+    _rec_name = "tool_name"
+    _order = "waiting_since asc, id asc"
+    #: Transient, so Odoo vacuums it. Nothing is stored here — every read is
+    #: answered from the sessions — so the vacuum only ever removes rows that
+    #: were never the record of anything. Declared anyway because a wizard
+    #: table that grows forever would be a leak even when it is empty.
+    _transient_max_hours = 1.0
+
+    # -- the row's identity -------------------------------------------------
+    #
+    # Declared so the view knows the fields and their types; the VALUES come
+    # from `_rows_for()`, never from these columns. Nothing in this module ever
+    # creates a row, and the ACL grants no create bit, so the columns stay empty
+    # and no code path can read a stale copy out of them: `read()` and
+    # `web_search_read()` are overridden below and never fall through to the
+    # ORM's column reader.
+    session_id = fields.Many2one(
+        SESSION, string="Session", readonly=True, index=True,
+        ondelete="cascade",
+        help="The chat the approval is waiting in. Opening it is how the "
+             "approval is resolved — the row links straight there.",
+    )
+    cycle_id = fields.Char(
+        readonly=True,
+        help="Turnstone's id for one approval CYCLE — the gate thread parked "
+             "in `approve_tools`. One row per cycle: two rows for one cycle "
+             "would tell a person to resolve the same thing twice.",
+    )
+    call_id = fields.Char(
+        readonly=True,
+        help="The primary tool call in the cycle. One cycle can hold several "
+             "calls (`items[]`); the row names the first, which is the one "
+             "Turnstone echoes back on approve.",
+    )
+    tool_name = fields.Char(
+        readonly=True,
+        help="The tool that is waiting — `func_name`, or `approval_label` when "
+             "the server names no function.",
+    )
+    intent_summary = fields.Char(
+        readonly=True,
+        help="What the judge says the call is trying to do, when a verdict "
+             "exists. \"not assessed\" when it does not — production runs with "
+             "`judge.enabled: false`, so this is the common case and it is said "
+             "rather than left blank.",
+    )
+    preview = fields.Text(
+        readonly=True,
+        help="Turnstone's own short rendering of the call's arguments, as the "
+             "chat shows it. Untrusted content: it is a tool call's arguments, "
+             "which can contain whatever the agent read.",
+    )
+    waiting_since = fields.Datetime(
+        readonly=True,
+        help="When Odoo last heard from the server about this session. The "
+             "payload carries no per-cycle timestamp — `PendingApprovalDetail` "
+             "has no such field — so this is the honest bound: the approval has "
+             "been waiting at least since this moment.",
+    )
+
+    # -- what the row is attached to ---------------------------------------
+    automation_run_id = fields.Many2one(
+        "turnstone.automation.run", string="Run", readonly=True,
+        ondelete="set null",
+        help="The run that started this session. Empty for a chat a person "
+             "started — only automation sessions are linked here.",
+    )
+    automation_id = fields.Many2one(
+        "turnstone.automation", string="Automation", readonly=True,
+        ondelete="set null",
+        help="The rule the run belongs to, so rows can be grouped by the "
+             "automation they came from.",
+    )
+    session_name = fields.Char(string="Session Title", readonly=True)
+    connection_id = fields.Many2one(
+        "turnstone.connection", readonly=True, ondelete="set null",
+    )
+
+    # -- access ------------------------------------------------------------
+
+    @api.model
+    def _check_read_access(self):
+        """Refuse the model unless the caller may read sessions at all.
+
+        The rows carry a tool call's arguments and a session's name, so reading
+        them IS reading the session. This asks the session model for its own
+        model-level permission; the per-record half is `search()` on sessions in
+        `_candidate_sessions()`, which runs the caller's record rules.
+
+        Why not the `_check_access` hook: Odoo 19 expects it to RETURN
+        ``(records, raiser)`` or ``None`` (``orm/models.py:4141``), and
+        ``has_access()`` / ``_filtered_access()`` call it too. An override that
+        raised there would break both.
+        """
+        self.env[SESSION].check_access("read")
+
+    @api.model
+    def _deny_write(self, operation):
+        """Refuse any operation that would change a row.
+
+        A derived row has nothing to write: there is no stored copy, and the
+        approval itself is resolved in the session (and, from #5979, through a
+        method on this model that talks to Turnstone). A silent no-op is how a
+        UI that offers an edit ships broken, so this raises instead.
+        """
+        raise AccessError(_(
+            "A pending approval is a view of its session, not a record you can "
+            "change. Open the session to act on %(op)s.",
+            op=operation,
+        ))
+
+    # -- building rows -----------------------------------------------------
+
+    @api.model
+    def _candidate_sessions(self):
+        """The sessions that could carry an approval, as the caller may see them.
+
+        Narrow before broad on purpose: `has_pending_approval` is the stored
+        boolean the sync maintains, so the database filters and this model never
+        parses a payload it does not have to. `search()` then applies the
+        caller's record rules, which is the whole of the visibility story.
+        """
+        return self.env[SESSION].search(
+            [("has_pending_approval", "=", True)],
+            order="last_activity asc, id asc",
+        )
+
+    @api.model
+    def _rows_for(self, session):
+        """The rows one session's payload produces, as plain dicts.
+
+        Returns a list because ONE session can hold several pending cycles, and
+        emits one row per (session, cycle) — never one per item — because a cycle
+        is what a person resolves (`PendingApprovalDetail` is "one entry per live
+        approval CYCLE", §4) and `cycle_id` is what the approve call echoes back.
+
+        A payload that does not parse is logged and yields no rows rather than
+        raising: one corrupt session must not blank the whole table for every
+        administrator. `_flatten_approvals()` already tolerates a non-dict cycle,
+        so this defends against a shape neither it nor the sync anticipated — not
+        against normal operation.
+        """
+        try:
+            cycles = json.loads(session.pending_approval_json or "[]")
+        except (TypeError, ValueError):
+            _logger.warning(
+                "Session %s: pending_approval_json is not JSON; the approvals "
+                "table shows nothing for it rather than failing for everyone.",
+                session.id,
+            )
+            return []
+        if not isinstance(cycles, list):
+            return []
+
+        # The run that started this session, if any. A session can in principle
+        # be linked from more than one run (a retry points at the same session),
+        # so this takes the newest and says so — a row must name ONE run.
+        run = self.env["turnstone.automation.run"].search(
+            [("session_id", "=", session.id)],
+            order="create_date desc, id desc", limit=1,
+        )
+
+        rows = []
+        seen = set()
+        # The ordinal is the cycle's position in the payload, which is what the
+        # synthetic id encodes. It counts every cycle, including ones skipped
+        # below, so a later cycle's id does not shift when an earlier one is
+        # malformed.
+        for ordinal, flat in enumerate(session._flatten_approvals(cycles)):
+            cycle_id = flat.get("cycle_id")
+            # Identity is the cycle. A cycle with no id cannot be told apart
+            # from another one, and Turnstone always sends one (it is the value
+            # echoed back on approve), so an id-less or repeated cycle is a
+            # payload this module does not understand — skip it rather than
+            # invent an identity that would merge two rows into one.
+            if not cycle_id or cycle_id in seen:
+                continue
+            seen.add(cycle_id)
+            rows.append({
+                "id": session.id * _ID_WIDTH + ordinal,
+                "session_id": session.id,
+                "session_name": session.name,
+                "connection_id": session.connection_id.id or False,
+                "cycle_id": cycle_id,
+                "call_id": flat.get("call_id") or False,
+                "tool_name": flat.get("tool") or False,
+                "preview": flat.get("preview") or False,
+                "intent_summary": self._intent(flat.get("judge")),
+                "waiting_since": session.last_activity,
+                "automation_run_id": run.id or False,
+                "automation_id": run.automation_id.id or False,
+            })
+        return rows
+
+    @staticmethod
+    def _intent(verdict):
+        """The intent summary a verdict carries, or `NOT_ASSESSED`.
+
+        Three shapes reach here, and they are not the same claim:
+
+        * **A judge verdict object carrying `intent_summary`** — the judge ran and
+          said what the call is for. Returned.
+        * **A verdict object without one, or a plain string** — the observed
+          heuristic shape is the plain string `"ask"` (§4, and the mock sends
+          exactly that). It is a TIER marker that has already decided to ask; it
+          is not an assessment of intent, and rendering it in the intent column
+          would claim the judge summarised something it never looked at.
+        * **Nothing at all** — `judge.enabled: false` in production (§7.3), so no
+          verdict exists. `NOT_ASSESSED`.
+
+        Collapsing the last two into one string is deliberate: from the reviewer's
+        seat both mean "no judge looked at this", and a column that distinguished
+        them would teach a vocabulary the person does not need in order to decide.
+        """
+        if isinstance(verdict, dict):
+            summary = (verdict.get("intent_summary") or "").strip()
+            if summary:
+                return summary
+        return NOT_ASSESSED
+
+    @api.model
+    def _all_rows(self, domain=None):
+        """Every row the caller may see, filtered and in the model's own order."""
+        rows = []
+        for session in self._candidate_sessions():
+            rows.extend(self._rows_for(session))
+        if domain:
+            rows = [row for row in rows if self._matches(row, domain)]
+        # `waiting_since` first: the oldest wait is the one to look at. The later
+        # keys only make the order total, so two reads of an unchanged set cannot
+        # disagree — which is what a client's paging assumes.
+        rows.sort(key=lambda r: (
+            r["waiting_since"] or fields.Datetime.now(),
+            r["session_id"],
+            str(r["cycle_id"]),
+        ))
+        return rows
+
+    @api.model
+    def _matches(self, row, domain):
+        """Whether one row satisfies a client domain.
+
+        A derived row has no SQL to push a domain into, so it is evaluated here.
+        The subset implemented is exactly what `views/turnstone_approval_views.xml`
+        can emit — equality, ``in``/``not in``, and the ``like``/``ilike`` family
+        the search box produces — and anything else raises rather than quietly
+        matching everything: a filter that silently does nothing is worse than a
+        refusal, because the person believes what they are looking at is filtered.
+        """
+        return all(
+            self._matches_leaf(row, leaf)
+            for leaf in self._flatten_domain(domain)
+        )
+
+    @staticmethod
+    def _flatten_domain(domain):
+        """The leaves of a domain, with `&` (the implicit default) applied.
+
+        `|` is refused: the search view in this module never emits it, and
+        evaluating it half-right would be the silent-wrong-answer case above.
+        """
+        leaves = []
+        for token in domain:
+            if isinstance(token, str):
+                if token == "&":
+                    continue
+                raise UserError(_(
+                    "This table cannot evaluate the '%(op)s' domain operator. "
+                    "Search by tool, session or automation instead.",
+                    op=token,
+                ))
+            leaves.append(token)
+        return leaves
+
+    @staticmethod
+    def _matches_leaf(row, leaf):
+        field, operator, value = (list(leaf) + [None, None, None])[:3]
+        actual = row.get(field)
+        if operator == "=":
+            return actual == value or (not actual and not value)
+        if operator == "!=":
+            return not (actual == value or (not actual and not value))
+        if operator == "in":
+            return actual in (value or [])
+        if operator == "not in":
+            return actual not in (value or [])
+        if operator in ("like", "ilike", "=like", "=ilike", "not like", "not ilike"):
+            needle = (value or "").strip("%")
+            hay = "" if actual is None else str(actual)
+            if "ilike" in operator:
+                found = needle.lower() in hay.lower()
+            else:
+                found = needle in hay
+            return not found if operator.startswith("not ") else found
+        raise UserError(_(
+            "This table cannot evaluate the '%(op)s' filter on '%(field)s'.",
+            op=operator or "", field=field or "",
+        ))
+
+    @api.model
+    def _row_by_id(self, row_id):
+        """The row with this synthetic id, or None — re-read through access.
+
+        The decode is ``(session_id, ordinal)`` and the session is browsed
+        through `self.env`, so its record rules apply: a forged id can only ever
+        name a session the caller could already open.
+        """
+        if not isinstance(row_id, int) or row_id <= 0:
+            return None
+        session_id, _ordinal = divmod(row_id, _ID_WIDTH)
+        session = self.env[SESSION].search([
+            ("id", "=", session_id),
+            ("has_pending_approval", "=", True),
+        ], limit=1)
+        if not session:
+            return None
+        for row in self._rows_for(session):
+            if row["id"] == row_id:
+                return row
+        return None
+
+    @staticmethod
+    def _project(row, specification):
+        """Shape one row to a client `specification` (Odoo 19's field dict).
+
+        A nested ``fields`` entry asks for a sub-record; a derived row has none
+        to give, so the field's own value is returned. `display_name` is
+        synthesised from the tool name because the client falls back to it, and a
+        row with no label is unclickable in practice.
+        """
+        values = {"id": row["id"]}
+        for name in specification or {}:
+            if name == "display_name":
+                values[name] = row.get("tool_name") or _("Approval")
+            elif name == "__count":
+                # A grouped read's total. This table does not group (there is no
+                # `read_group` here), so answering it would invent a number.
+                continue
+            else:
+                values[name] = row.get(name, False)
+        return values
+
+    # -- the calls a client actually makes ---------------------------------
+
+    @api.model
+    def web_search_read(self, domain, specification, offset=0, limit=None,
+                        order=None, count_limit=None):
+        """Odoo 19's list-view call — answered directly, with no ids to resolve.
+
+        This is the call the web client makes for a list
+        (`web/models/models.py:66`). Overridden rather than left to `search()`
+        for the reason the module docstring gives: a derived row has no stored
+        id, and `search()` would have to `create()` rows to produce one.
+
+        `length` is the FULL match count, not the page's, because the pager reads
+        it as the total. `limit` applies to rows, so a session with three pending
+        cycles contributes three.
+        """
+        self._check_read_access()
+        rows = self._all_rows(domain)
+        total = len(rows)
+        page = rows[offset:] if offset else rows
+        if limit:
+            page = page[:limit]
+        return {
+            "length": total,
+            "records": [self._project(row, specification) for row in page],
+        }
+
+    @api.model
+    def search_read(self, domain=None, fields=None, offset=0, limit=None,
+                    order=None, **kwargs):
+        """The classic RPC, and what `read_group`-less clients fall back to."""
+        self._check_read_access()
+        rows = self._all_rows(domain)
+        page = rows[offset:] if offset else rows
+        if limit:
+            page = page[:limit]
+        wanted = fields or ["id", "session_id", "cycle_id", "tool_name"]
+        return [
+            {name: row.get(name, False) for name in wanted}
+            for row in page
+        ]
+
+    @api.model
+    def search_count(self, domain=None, limit=None):
+        """How many rows match — the pager's number, answered without ids."""
+        self._check_read_access()
+        return len(self._all_rows(domain))
+
+    def read(self, fields=None, load="_classic_read"):
+        """Read rows by the synthetic ids a list handed out.
+
+        Each id is decoded back to its ``(session, cycle)`` and that session's
+        payload is re-read, rather than a position being looked up in a freshly
+        built list. So a read of a row that still exists returns what that row
+        says NOW — an approval the server resolved between the list and the open
+        reads as resolved, not as a stale copy — and a row whose cycle is gone
+        returns just its id, which is the honest answer for something that no
+        longer exists.
+        """
+        self._check_read_access()
+        wanted = fields or ["id", "session_id", "cycle_id", "tool_name"]
+        out = []
+        for record in self:
+            row = self._row_by_id(record.id)
+            if row is None:
+                out.append({"id": record.id})
+                continue
+            values = {"id": record.id}
+            for name in wanted:
+                if name == "display_name":
+                    values[name] = row.get("tool_name") or _("Approval")
+                else:
+                    values[name] = row.get(name, False)
+            out.append(values)
+        return out
+
+    def write(self, vals):
+        """Refused: a derived row has nothing to write."""
+        self._deny_write("write")
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        """Refused: a row appears because a session says it is pending."""
+        self._deny_write("create")
+
+    def unlink(self):
+        """Refused: a row goes away when the approval does."""
+        self._deny_write("unlink")
+
+    # -- what a person does with a row -------------------------------------
+
+    def action_open_session(self):
+        """Open the chat where this approval can be resolved.
+
+        The row is a pointer, and the thing it points at is the chat: the
+        approve/deny UI lives there today, and #5979 moves it onto a row. This
+        returns the same client action the session's own button uses, so the two
+        cannot drift apart.
+        """
+        self.ensure_one()
+        row = self._row_by_id(self.id)
+        if row is None:
+            return False
+        session = self.env[SESSION].browse(row["session_id"])
+        session.check_access("read")
+        return session.action_open_chat()
+
+    # -- the honest empty state -------------------------------------------
+
+    @api.model
+    def _empty_state(self):
+        """What "no rows" means, in words.
+
+        A view's `help` is static, so the action carries the same sentence; this
+        exists for a caller that wants it and for the test that pins it. The
+        distinction it draws is the one a person needs: an empty table means
+        *nothing is waiting*, which is good news, not a broken screen.
+        """
+        return _(
+            "No tool call is waiting on a person right now. This table fills "
+            "when an automated session stops for a tool approval — the session "
+            "parks in Turnstone and the row appears here. Nothing waiting is "
+            "the healthy state.",
+        )
