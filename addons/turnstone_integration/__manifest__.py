@@ -35,6 +35,7 @@ controllers, which call Turnstone server-side.
         "security/turnstone_security.xml",
         "security/ir.model.access.csv",
         "data/ir_cron.xml",
+        "data/mail_templates.xml",
         "views/turnstone_connection_views.xml",
         "views/turnstone_agent_views.xml",
         "views/turnstone_automation_views.xml",
