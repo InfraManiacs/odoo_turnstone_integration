@@ -152,13 +152,64 @@ const fire = async () => {
     assert.ok(timer, "no timer was armed — a beat that cannot fire is not a keepalive");
     await timer.fn();
 };
+/**
+ * Fire the one armed timer WITHOUT waiting for it to finish.
+ *
+ * `fire()` returns once the timer's callback has settled, which is the wrong
+ * shape for the case this file exists to keep: a beat that is mid-flight — its
+ * GET out, its response not back — when the pane is torn down. `start()` runs
+ * the callback up to its first await and hands back the promise; the case then
+ * tears down, releases the gate and awaits. Nothing else in the file uses it.
+ */
+const start = () => {
+    const timer = timers.shift();
+    assert.ok(timer, "no timer was armed — a beat that cannot fire is not a keepalive");
+    return timer.fn();
+};
+/** Let every microtask the module queued run, the way the browser's turn would. */
+const settle = async () => {
+    for (let i = 0; i < 3; i += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+};
 
 // -- the module's socket, recorded ----------------------------------------
+
+//: Set by `holdSessionGet()`: the next `outstanding` session/get responses hang
+//: here until the case releases them, which is how a beat is held mid-flight.
+let GATE = null;
+/**
+ * Make the next `count` `/turnstone/session/get` responses wait for `release()`.
+ *
+ * The defect is a beat whose GET has gone out but whose response has not come
+ * back. The harness's socket resolves at once, so without this every beat is
+ * already settled by the time a case could unmount — which is exactly why the
+ * shipped suite drove unmount only from a settled state and shipped red.
+ */
+function holdSessionGet(count = 1) {
+    const gate = { outstanding: count, called: 0, released: false, waiters: [] };
+    gate.release = () => {
+        gate.released = true;
+        if (GATE === gate) {
+            GATE = null;
+        }
+        for (const wake of gate.waiters.splice(0)) {
+            wake();
+        }
+    };
+    GATE = gate;
+    return gate;
+}
 
 const CALLS = [];
 globalThis.__otiRpc = async (route, params) => {
     CALLS.push({ route, params });
     if (route === "/turnstone/session/get") {
+        if (GATE && GATE.outstanding > 0 && !GATE.released) {
+            GATE.outstanding -= 1;
+            GATE.called += 1;
+            await new Promise((resolve) => GATE.waiters.push(resolve));
+        }
         return {
             session: {
                 id: params.session_id,
@@ -449,6 +500,85 @@ await step("unmount stops the beat and the listeners", async () => {
     );
 });
 
+await step("a beat mid-flight at teardown does not re-arm the dead pane", async () => {
+    // The interleaving #6004 found, driven rather than hoped for: the beat's
+    // GET is OUT and its response has not come back when the pane is torn
+    // down. `heartbeat()` nulls `heartbeatHandle` at its ENTRY, so at that
+    // moment there is no armed timer for `stopHeartbeat()` to clear — the
+    // shipped `onWillUnmount` then cleared nothing, and the in-flight
+    // `finally` re-armed a 60s beat on a component with no DOM. That beat's
+    // own GET re-armed the next one: ~1 GET/min against a session nobody is
+    // looking at, forever.
+    const chat = mount();
+    VISIBILITY.hidden = true;
+    dispatch("document", "visibilitychange");
+    assert.deepEqual(pending(), [60000], "hiding the tab armed no beat to be mid-flight in");
+
+    const gate = holdSessionGet();
+    const beat = start();           // do NOT await: the beat is in flight
+    await settle();
+    assert.equal(gate.called, 1, "the beat's GET never went out — the case is not mid-flight");
+    assert.deepEqual(
+        pending(),
+        [],
+        "the fixture is not mid-flight: a timer is still armed, so `stopHeartbeat()` " +
+            "would have something to clear and the race would not be exercised"
+    );
+
+    // Unmount WHILE the beat's GET is pending — a navigation away on a slow
+    // network, which is the interleaving a real user produces and the shipped
+    // suite never did.
+    for (const hook of globalThis.__otiHooks.unmount.splice(0)) {
+        hook.call(chat);
+    }
+    assert.deepEqual(pending(), [], "teardown armed a timer itself");
+
+    // Now the response lands. This is the moment the old code re-armed.
+    gate.release();
+    await beat;
+    assert.deepEqual(
+        pending(),
+        [],
+        "the in-flight beat re-armed a torn-down pane — a GET a minute, forever " +
+            "(decision 004: no heartbeat against a session nobody is looking at)"
+    );
+    assert.equal(chat.heartbeatHandle, null, "a beat handle survived teardown");
+
+    // And the wire stays quiet: a re-armed beat would only show up here 60s
+    // later, so drain every queued turn and assert nothing goes out.
+    CALLS.length = 0;
+    await settle();
+    assert.deepEqual(
+        CALLS.map((call) => call.route),
+        [],
+        "the dead pane issued a request — the timer outlived the component"
+    );
+});
+
+await step("a tick mid-flight at teardown does not re-arm the poll either", async () => {
+    // The same hole on the visible side: `tick()`'s own `finally` calls
+    // `maybePoll()` after its sync lands, so a visible pane that unmounts while
+    // its GET is in flight arms the 2s poll on a component that is gone. One
+    // fact ("no timer may outlive the component"), two arming sites.
+    const gate = holdSessionGet();
+    const chat = mount();
+    const tick = chat.tick();         // visible: the poll path, GET in flight
+    await settle();
+    assert.equal(gate.called, 1, "the tick's GET never went out");
+    assert.deepEqual(pending(), [], "the fixture is not mid-flight: a timer is armed");
+
+    for (const hook of globalThis.__otiHooks.unmount.splice(0)) {
+        hook.call(chat);
+    }
+    gate.release();
+    await tick;
+    assert.deepEqual(
+        pending(),
+        [],
+        "the in-flight tick re-armed the poll after teardown — the pane keeps reading forever"
+    );
+});
+
 await step("a closed session gets no heartbeat", async () => {
     const chat = mount({ closed: true });
     VISIBILITY.hidden = true;
@@ -565,7 +695,7 @@ class TestKeepaliveDesign(TransactionCase):
         self.assertIn(" cases, 0 failed", result.stdout)
         self.assertEqual(
             result.stdout.count("ok - "),
-            13,
+            15,
             "a case did not run:\n%s" % result.stdout,
         )
 

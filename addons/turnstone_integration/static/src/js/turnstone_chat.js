@@ -308,6 +308,25 @@ export class TurnstoneChat extends RailMixin(Component) {
         // cheap read a minute, and the 2s poll stays stopped.
         this.heartbeatHandle = null;
         this.heartbeatInterval = 60000;  // 60s, well inside the 120 min idle window
+        // Set by `onWillUnmount`, and checked at BOTH places that arm a timer
+        // for this pane (`maybePoll()` and `startHeartbeat()`) before either
+        // one calls `setTimeout`. Why a flag rather than trusting the two
+        // `clearTimeout`s: `heartbeat()` sets `heartbeatHandle = null` at its
+        // ENTRY and re-arms in its own `finally`, so while a beat's GET is in
+        // flight there is no armed timer to clear — teardown then clears
+        // nothing, and the in-flight `finally` re-arms a component that no
+        // longer has a DOM, a state worth reading, or a user. 60s later that
+        // beat's GET would fire, and its own `finally` would re-arm again: a
+        // one-GET-a-minute loop against a session nobody is viewing, from a
+        // tab that is not even hidden on purpose (OTI-6008; reproduced in a
+        // real browser by `artifacts/oti6004/teardown-race-probe.mjs`).
+        //
+        // The same interleaving exists on the visible side — a `tick()` whose
+        // sync is in flight when the pane unmounts also reaches its `finally`
+        // and calls `maybePoll()` — so the flag guards that timer as well.
+        // "No timer may outlive the component" is one fact, checked at the
+        // two arming sites rather than at each of the fifteen stopping ones.
+        this._destroyed = false;
         this.pollInterval = 2000;   // while a turn is in flight
         this.idleInterval = 6000;   // while idle, so external changes still show
         this.inFlight = false;
@@ -389,6 +408,11 @@ export class TurnstoneChat extends RailMixin(Component) {
         });
 
         onWillUnmount(() => {
+            // First, before the clears: a beat whose GET is already in flight
+            // is not holding an armed timer, so `stopHeartbeat()` cannot see
+            // it. The flag is what that in-flight `finally` reads before it
+            // re-arms — see `startHeartbeat()` and `_destroyed` in `setup()`.
+            this._destroyed = true;
             this.stopPolling();
             this.stopHeartbeat();
             document.removeEventListener("visibilitychange", this.onVisibility);
@@ -656,6 +680,13 @@ export class TurnstoneChat extends RailMixin(Component) {
     }
 
     maybePoll() {
+        if (this._destroyed) {
+            // The pane is gone. A `tick()` whose sync was in flight when it
+            // unmounted reaches here from its own `finally`, and arming the
+            // poll now would be the same post-teardown timer the beat's case
+            // is: nothing to render into, nothing to watch.
+            return;
+        }
         // The visible loop only: `maybePoll()` runs after every action, and a
         // keepalive whose timer was re-armed on each one would let the interval
         // slip further and further apart — the beat's rate must be the interval,
@@ -824,6 +855,15 @@ export class TurnstoneChat extends RailMixin(Component) {
      * poll stop the keepalive, which is the original bug.
      */
     startHeartbeat() {
+        if (this._destroyed) {
+            // A beat that was mid-flight when the pane was torn down lands
+            // here from its own `finally` — the one caller `stopHeartbeat()`
+            // cannot cover, because an in-flight beat holds no armed timer.
+            // Re-arming now is a keepalive for a component that no longer
+            // exists: a GET a minute, forever, against a session nobody is
+            // looking at (OTI-6008).
+            return;
+        }
         const s = this.state.session;
         if (!this.hidden || !s || s.state === "closed") {
             // Visible: the poll owns the traffic. No session: nothing to keep
