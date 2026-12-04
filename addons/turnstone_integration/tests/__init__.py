@@ -14,6 +14,7 @@ from . import test_common
 from . import test_composer_attach_button
 from . import test_continuation_e2e
 from . import test_conversation_design
+from . import test_dedupe_excludes_failed
 from . import test_durability
 from . import test_headless_poll
 from . import test_keepalive_design
