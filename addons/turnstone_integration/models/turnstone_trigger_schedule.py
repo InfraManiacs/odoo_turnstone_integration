@@ -103,11 +103,11 @@ So the "already fired for" test is `WINDOW_STATES` — the one list in
 **Dropping the `failed` key from the filter is not the fix** (measured by
 OTI-6021). The record would reach `_enqueue()`, whose `_open_for_event()` finds
 the existing failed row by its key and answers `created=False` — one key, one
-run, always — and nothing would write `queued`. So `_fire_rule()` re-arms the
-failed run instead, after `_without_runs()` has handed it over:
-`_rearm_for_retry()` takes the one retry lock and moves it `failed → queued`,
-with its identity intact, so the drain makes the attempt exactly as it does for a
-run a person retried.
+run, always — and nothing would write `queued`. So `_fire_rule()` does the second
+thing: for the record `_enqueue()` answered with a `failed` run, it calls
+`_rearm_for_retry()`, which takes the one retry lock and moves that run
+`failed → queued` with its identity intact. The drain then makes the attempt,
+exactly as it does for a run a person retried.
 
 That is the adapter re-firing an *event* — the same shape as a new event on a new
 key — and it does not make a launch the adapter's job: this tick writes no new
@@ -265,153 +265,142 @@ class TurnstoneTriggerSchedule(models.AbstractModel):
         # What "handled" means is `WINDOW_STATES` (OTI-6022). A `failed` run did
         # not handle the event, so its record stays in `due` here and is dealt
         # with as a re-arm below instead of a fresh `_enqueue()`.
-        fresh, dead = self._without_runs(rule, due, bucket)
-        if bucket:
-            # A window's next bucket mints a new key and therefore a new run, so
-            # a record that failed here fires again one window later with no help
-            # from this tick. Re-arming it in place as well would spend an agent
-            # session on a window that has already had one, so nothing is
-            # re-armed when there is a window: exactly the behaviour this
-            # adapter had before OTI-6022.
-            dead = empty.browse()
-        if not fresh and not dead:
+        fresh = self._without_runs(rule, due, bucket)
+        if not fresh:
             # Every due record has already been handled in this window. The
             # next window is when they become events again.
             return empty
-        # The ceiling and the order are decided over `due`, which is already
-        # oldest-due-first, so a re-armed record is as fair as a fresh one and
-        # neither list can starve the other.
-        reconsider = set(fresh.ids) | set(dead.mapped("trigger_res_id"))
-        selected = due.filtered(lambda record: record.id in reconsider)
         limit = max(0, rule.schedule_limit or 0)
-        if limit:
-            if len(selected) > limit:
-                _logger.warning(
-                    "Turnstone automation %s has %s records due and fired for the "
-                    "first %s (oldest due first). The rest are still due and the "
-                    "next tick will take them — this is \"At Most (records)\" on "
-                    "the rule, a ceiling so one busy model cannot become an "
-                    "outage.",
-                    rule.name, len(selected), limit,
-                )
-            selected = selected[:limit]
+        selected = fresh[:limit] if limit else fresh
+        if limit and len(fresh) > limit:
+            _logger.warning(
+                "Turnstone automation %s has %s records due and fired for the "
+                "first %s (oldest due first). The rest are still due and the "
+                "next tick will take them — this is \"At Most (records)\" on the "
+                "rule, a ceiling so one busy model cannot become an outage.",
+                rule.name, len(fresh), limit,
+            )
         runs = empty
         for record in selected:
-            failed = dead.filtered(
-                lambda run: run.trigger_res_id == record.id
-            )
-            if failed:
-                # The re-arm belongs HERE, at `_enqueue()`'s caller: the run to
-                # re-arm is the one this record's key already has, and putting it
-                # back in the queue before `_enqueue()` answers the event is what
-                # keeps the record from being dropped before the queue sees it.
-                runs |= self._rearm_for_retry(rule, failed, bucket)
-                continue
             # Reused rather than reimplemented: `_enqueue()` is the one place
             # that knows how a run is opened race-safely, what the company wall
             # is, and what the dedupe token should be. `matched=True` because the
             # domain has already been applied by `_due_records()`.
-            runs |= self.env["turnstone.trigger.record"]._enqueue(
-                rule, record,
-                idempotency_key=self.event_key(record, bucket),
+            #
+            # It is also what knows THIS event's key, so it is the call that can
+            # answer "this record's only run is `failed`" — `_open_for_event()`
+            # returns the existing row with `created=False`, because one key is
+            # one run, always. That row is what gets re-armed, and it has to be
+            # re-armed here and not earlier: the record must not be dropped
+            # before `_enqueue()` has seen it, and `_enqueue()` is what names the
+            # run.
+            run = self.env["turnstone.trigger.record"]._enqueue(
+                rule, record, idempotency_key=self.event_key(record, bucket),
                 matched=True,
             )
+            if run and run.state == "failed":
+                run = self._rearm_for_retry(rule, run, bucket)
+                if not run:
+                    # Used up its attempts, or somebody else is mid-flight:
+                    # nothing to hand back, and saying otherwise is precisely
+                    # the false "it fired" OTI-6021's guard refuses.
+                    continue
+            runs |= run
         return runs
 
     @api.model
     def _without_runs(self, rule, records, bucket):
-        """Split `records` into the never-fired and the dead-run ones.
+        """`records` minus the ones this window's event has already handled.
 
-        Returns ``(fresh, dead)``:
+        "Handled" is `WINDOW_STATES`, imported from `turnstone_automation_run.py`
+        and not restated: it is the one list, `_window_duplicate()` reads the same
+        tuple for the same question, and a second one would be a second thing to
+        keep true. `failed` is deliberately absent from it — a failed run did not
+        handle the event — and that is OTI-6020's bug: this filter used to count
+        *any* run for the key as "already fired for", so with
+        `schedule_interval_minutes == 0` (the key is the record, forever) one
+        failure silenced the rule for that record permanently.
 
-        * ``fresh`` — records whose key has no run at all. A brand-new event, so
-          `_fire_rule()` queues it through `_enqueue()` exactly as before. A
-          record with a `queued`, `running` or `done` run for this key is in
-          neither list: it was handled, which is the whole once-per-window rule.
-        * ``dead`` — the **runs** for this window that did not handle their
-          event (`failed`, and in principle `skipped`). `_fire_rule()` re-arms
-          them through `_rearm_for_retry()` rather than dropping the record.
-          Returning the runs and not the records is deliberate: the caller
-          already has every record in hand (they are slices of `due`), and the
-          thing it needs from this query is which run is the one to re-arm.
+        Dropping the `failed` key is not the whole fix (OTI-6021 measured that):
+        the record then reaches `_enqueue()`, which answers it with the failed
+        row and writes nothing, and the drain only ever reads `queued`. So the
+        caller re-arms the row `_enqueue()` hands back — see `_rearm_for_retry()`
+        and the module docstring.
+
+        `skipped` falls out with `failed` by the same list, and for the same
+        reason: a skip is a decision not to handle the event. It cannot arise
+        for a schedule run in practice — the drain goes through
+        `_attempt_launch()`, which has no repeat-window check, so only the record
+        and webhook paths ever skip anything.
 
         One query, not one per record: the keys are built from the bucket and
         the record ids, and a `search` on `idempotency_key in (...) scoped to
         this rule` answers the whole question at once. A rule with a thousand
         due records therefore costs one indexed lookup, not a thousand.
-
-        "Does not count as handled" is `WINDOW_STATES`, imported from
-        `turnstone_automation_run.py` rather than restated: it is the same list
-        `_window_duplicate()` filters, answering the same question the same way
-        ("did a run of this rule actually handle this thing?"), and a second
-        tuple would be a second thing to keep true. `failed` is absent from it
-        deliberately, and that is this ticket's bug: a failed run did not handle
-        the event, so its key must not silence the record.
         """
         if not records:
-            return records, self.env["turnstone.automation.run"].browse()
+            return records
         keys = [self.event_key(record, bucket) for record in records]
-        found = self.env["turnstone.automation.run"].sudo().search([
+        taken = self.env["turnstone.automation.run"].sudo().search([
             ("automation_id", "=", rule.id),
             ("idempotency_key", "in", keys),
-        ])
-        # Every key that already has a run, whatever state it is in. A record
-        # whose key is here has its event's row and must not go to `_enqueue()`:
-        # that would answer it with the same row (`created=False`) and spend the
-        # ceiling on a record that needs nothing — the failure the filter exists
-        # to prevent.
-        covered = set(found.mapped("idempotency_key"))
-        # Of those, the runs that did NOT handle their event — `failed`, and in
-        # principle `skipped`. These are the dead ends `_fire_rule()` re-arms.
-        dead = found.filtered(lambda run: run.state not in WINDOW_STATES)
+            ("state", "in", list(WINDOW_STATES)),
+        ]).mapped("idempotency_key")
+        if not taken:
+            return records
+        already = set(taken)
         return records.filtered(
-            lambda record: self.event_key(record, bucket) not in covered
-        ), dead
+            lambda record: self.event_key(record, bucket) not in already
+        )
 
     @api.model
     def _rearm_for_retry(self, rule, run, bucket):
         """Put `run` back in the queue for another attempt, or answer empty.
 
-        The second half of OTI-6022, and the half OTI-6021 measured as missing:
-        dropping the `failed` key from the scanner's filter gets the record back
-        into the loop, and the run then has to move `failed → queued` or the
-        drain — which only ever reads `queued` — would never look at it. The
-        record cannot simply be handed to `_enqueue()` instead: that finds this
-        same row by its key and answers it with `created=False`, because one key
-        is one run, always.
+        The half OTI-6021 measured as missing. Dropping the `failed` key from the
+        scanner's filter gets a record back into the loop; without this, the run
+        it is answered with is still `failed`, the drain never looks at it, and
+        the outcome is exactly as silent as before.
 
-        **It goes through `_lock_for_retry()`, the one retry lock.** That is the
-        only place the unique constraint cannot help — the row already exists —
-        so two callers re-arming one run must be serialised, and a second lock
-        would be a second place to get that wrong. The move is `failed → queued`,
-        the same edge `action_retry()` uses and the one the state graph already
-        permits, so the drain makes the attempt through `_attempt_launch()` and
-        the session is reused, which keeps the workstream id stable across
-        attempts.
+        **It goes through `_lock_for_retry()`, the one retry lock.** The row
+        already exists, so the unique constraint cannot help here: two callers
+        re-arming one run would both see `failed` and both write it, and a second
+        lock would be a second place to get that wrong. The move is
+        `failed -> queued`, the edge `action_retry()` also uses and the one the
+        state graph permits, so the drain makes the attempt through
+        `_attempt_launch()` and `_launch_session()` reuses the run's session,
+        which keeps the workstream id stable across attempts.
 
-        **`attempt_count` is not reset, and that is the bound.** `action_retry()`
+        **`attempt_count` is NOT reset, and that is the bound.** `action_retry()`
         resets it to 0 because a person has just fixed the thing the error named
         — a fresh start for the drain's ceiling. An automatic re-arm has no such
         evidence: resetting would let a run that always fails be re-armed
         forever, and `MAX_DRAIN_ATTEMPTS` would mean nothing. So the count keeps
-        rising as the drain makes its attempts, and once it reaches the ceiling
-        this answers empty and the run stays `failed` with its reason for a
-        person to read — exactly what `_drain_queue()` does with it.
+        rising with the drain's attempts, and at the ceiling this answers empty
+        and the run stays `failed` with its reason for a person to read — which
+        is what `_drain_queue()` already does with it.
+
+        **Only where the key can never change.** With a window the next bucket
+        mints a new key, so the record fires again as a new run without help, and
+        re-arming the old one in place would spend a second agent session inside
+        a window that has already had one. `bucket == 0` — no window, the record's
+        key forever — is the dead end this reopens.
 
         Nothing here raises, and a lost race is not an error: `_lock_for_retry()`
         answers empty when the row is gone or is no longer `failed` (a person's
-        Retry got there first, or another worker did), and that is simply this
+        Retry got there first, another worker is on it), and that is simply this
         tick adding nothing.
         """
         empty = self.env["turnstone.automation.run"]
         if bucket:
-            # Unreachable through `_fire_rule()` — it drops `dead` when there is
-            # a window — but the rule is stated where the writing is, so a later
-            # caller cannot re-arm a windowed run by mistake.
+            # Unreachable through `_fire_rule()` today — it only re-arms what
+            # `_enqueue()` answered with, and with a window that answer is a
+            # fresh run. Stated here anyway so a later caller cannot re-arm a
+            # windowed run by mistake.
             return empty
         if (run.attempt_count or 0) >= MAX_DRAIN_ATTEMPTS:
             # The drain would skip it, so queueing it would make a run that is
-            # never attempted look like one that is on its way to an agent.
+            # never attempted look like one on its way to an agent.
             _logger.info(
                 "Turnstone automation %s: run %s has used its %s attempts; "
                 "leaving it failed for a person to retry.",
