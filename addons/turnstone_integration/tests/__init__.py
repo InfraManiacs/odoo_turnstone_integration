@@ -1,4 +1,5 @@
 from . import test_approval_email_body
+from . import test_approval_notification
 from . import test_approval_resolution
 from . import test_approval_table
 from . import test_approve_from_table
