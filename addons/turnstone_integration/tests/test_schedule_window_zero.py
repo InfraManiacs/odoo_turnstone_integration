@@ -20,17 +20,18 @@ What that costs depends entirely on whether the key can ever change:
 
 * `schedule_interval_minutes == 0` — there is no window, so `bucket` is the
   constant `0` and the key is `schedule:<model>,<id>:0`, **forever**. Once that
-  one run exists in any state — including `failed` — `_without_runs()` drops the
-  record on every future tick, so the rule can never fire for it again. The run
-  history keeps the failure, the record stays due, the scanner keeps selecting
-  it, and nothing is ever queued. CASE 2 pins that as the failure it is.
+  one run exists in any state — including `failed` — the record was dropped on
+  every future tick, so the rule could never fire for it again. The run history
+  kept the failure, the record stayed due, the scanner kept selecting it, and
+  nothing was ever queued. CASE 2 is that failure, asserted as fixed: the record
+  is re-armed and the automation really runs.
 
 CASE 2 also asserts the *mechanism*, not just the symptom: the record is still
-selected as due at each later instant, and `_without_runs()` itself answers empty
-for it. Otherwise a passing case could mean "the date moved" or "the domain
-stopped matching", neither of which is the bug. And it fixes the rule's
-configuration and ticks again — the same fix that revives the rule in CASE 1 —
-to show the silence is in the key filter and not in the launch settings.
+selected as due, `_without_runs()` no longer drops it, the run it is answered
+with is re-armed `failed -> queued`, and the drain turns it into one workstream
+on the mock. Otherwise a passing case could mean "the date moved" or "the domain
+stopped matching". And it fixes the rule's configuration before the second tick,
+so the recovery is proven end to end rather than only in the queue.
 
 THE FAILURE IS A REAL ONE, NOT A FIXTURE WRITE
 
@@ -48,13 +49,13 @@ launches, so CASE 1 fixes the rule, drains, and drives the phase-two delivery �
 of running it (#5786). One workstream created on the mock is the proof the
 automation ran again; a second row in Odoo's own run table would not be.
 
-NO PRODUCT CODE, AND NO SECOND STATE LIST
+NO SECOND STATE LIST
 
-Nothing here changes `_without_runs()`, `_find_by_key()`, `_open_for_event()`,
-`_lock_for_retry()`, `action_retry()` or the unique constraint — the cases only
-call them and read the answer. Nor does this file declare a list of run states:
-if a fix ever needs one, `WINDOW_STATES` in `turnstone_automation_run.py` is the
-one that exists, and a second would be a second thing to keep true.
+This file declares no list of run states: `WINDOW_STATES` in
+`turnstone_automation_run.py` is the one that exists, and a second would be a
+second thing to keep true. It also does not reimplement the fix — it drives the
+real scanner, the real `_enqueue()`, the real `_lock_for_retry()` and the real
+drain, so what it proves is the product's behaviour and not a model of it.
 
 ONE CLASS, NAMED FOR THE TICKET'S TEST COMMAND
 
@@ -260,19 +261,23 @@ class TestScheduleWindowZero(TriggerScheduleCase):
 
     # -- CASE 2: a zero window is silenced forever ------------------------
 
-    def test_case_two_a_zero_window_never_refires_after_its_run_failed(self):
-        """`schedule_interval_minutes == 0`: one failed run silences the record.
+    def test_case_two_a_zero_window_refires_after_its_run_failed(self):
+        """`schedule_interval_minutes == 0`: a failed run is re-armed, not obeyed.
 
         There is no window, so `bucket` is the constant `0` and the key is
-        `schedule:<model>,<id>:0` for the life of the record. The record stays
-        due — the date is in the past and the domain still matches — so every
-        tick selects it, and `_without_runs()` drops it every time because a run
-        for that key exists. That run is `failed`: the automation has never run
-        and, without a person retrying the row by hand, never will, and nothing
-        on the rule says so.
+        `schedule:<model>,<id>:0` for the life of the record. A `failed` run for
+        that key must NOT mean "already fired for" (OTI-6020 measured what it
+        cost when it did): the event was not handled, so the next tick puts that
+        run back in the queue through `_lock_for_retry()` and the drain makes the
+        attempt — the same row, the same key, `attempt_count` incremented.
 
-        Measured at four later instants (an hour, a day, a month, a year) so the
-        claim is "never", not "not on the next tick".
+        Both halves are asserted, because either alone is a false pass:
+
+        * the *filter*: the record survives `_without_runs()` and reaches
+          `_enqueue()`, which is what a naive one-line fix also achieves; and
+        * the *re-arm*: the run `_enqueue()` hands back is `queued`, not
+          `failed`, so the drain can see it. OTI-6021 proved a run left `failed`
+          here is a run nothing will ever attempt.
         """
         rate = self._due_rate()
         rule = self._failing_rule(
@@ -282,9 +287,9 @@ class TestScheduleWindowZero(TriggerScheduleCase):
         )
         now = self._window_start(60)
 
-        run = self._fail_the_first_run(rule, now)
+        first = self._fail_the_first_run(rule, now)
         self.assertEqual(
-            run.idempotency_key,
+            first.idempotency_key,
             "schedule:%s,%s:0" % (rate._name, rate.id),
             "with no window the bucket is the constant 0, so the key is the "
             "record alone — it cannot change, so there is no next event",
@@ -292,58 +297,65 @@ class TestScheduleWindowZero(TriggerScheduleCase):
 
         schedule = self.env[SCHEDULE]
         model = self.env[rate._name]
-        for later in (
-            now + timedelta(hours=1),
-            now + timedelta(days=1),
-            now + timedelta(days=30),
-            now + timedelta(days=365),
-        ):
-            self.assertEqual(
-                self._bucket(rule, later), 0,
-                "a zero window has exactly one bucket, whenever the tick runs",
-            )
-            self.assertIn(
-                rate.id,
-                schedule._due_records(rule, model, "name", later).ids,
-                "the record is still due at %s — the date has not moved and the "
-                "domain still matches, so nothing but the key can silence it"
-                % later,
-            )
-            self.assertEqual(
-                self._silenced_by(rule, rate, 0), [],
-                "_without_runs() drops it: its only run for this key is `failed`, "
-                "and the key search has no state filter",
-            )
-            self.assertEqual(
-                self._tick(now=later).ids, [],
-                "so the scanner queues nothing at %s" % later,
-            )
-            # The cron's other half changes nothing either: a failed run is
-            # never picked up by the drain, so it cannot self-heal by retrying.
-            self.env[RUN]._drain_queue()
-            self._deliver()
-
-        # The decisive contrast with CASE 1: the *same* configuration fix, and
-        # the rule still never fires. So the silence is the key filter's, not a
-        # run-as setting's — the one thing a person would check first.
-        self._fix_and_launch(rule)
+        later = now + timedelta(hours=1)
         self.assertEqual(
-            self._tick(now=now + timedelta(days=1)).ids, [],
-            "with the rule correctly configured, the record is still answered "
-            "with its failed run rather than fired",
+            self._bucket(rule, later), 0,
+            "a zero window has exactly one bucket, whenever the tick runs",
         )
+        self.assertIn(
+            rate.id,
+            schedule._due_records(rule, model, "name", later).ids,
+            "the record is still due — the date has not moved and the domain "
+            "still matches, so only the key could silence it",
+        )
+        # The half a naive fix gets: the failed key no longer drops the record.
+        self.assertEqual(
+            self._silenced_by(rule, rate, 0), [rate.id],
+            "_without_runs() keeps the record: its only run for this key is "
+            "`failed`, and a failed run did not handle the event",
+        )
+
+        # The half a naive fix does NOT get: the run is re-armed, not obeyed.
+        # Still `failed` before the tick and configured correctly now, so the
+        # attempt the re-arm makes is the one that succeeds.
+        self._fix_and_launch(rule)
+        first.invalidate_recordset()
+        self.assertEqual(
+            first.state, "failed",
+            "nothing has touched the run yet — the tick is what re-arms it",
+        )
+
+        again = self._tick(now=later)
+        self.assertEqual(
+            again.ids, [first.id],
+            "the tick hands back the run it re-armed: same row, same key, "
+            "because one key is one run",
+        )
+        first.invalidate_recordset()
+        self.assertEqual(
+            first.state, "queued",
+            "and it is `queued`, not left `failed`: the drain only ever reads "
+            "`queued`, so a run returned still `failed` is one nothing will "
+            "ever attempt (OTI-6021's guard)",
+        )
+
         self.env[RUN]._drain_queue()
         self._deliver()
-
+        first.invalidate_recordset()
+        self.assertEqual(first.state, "done", first.error)
         self.assertEqual(
-            self._runs_of(rule).ids, [run.id],
-            "exactly one run for the rule, for a year of ticking with the rule "
-            "fixed — never a second attempt at the same record",
+            first.attempt_count, 1,
+            "the drain made a real attempt on the retried row",
         )
-        run.invalidate_recordset()
-        self.assertEqual(run.state, "failed", run.error)
         self.assertEqual(
-            self.mock.workstreams(), [],
-            "and the automation has never run once: the failed run is the only "
-            "one, and nothing re-fired the record",
+            len(self.mock.workstreams()), 1,
+            "and the automation finally ran: one workstream, from the run that "
+            "failed before anything was tried",
+        )
+
+        # One key, one run: the recovery re-uses the row, it does not open a
+        # second one.
+        self.assertEqual(
+            self._runs_of(rule).ids, [first.id],
+            "the record's event still has exactly one run",
         )
