@@ -312,14 +312,19 @@ class TurnstoneTriggerSchedule(models.AbstractModel):
     def _without_runs(self, rule, records, bucket):
         """`records` minus the ones this window's event has already handled.
 
-        "Handled" is `WINDOW_STATES`, imported from `turnstone_automation_run.py`
-        and not restated: it is the one list, `_window_duplicate()` reads the same
-        tuple for the same question, and a second one would be a second thing to
-        keep true. `failed` is deliberately absent from it — a failed run did not
-        handle the event — and that is OTI-6020's bug: this filter used to count
-        *any* run for the key as "already fired for", so with
-        `schedule_interval_minutes == 0` (the key is the record, forever) one
-        failure silenced the rule for that record permanently.
+        With no window (`bucket == 0`), "handled" is `WINDOW_STATES`, imported
+        from `turnstone_automation_run.py` and not restated: it is the one list,
+        `_window_duplicate()` reads the same tuple for the same question, and a
+        second one would be a second thing to keep true. `failed` is deliberately
+        absent from it — a failed run did not handle the event — and that is
+        OTI-6020's bug: this filter used to count *any* run for the key as
+        "already fired for", so one failure silenced the rule for that record
+        permanently (the key is the record, forever, when there is no window).
+
+        With a window (`bucket != 0`), a run of any state still means "this
+        window's event is this run". The next bucket mints a new key and fires a
+        new run, so a failure there costs one window and self-heals — which is
+        why that path is left exactly as it was.
 
         Dropping the `failed` key is not the whole fix (OTI-6021 measured that):
         the record then reaches `_enqueue()`, which answers it with the failed
@@ -341,11 +346,21 @@ class TurnstoneTriggerSchedule(models.AbstractModel):
         if not records:
             return records
         keys = [self.event_key(record, bucket) for record in records]
-        taken = self.env["turnstone.automation.run"].sudo().search([
+        domain = [
             ("automation_id", "=", rule.id),
             ("idempotency_key", "in", keys),
-            ("state", "in", list(WINDOW_STATES)),
-        ]).mapped("idempotency_key")
+        ]
+        if not bucket:
+            # Only the no-window bucket is narrowed to `WINDOW_STATES`. With a
+            # window, a run of ANY state still means "this window's event is
+            # this run" — the next bucket mints a new key and fires a new run,
+            # so a failure costs one window and self-heals — and leaving that
+            # path exactly as it was is what makes `window > 0` provably
+            # unchanged (OTI-6020's CASE 1 asserts it, and does not need editing).
+            domain.append(("state", "in", list(WINDOW_STATES)))
+        taken = self.env["turnstone.automation.run"].sudo().search(
+            domain
+        ).mapped("idempotency_key")
         if not taken:
             return records
         already = set(taken)
