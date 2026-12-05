@@ -175,6 +175,20 @@ globalThis.__otiRpc = async (route, params) => {
 globalThis.__otiStorage = null; // assigned below, before either module loads
 globalThis.__otiHooks = { willStart: [], unmount: [] };
 
+//: What the module bound to the window, through `browser.addEventListener`.
+//: `setup()` binds `pagehide` (the back/forward-cache teardown) and
+//: `onWillUnmount` unbinds it; nothing in the flow dispatches one, but the seam
+//: has to exist or `setup()` throws before step 1 ever runs.
+const WINDOW_LISTENERS = {};
+globalThis.__otiWindowListeners = {
+    add(name, fn) {
+        (WINDOW_LISTENERS[name] ||= []).push(fn);
+    },
+    remove(name, fn) {
+        WINDOW_LISTENERS[name] = (WINDOW_LISTENERS[name] || []).filter((f) => f !== fn);
+    },
+};
+
 const STUBS = {
     "@odoo/owl": `
         // Owl's \`useState\` is identity here for the same reason the folding
@@ -224,7 +238,18 @@ const STUBS = {
             );
     `,
     "@web/core/user": `export const user = { userId: globalThis.__otiUid };`,
-    "@web/core/browser/browser": `export const browser = { localStorage: globalThis.__otiStorage };`,
+    "@web/core/browser/browser": `
+        // The real object is Odoo's window seam: every window method bound, so a
+        // component that binds a window listener can be driven without a window.
+        // This is the smallest version of that — localStorage, and
+        // add/removeEventListener wired to the harness's own listener table, the
+        // same shape `test_keepalive_design.py` uses.
+        export const browser = {
+            localStorage: globalThis.__otiStorage,
+            addEventListener: (name, fn) => globalThis.__otiWindowListeners.add(name, fn),
+            removeEventListener: (name, fn) => globalThis.__otiWindowListeners.remove(name, fn),
+        };
+    `,
 };
 
 const dataUrl = (source) =>
