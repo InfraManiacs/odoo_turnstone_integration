@@ -73,8 +73,21 @@
                  because the subject is rendered by the same engine as the body
                  — two engines would be two sets of placeholders to keep in
                  step, and an administrator editing this form would have to
-                 know which field used which. -->
-            <field name="subject">Turnstone approval waiting: <t t-out="tool"/></field>
+                 know which field used which.
+
+                 The subject's QWeb is ESCAPED here (`&lt;t …&gt;`), and that
+                 is load-bearing, not tidiness: `subject` is a plain Char
+                 field, so a `<t>` element inside it is mixed content that
+                 Odoo's import RELAXNG schema (`import_xml.rng`) refuses — the
+                 whole module fails to install (`Element odoo has extra
+                 content: data`), which is how OTI-6065 was found. The
+                 renderer un-escapes it: `_notice_part()` reads the field as a
+                 string and parses it with `html.fragment_fromstring()`, so the
+                 text becomes the `<t t-out="tool"/>` element again at render
+                 time and the tool name is substituted exactly as before.
+                 Edit it the same way — escaped — or the module stops
+                 installing. -->
+            <field name="subject">Turnstone approval waiting: &lt;t t-out="tool"/&gt;</field>
             <field name="use_default_to" eval="False"/>
             <field name="auto_delete" eval="False"/>
             <!-- lang=None: rendered in the language of whoever renders it, which

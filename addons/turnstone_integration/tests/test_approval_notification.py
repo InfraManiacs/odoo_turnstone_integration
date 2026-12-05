@@ -358,7 +358,7 @@ class TestApprovalNotification(NotificationCase):
         )
         self.assertEqual(len(self.notices()), 1, "the guarding row was duplicated")
 
-
+    def test_a_different_cycle_is_a_new_decision(self):
         """Criterion 2, the other side: a DIFFERENT cycle is a new decision.
 
         The guard is per cycle, not per session — otherwise an automation that

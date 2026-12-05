@@ -1114,6 +1114,14 @@ class TurnstoneApproval(models.TransientModel):
         Group membership is read through ``sudo()``: the audience is a property
         of the installation's configuration, and the notice is rendered by a
         cron whose own user is not in the group.
+
+        ``user_ids``, not ``users``: Odoo 19 renamed the group's user relation
+        (``res.groups.users`` does not exist any more), and reading the old
+        name raised ``AttributeError`` for every caller — which is what the
+        whole notice suite hit the moment OTI-6065 let the module install at
+        all. Used here rather than ``all_user_ids`` because the audience is
+        "explicitly an administrator", and the group already implies the user
+        group; nobody becomes an audience by implication.
         """
         group = self.env.ref(
             "turnstone_integration.group_turnstone_manager",
@@ -1129,7 +1137,7 @@ class TurnstoneApproval(models.TransientModel):
         configured = self._notice_automation_user()
         recipients = self.env["res.users"]
         skipped = self.env["res.users"]
-        for member in group.sudo().users.filtered("active"):
+        for member in group.sudo().user_ids.filtered("active"):
             if configured and member == configured:
                 # Not a person: no notification, no email, no "why did I get
                 # this" from a machine identity.
