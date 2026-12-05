@@ -86,6 +86,16 @@ TARGET_MODEL_REQUIRED_FOR = (
     "chatter_message", "schedule",
 )
 
+#: The schedule scanner cron's xmlid. Owned by `data/ir_cron.xml`, and named
+#: here because this model's form is where an administrator is told whether the
+#: scanner is switched on (OTI-6191): the view cannot resolve an xmlid at all,
+#: and a second copy typed into it would drift. The note's test asserts this
+#: resolves to the row whose code is `_run_due_schedules()`, so a rename fails a
+#: test rather than silently pointing the form at somebody else's job.
+SCHEDULE_SCANNER_CRON_XMLID = (
+    "turnstone_integration.ir_cron_turnstone_run_schedules"
+)
+
 # ---------------------------------------------------------------------------
 # Inbound webhooks (#5755)
 # ---------------------------------------------------------------------------
@@ -363,6 +373,18 @@ class TurnstoneAutomation(models.Model):
              "becoming an outage. Records over the ceiling are left for the "
              "next tick, not dropped.",
     )
+    # Not a column, on purpose (OTI-6191): this is a fact about `ir.cron`'s row,
+    # not about this rule, so there is nothing to store and no schema change to
+    # ship. It also has no dependencies — the cron is switched on outside this
+    # model — which is what makes Odoo compute it on each read instead of
+    # caching the first answer for the rest of the request.
+    schedule_scanner_active = fields.Boolean(
+        string="Schedule Scanner Running",
+        compute="_compute_schedule_scanner_active",
+        help="Whether the scheduled action that walks due records is switched "
+             "on. With it off, a schedule rule queues nothing, however "
+             "correct it is.",
+    )
 
     # -- counters -----------------------------------------------------------
     run_count = fields.Integer(readonly=True, copy=False, default=0)
@@ -516,6 +538,35 @@ class TurnstoneAutomation(models.Model):
                     "name": rec.name, "field": field_name,
                     "model": rec.target_model_id.name, "type": field.type,
                 })
+
+    # -- the scanner's own state, which the rule can be silent about --------
+
+    @api.depends()
+    def _compute_schedule_scanner_active(self):
+        """Whether this database's schedule scanner is actually switched on.
+
+        A `schedule` rule and the cron that fires it are two different rows, and
+        before OTI-6191 nothing said so anywhere: the cron ships
+        `active="False"` (data/ir_cron.xml explains why), an administrator
+        wrote a schedule rule, and on a fresh install nothing ever fired — no
+        error, no hint. `data/ir_cron.xml`'s comment promised that "the rule's
+        own form says so"; this field is how the form can.
+
+        Read as `sudo()`, and only this one boolean comes back: `ir.cron` is
+        Settings-only (`base.group_system`) while a rule's form belongs to this
+        module's Administrators, who need not have Settings — so the note has
+        to be visible to somebody who could not read the cron row themselves.
+        A boolean about a job the note names out loud is not a disclosure; the
+        row's interval, user and code stay unreadable to them.
+
+        A missing row reads as "not active" rather than raising: a form must
+        render, and an administrator repairs a missing row by updating the
+        module.
+        """
+        cron = self.env.ref(SCHEDULE_SCANNER_CRON_XMLID, raise_if_not_found=False)
+        active = bool(cron and cron.sudo().active)
+        for rec in self:
+            rec.schedule_scanner_active = active
 
     @api.constrains("trigger_type", "target_model_id")
     def _check_target_model(self):
