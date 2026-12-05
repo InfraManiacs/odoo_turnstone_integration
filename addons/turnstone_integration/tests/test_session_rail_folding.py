@@ -268,7 +268,7 @@ const STUBS = {
         // component that binds a window listener can be driven without a window.
         // This is the smallest version of that — localStorage, and
         // add/removeEventListener wired to the harness's own listener table, the
-        // same shape `test_keepalive_design.py` uses.
+        // same shape \`test_keepalive_design.py\` uses.
         export const browser = {
             localStorage: globalThis.__otiStorage,
             addEventListener: (name, fn) => globalThis.__otiWindowListeners.add(name, fn),
