@@ -1,9 +1,9 @@
-"""The obvious `_without_runs()` fix is a no-op — measured, so nobody ships it.
+"""The obvious `_without_runs()` fix is a no-op — and this file still says why.
 
-THE BUG, AND THE FIX THAT LOOKS LIKE THE FIX
+THE BUG, THE FIX THAT LOOKS LIKE THE FIX, AND THE FIX THAT IS THE FIX
 
-`turnstone_trigger_schedule._without_runs()` drops every record that already has
-a run for this window's idempotency key:
+`turnstone_trigger_schedule._without_runs()` used to drop every record that
+already had a run for this window's idempotency key:
 
     taken = run.search([
         ("automation_id", "=", rule.id),
@@ -13,16 +13,15 @@ a run for this window's idempotency key:
 **No state filter.** With `schedule_interval_minutes > 0` that self-heals at the
 next bucket, because the next window mints a new key. With
 `schedule_interval_minutes == 0` the key is `schedule:<model>,<id>:0` forever, so
-a record whose only run is `failed` is "already fired for" permanently, and the
-scanner never looks at it again. (That is the bug; `TestScheduleWindowZero` is
-where it is proven.)
+a record whose only run is `failed` was "already fired for" permanently, and the
+scanner never looked at it again. That was the bug OTI-6020 measured and
+`TestScheduleWindowZero` is where it is proven and fixed.
 
-The fix a reader reaches for is one line: narrow the `taken` search to
-`WINDOW_STATES`, so a run that **failed** is not "already fired for". It reads
-as the whole fix, and it is not. This suite exists to stop the next worker
-writing it, believing it, and closing the ticket.
+The fix a reader reaches for is one line: narrow that `taken` search to
+`WINDOW_STATES`, so a run that **failed** is not "already fired for". It reads as
+the whole fix, and **it is not** — which is what this file exists to record.
 
-WHAT IT ACTUALLY DOES
+WHY UN-FILTERING ALONE IS NOT ENOUGH (the finding this file keeps)
 
 Dropping the `failed` key gets the record past `_without_runs()` — and that is
 the end of the effect. It reaches `_enqueue()`, which calls
@@ -34,52 +33,67 @@ written to `queued`. The drain searches `state = 'queued'`, so it never claims
 the run, never attempts it, and no prompt reaches the server. The run stays
 `failed` forever, exactly as before — only now the scan looks busier.
 
-The real fix re-arms the failed run through `_lock_for_retry()`
-(`failed → queued`), so the drain makes the attempt and `MAX_DRAIN_ATTEMPTS`
-still bounds it. That is OTI-6022, and this file is what tells it apart from the
-one-line version.
+**So the record must be re-armed, not merely un-filtered.** The real fix is two
+halves (OTI-6022):
 
-WHY THE NAIVE FIX IS MODELLED HERE, AND ONLY HERE
+1. `_without_runs()` narrows `taken` to `WINDOW_STATES`, **for bucket 0 only** —
+   the window that can never mint a new key. With a window the next bucket fires
+   a new run, so that path is left exactly as it was (OTI-6020's CASE 1 asserts
+   it and needed no edit).
+2. `_fire_rule()` takes the row `_enqueue()` answers with and, when it is still
+   `failed`, calls `_rearm_for_retry()` — `_lock_for_retry()`, then
+   `failed -> queued` — before returning it. `attempt_count` is not reset, so
+   `MAX_DRAIN_ATTEMPTS` still bounds it; at the ceiling the tick adds nothing and
+   the run stays `failed` with its reason for a person to read.
 
-A test cannot prove what a change that is not in the tree does unless it applies
-that change. So `_naive_without_runs()` below is a transcription of the product
-method with the one-line change in it, patched over the real method for the
-length of a case. The model lives in the test, never in `models/`: this ticket's
-deliverable is a measurement, and a product change would defeat it.
+Both halves are load-bearing, and the second is the one a one-line-fix author
+does not write. Anything that queues a `failed` run without moving it to
+`queued` has changed the bookkeeping and the outcome not at all.
 
-Everything downstream of the filter is the **product's own code** — the real
-`_fire_rule()` loop, the real `_enqueue()`, the real `_open_for_event()`, the
-real drain. Only the eight lines that decide "is this record taken" are
-modelled, which is exactly the boundary the fix is on.
+WHAT THIS FILE ASSERTS NOW, AND WHY IT IS THE POST-#6022 BASELINE
 
-THE GUARD THAT STAYS USEFUL AFTER THE REAL FIX LANDS
+This file is a **measurement** suite: it names the behaviour the naive fix is
+measured against, rather than testing a product promise of its own. OTI-6021
+wrote its two control cases against the *bug's baseline* — "the real scanner
+queues nothing" — and #6022 removed that baseline. They are therefore rewritten
+here to assert what replaced it, and they agree with OTI-6022's own
+`test_schedule_window_zero.py` from the other direction:
 
-`test_a_failed_run_returned_by_a_real_scan_means_the_naive_fix_went_in_alone`
-runs the **unpatched** scanner and asserts the invariant both correct
-implementations satisfy and the naive fix breaks:
+* ``test_the_control_the_real_scanner_rearms_the_record_once_with_the_same_key``
+  — the real scanner hands the record back **once**, as the **same row**, under
+  the **same key**, re-armed to `queued`; and
+* ``test_the_control_the_rearmed_record_is_drained_once_and_never_duplicated`` —
+  that queued row is the one the drain attempts, so the record is genuinely
+  retried, and it is still exactly **one** run for its key.
 
-    a run the scanner hands back was queued by it — never one that is still
-    `failed`
+Between them every claim the ticket impossible-to-miss list makes is asserted:
+*once* (a second tick adds nothing, and the key has exactly one run), *the same
+key* (asserted on both `_enqueue()`'s argument and the row's stored key), and
+*re-armed* (the state a scan returns is `queued`, never `failed`).
 
-- today (the scanner drops the record): no run is returned, so it holds;
-- OTI-6022, landed (the record is re-armed to `queued` before it is returned):
-  it holds, and the guard needed no edit;
-- the naive fix alone (the failed run comes back as "queued"): it fails, with
-  the sentence the naive-fix author needs to read.
+A control that only said "it is queued" would leave "queued how many times,
+under which key, and is the row it returns actually live" unasserted — which is
+precisely the defect class this file was written to catch, so all three are
+asserted explicitly rather than implied.
 
-That is what makes this suite RED-proof by construction without pinning
-today's behaviour: it is green for both acceptable states and red for the one
-that is not. The model cases below are the *explanation* of why; this case is
-the *guard*.
+The naive fix itself is **not modelled here any more**, and that is deliberate: a
+model of a change that is not in the tree measures a product that no longer
+exists, and OTI-6022's landed code would have to be patched *back out* for the
+model to mean what it used to. The finding survives where it is useful — in this
+docstring, and in the guard below — without a second, drifting copy of
+`_without_runs()`/`_fire_rule()` to keep true.
+
+ONE CLASS, NAMED FOR THE TEST COMMAND
+
+`--test-tags /turnstone_integration:TestScheduleNaiveFixIsNoop` matches a CLASS
+by name, so both cases are methods of one class. A filter naming a class that
+does not exist collects nothing and exits 0, so read the count and the case
+names in the log, not only the verdict.
 
 RUNNING IT
 
-    OTI_TEST_REQUIRE_TESTS=1 OTI_TEST_SUBNET=10.98.100.0/24 \\
+    OTI_TEST_REQUIRE_TESTS=1 OTI_TEST_SUBNET=<free /24> \\
         scripts/test-odoo.sh /turnstone_integration:TestScheduleNaiveFixIsNoop
-
-`--test-tags` matches a **class by name**, so one class — and read the count and
-the case names in the log, because a filter naming a class that does not exist
-collects nothing and exits 0.
 """
 
 from unittest.mock import patch
@@ -87,9 +101,6 @@ from unittest.mock import patch
 from odoo import fields
 from odoo.tests import tagged
 
-from odoo.addons.turnstone_integration.models.turnstone_automation_run import (
-    WINDOW_STATES,
-)
 from odoo.addons.turnstone_integration.models.turnstone_trigger_schedule import (
     TurnstoneTriggerSchedule,
 )
@@ -103,36 +114,6 @@ RATE = "res.currency.rate"
 #: rather than written as a bare `0` in the assertions because it is a claim
 #: about the key (`schedule:<model>,<id>:0`, forever), not a magic number.
 NO_WINDOW_BUCKET = 0
-
-
-def _naive_without_runs(self_model, rule, records, bucket):
-    """`_without_runs()` with the naive fix in it: `failed` keys are not "taken".
-
-    A transcription of the product method with **one** change — the `taken`
-    search is narrowed to `WINDOW_STATES`, so a run that failed for this bucket
-    stops counting as "already fired for". That is the entire fix a reader
-    reaches for, and it is applied here, in the test, so its effect can be
-    measured without shipping it.
-
-    Note what the filter also does, because it is not what its author means: a
-    `skipped` run is dropped from "taken" as well, for the same reason. Both are
-    states the scanner is right to treat as handled-so-far and wrong to treat as
-    permanently handled.
-    """
-    if not records:
-        return records
-    keys = [TurnstoneTriggerSchedule.event_key(record, bucket) for record in records]
-    taken = self_model.env[RUN].sudo().search([
-        ("automation_id", "=", rule.id),
-        ("idempotency_key", "in", keys),
-        ("state", "in", list(WINDOW_STATES)),
-    ]).mapped("idempotency_key")
-    if not taken:
-        return records
-    already = set(taken)
-    return records.filtered(
-        lambda record: TurnstoneTriggerSchedule.event_key(record, bucket) not in already
-    )
 
 
 @tagged("post_install", "-at_install")
@@ -192,10 +173,12 @@ class TestScheduleNaiveFixIsNoop(TriggerScheduleCase):
     def _spy_open_for_event(self):
         """Record every `_open_for_event()` answer. Returns `(patcher, log)`.
 
-        The step this suite has to *name* is "`_open_for_event()` returns the
-        existing failed run with `created=False`", and `created` is not visible
-        from outside: `_enqueue()` swallows it into a debug log line. A spy is
-        the only way to assert on the answer rather than on its consequence.
+        The step these controls have to *name* is "`_open_for_event()` answers
+        the existing failed run with `created=False`", and `created` is not
+        visible from outside: `_enqueue()` swallows it into a debug log line. A
+        spy is the only way to assert on the answer rather than on its
+        consequence — and the answer is what proves the key did **not** change
+        on the way to the re-arm.
         """
         original = type(self.env[RUN])._open_for_event
         seen = []
@@ -214,28 +197,34 @@ class TestScheduleNaiveFixIsNoop(TriggerScheduleCase):
 
         return patch.object(type(self.env[RUN]), "_open_for_event", spy), seen
 
-    def _naive_scan(self, now):
-        """One real scan with only `_without_runs()` replaced by the naive fix."""
-        schedule = type(self.env["turnstone.trigger.schedule"])
-        with patch.object(schedule, "_without_runs", _naive_without_runs):
-            return self._tick(now=now)
-
     def _runs_for_key(self, rule, key):
         return self.env[RUN].sudo().search([
             ("automation_id", "=", rule.id),
             ("idempotency_key", "=", key),
         ])
 
-    # -- the control: today, the filter is what stops the record ------------
+    # -- control 1: the record is queued once, as the same row, same key ----
 
-    def test_the_control_the_real_scanner_drops_the_record_before_enqueue_sees_it(self):
-        """The bug's mechanism, as the baseline the naive fix is measured against.
+    def test_the_control_the_real_scanner_rearms_the_record_once_with_the_same_key(self):
+        """The real scanner queues the record once, with the key it already held.
 
-        A record whose only run for this bucket is `failed` is dropped by
-        `_without_runs()`, so `_enqueue()` is never called at all — that is why
-        the one-line fix looks like it must help. The *bug* itself is
-        `TestScheduleWindowZero`'s subject; this case exists so the next one can
-        say "the difference is the filter and nothing else".
+        This case used to assert the **bug's baseline** — \"the real scanner
+        queues nothing\", because `_without_runs()` dropped the record before
+        `_enqueue()` ever saw it. OTI-6022 removed that baseline, so what is
+        asserted now is what replaced it, in the terms the finding is written in:
+
+        * the scan reaches `_enqueue()` **once**, for this one record;
+        * it presents **the same key** the failed run already holds — the record
+          plus its (absent) window, unchanged;
+        * `_open_for_event()` answers the **same row** with `created=False`, so
+          no second run is opened: one key is one run, always (OTI-5991); and
+        * what comes back is that row **re-armed to `queued`**, never still
+          `failed` — which is the half the one-line filter could not produce and
+          the reason this file exists at all.
+
+        Then a second tick in the same (and only) bucket adds nothing, because
+        the re-armed run now holds the key and `queued` is in `WINDOW_STATES`.
+        That is *once* in the scanner's own terms, not merely one row on disk.
         """
         rule = self._rule()
         record = self._rate()
@@ -246,182 +235,148 @@ class TestScheduleNaiveFixIsNoop(TriggerScheduleCase):
         self.assertEqual(
             run.idempotency_key, key,
             "with no window the key is the record, so this failed run is what "
-            "every later tick would have to answer to",
+            "every later tick has to answer to",
         )
 
         patcher, seen = self._spy_open_for_event()
         with patcher:
             again = self._tick(now=now)
 
-        self.assertEqual(again.ids, [], "the real scanner queues nothing")
         self.assertEqual(
-            seen, [],
-            "and `_enqueue()` is never reached: `_without_runs()` dropped the "
-            "record before the loop that calls it",
+            len(seen), 1,
+            "the real scanner reaches `_enqueue()` exactly once: the narrow "
+            "filter kept the one due record and there is one of them",
+        )
+        self.assertEqual(
+            seen[0]["key"], key,
+            "and it presents the same key the failed run already holds — the "
+            "record plus its (absent) window, unchanged. `_without_runs()` "
+            "un-filtering it did not mint a new event.",
+        )
+        self.assertEqual(
+            seen[0]["run"], run.id,
+            "`_open_for_event()` answered with the existing row, not a new one: "
+            "one key is one run, always (OTI-5991)",
+        )
+        self.assertFalse(
+            seen[0]["created"],
+            "`created=False` is the contract for `this event already has its "
+            "row`, and it is why un-filtering alone wrote nothing to `queued`",
+        )
+        self.assertEqual(
+            seen[0]["state"], "failed",
+            "the row `_enqueue()` answered with was still `failed` at that "
+            "point — the re-arm happens at the call site, after the answer",
         )
 
-    # -- the naive fix: it gets past the filter, and no further -------------
+        self.assertEqual(
+            again.ids, [run.id],
+            "the real scanner queues the record, once — the same run it was "
+            "answered with, now re-armed. It used to return nothing here.",
+        )
+        run.invalidate_recordset()
+        self.assertEqual(
+            run.state, "queued",
+            "re-armed `failed -> queued` through `_lock_for_retry()`: a row "
+            "left `failed` is one the drain never reads, which is the whole of "
+            "the finding this file records",
+        )
+        self.assertEqual(
+            set(again.mapped("state")), {"queued"},
+            "and every run a scan returns is live for the drain — a run that "
+            "came back still `failed` would be claiming an event nothing will "
+            "ever attempt",
+        )
+        self.assertEqual(
+            self._runs_for_key(rule, key).ids, [run.id],
+            "still the record's only run for that key — `once` means one row, "
+            "not one row per tick",
+        )
 
-    def test_the_naive_fix_does_reach_enqueue_with_the_same_key(self):
-        """Step 1 of the proof: the filter drops the `failed` key, so it is handed over.
+        # The "once", in the scanner's own terms: the re-armed run now holds the
+        # key in a state `_without_runs()` counts, so the next tick queues
+        # nothing. This is not the bug coming back — it is the run being already
+        # on its way, which is exactly what the filter is for.
+        self.assertEqual(
+            self._tick(now=now).ids, [],
+            "a second tick adds nothing: the re-armed run holds the key, and "
+            "`queued` is one of `WINDOW_STATES`",
+        )
+        self.assertEqual(
+            self._runs_for_key(rule, key).ids, [run.id],
+            "so the record still has exactly one run after two ticks",
+        )
 
-        Under the naive fix the record survives `_without_runs()` and reaches
-        `_enqueue()` — with **the same** idempotency key the failed run already
-        holds. That is the whole of what the one-line change buys, and it is why
-        the next step decides the outcome.
+    # -- control 2: that run is drained once, and never duplicated ---------
+
+    def test_the_control_the_rearmed_record_is_drained_once_and_never_duplicated(self):
+        """The re-armed row is the one the drain attempts — and it is still one run.
+
+        This case replaces "the naive fix queues nothing at all, so the drain
+        never attempts the record" (:344). With the record re-armed, the drain
+        **does** claim it, and that is the observable difference between the
+        shipped fix and the one-line filter: `_drain_queue()` searches
+        `state = 'queued'` only, so a run left `failed` is invisible to it.
+
+        The attempt still fails — the rule is still "whoever triggered it" with
+        nobody behind the crank, and this ticket's fixture deliberately leaves it
+        that way — so `attempt_count` is still 0, because `_fail_run()` refuses
+        before anything is tried and counts nothing. The proof that it was
+        attempted at all is `_drain_queue()`'s return value: the run it claimed
+        and handed to `_attempt_launch()`. A green here cannot mean "nothing
+        fired": the row is re-armed, claimed and refused, in that order.
         """
         rule = self._rule()
         record = self._rate()
         now = fields.Datetime.now()
         run = self._failed_schedule_run(rule, record, now)
         key = run.idempotency_key
-        before = len(self._runs_for_key(rule, key))
 
-        patcher, seen = self._spy_open_for_event()
-        with patcher:
-            again = self._naive_scan(now)
-
-        self.assertEqual(len(seen), 1, "the record reached `_enqueue()`")
+        rearmed = self._tick(now=now)
         self.assertEqual(
-            seen[0]["key"], key,
-            "and it presented the same key the failed run holds — the record "
-            "plus its (absent) window, unchanged",
+            rearmed.ids, [run.id],
+            "the real scanner re-arms the record's failed run rather than "
+            "dropping it — this is the baseline the naive fix never reached",
         )
-        self.assertEqual(
-            again.ids, [run.id],
-            "the scan hands back the failed run as its answer, which is what a "
-            "naive-fix author reads as \"it fired\"",
-        )
-        self.assertEqual(
-            len(self._runs_for_key(rule, key)), before,
-            "but no second run was created: one key is one run, always",
-        )
+        run.invalidate_recordset()
+        self.assertEqual(run.state, "queued", "and that is what makes it visible")
 
-    def test_open_for_event_answers_the_failed_run_with_created_false(self):
-        """Step 2: `_find_by_key()` finds the failed run, so nothing is created.
-
-        `_find_by_key()` has no state filter on purpose (OTI-5991) — a failed
-        run **is** this event's run — so `_open_for_event()` answers
-        `(the failed run, False)`. `created=False` is the contract for "this
-        event already has its row"; `_enqueue()` obeys it and writes nothing.
-        """
-        rule = self._rule()
-        record = self._rate()
-        now = fields.Datetime.now()
-        run = self._failed_schedule_run(rule, record, now)
-
-        patcher, seen = self._spy_open_for_event()
-        with patcher:
-            self._naive_scan(now)
-
-        self.assertEqual(len(seen), 1)
-        self.assertEqual(seen[0]["run"], run.id, "the answer is the existing row")
-        self.assertFalse(
-            seen[0]["created"],
-            "`_open_for_event()` returned `created=False`: the record was not "
-            "opened as an event, it was answered with the run it already had",
-        )
-        self.assertEqual(
-            seen[0]["state"], "failed",
-            "and that run is still `failed` — nothing moved it",
-        )
-
-    def test_nothing_is_queued_so_the_drain_never_attempts_the_record(self):
-        """Step 3: nothing is `queued`, so the drain never looks at the run again.
-
-        This is the consequence the one-line fix is supposed to produce and does
-        not. `_drain_queue()` searches `state = 'queued'` only, so a run left
-        `failed` is invisible to it: no attempt, no session, no prompt, no
-        change of state. The record is exactly as silenced as before the fix.
-        """
-        rule = self._rule()
-        record = self._rate()
-        now = fields.Datetime.now()
-        run = self._failed_schedule_run(rule, record, now)
-
-        self._naive_scan(now)
-
-        self.assertFalse(
-            self.env[RUN].sudo().search([("state", "=", "queued")]),
-            "the naive fix queues nothing at all",
-        )
         attempted = self.env[RUN]._drain_queue()
         self.assertEqual(
-            attempted.ids, [],
-            "and the drain has nothing to attempt: it only ever reads `queued`",
+            attempted.ids, [run.id],
+            "so the drain does attempt the record: same row, same key. Under "
+            "the one-line filter this list was empty and the record was as "
+            "silenced as before.",
         )
-        self.assertEqual(
-            self.mock.workstreams(), [],
-            "so the record's prompt never reaches the server, however many "
-            "ticks run",
-        )
-
         run.invalidate_recordset()
         self.assertEqual(
             run.state, "failed",
-            "the run is still `failed` with its original reason — the one-line "
-            "fix changed the scanner's bookkeeping and the outcome not at all",
-        )
-        self.assertEqual(run.attempt_count, 0, "and counted no attempt")
-
-    # -- the guard: red for the naive fix alone, green for both real states --
-
-    def test_a_failed_run_returned_by_a_real_scan_means_the_naive_fix_went_in_alone(self):
-        """The invariant a correct scanner keeps: it never hands back a dead run.
-
-        A scan's return value means "these runs were queued for these events".
-        Two implementations satisfy that, and both are green here:
-
-        * the scanner drops the record because its run is `failed` (today); and
-        * the scanner re-arms the failed run to `queued` before returning it,
-          through `_lock_for_retry()` (OTI-6022).
-
-        The naive fix satisfies neither: it returns the failed run as if it had
-        queued it. So this case fails for exactly the change this ticket exists
-        to refute, and needs no edit when the real fix lands.
-        """
-        rule = self._rule()
-        record = self._rate()
-        now = fields.Datetime.now()
-        run = self._failed_schedule_run(rule, record, now)
-
-        # Rule out a vacuous pass: the record must be genuinely due, and the
-        # failed run must hold exactly the key the scan would fire it under.
-        # Otherwise "nothing came back failed" could simply mean "nothing was
-        # ever a candidate".
-        due = self.env["turnstone.trigger.schedule"]._due_records(
-            rule, self.env[RATE], rule.schedule_date_field, now,
+            "it is refused again, by the same misconfiguration this fixture "
+            "built in — the fix makes the record retryable, it does not make a "
+            "\"whoever triggered it\" rule runnable unattended",
         )
         self.assertEqual(
-            due.ids, [record.id],
-            "the record is due, so the scan genuinely considered it",
+            run.attempt_count, 0,
+            "`_fail_run()` refuses before anything is tried and deliberately "
+            "counts nothing, so `MAX_DRAIN_ATTEMPTS` is not spent on a refusal "
+            "that never reached the server",
         )
         self.assertEqual(
-            run.idempotency_key,
-            TurnstoneTriggerSchedule.event_key(record, NO_WINDOW_BUCKET),
-            "and the failed run holds the key this record would be fired under",
+            self.mock.workstreams(), [],
+            "and nothing reached the server: the refusal happens before any HTTP, "
+            "so this is a retry that was made, not a prompt that was delivered",
         )
 
-        returned = self._tick(now=now)
-
-        offenders = returned.filtered(lambda candidate: candidate.state == "failed")
-        self.assertFalse(
-            offenders,
-            "The scanner returned run %(run)s as one of the runs it queued, and "
-            "that run is still `failed` with key %(key)s. The run still exists "
-            "with key %(key)s and `_open_for_event` returns it; dropping the "
-            "failed key from the scanner does not re-queue it. "
-            "Either re-arm it through `_lock_for_retry()` (failed -> queued) so "
-            "the drain makes the attempt, or leave the record dropped — a run "
-            "that comes back `failed` is a run nothing will ever attempt."
-            % {
-                "run": ",".join(str(run_id) for run_id in offenders.ids),
-                "key": run.idempotency_key,
-            },
+        # The "never duplicated" half: two ticks and a drain later, the record's
+        # event still has exactly one run. A re-arm that opened a fresh row, or
+        # a filter that let the same key through twice, would show up here.
+        self.assertEqual(
+            self._runs_for_key(rule, key).ids, [run.id],
+            "the record's event still has exactly one run — the recovery "
+            "re-uses the row, it does not open a second one",
         )
-        if returned:
-            self.assertEqual(
-                set(returned.mapped("state")), {"queued"},
-                "anything the scanner returns must be queued for the drain — "
-                "that is what returning it claims",
-            )
+        self.assertEqual(
+            self.env[RUN].sudo().search([("automation_id", "=", rule.id)]).ids,
+            [run.id],
+            "and the rule has no other run at all, on any key",
+        )
