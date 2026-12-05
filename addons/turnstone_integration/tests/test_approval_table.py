@@ -63,6 +63,7 @@ from odoo.tests import TransactionCase, loader, new_test_user, tagged
 from odoo.addons.turnstone_integration.models.turnstone_approval import (
     NOT_ASSESSED,
     _ID_WIDTH,
+    _MANY2ONE,
 )
 
 APPROVAL = "turnstone.approval"
