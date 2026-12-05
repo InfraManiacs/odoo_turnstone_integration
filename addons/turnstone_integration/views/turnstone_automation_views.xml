@@ -137,6 +137,16 @@
                                     authenticates a delivery; the key alone reaches nothing.
                                 </div>
                             </div>
+                            <field name="schedule_scanner_active" invisible="1"/>
+                            <div colspan="2" class="alert alert-warning mb-0" role="alert"
+                                 invisible="trigger_type != 'schedule' or schedule_scanner_active">
+                                <strong>This rule will not fire yet.</strong>
+                                The scheduled action that reads due records —
+                                <em>Turnstone: fire due automation schedules</em>, under
+                                Settings › Technical › Scheduled Actions — ships switched off on a
+                                fresh database, and a schedule rule qualifies for no run while it
+                                stays off. An administrator with Settings turns it on there.
+                            </div>
                             <field name="schedule_date_field"
                                    invisible="trigger_type != 'schedule'"
                                    placeholder="date_deadline"/>

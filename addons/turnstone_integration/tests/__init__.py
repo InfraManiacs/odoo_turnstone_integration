@@ -30,6 +30,7 @@ from . import test_queued_state
 from . import test_retry_failed_run
 from . import test_retry_on_transient_404
 from . import test_schedule_naive_fix_is_noop
+from . import test_schedule_scanner_note
 from . import test_schedule_window_zero
 from . import test_send_idempotency
 from . import test_session_archive
