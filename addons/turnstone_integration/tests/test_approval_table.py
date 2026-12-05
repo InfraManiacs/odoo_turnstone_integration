@@ -57,6 +57,7 @@ import json
 from lxml import etree
 
 from odoo.exceptions import AccessError, UserError
+from odoo.models import MAGIC_COLUMNS
 from odoo.tests import TransactionCase, loader, new_test_user, tagged
 
 from odoo.addons.turnstone_integration.models.turnstone_approval import (
@@ -1098,11 +1099,15 @@ class TestApprovalTable(ApprovalCase):
         `create_uid` / `write_uid` are excluded on purpose and it is not a
         loophole: they are the audit columns of the (always empty) transient
         table, no view declares them, and a row built by `_rows_for()` never
-        carries them — so they can never reach a specification.
+        carries them — so they can never reach a specification. They are named
+        by Odoo's own `MAGIC_COLUMNS` rather than a hand-written list, because
+        a field's `automatic` attribute is not exposed on the field object in
+        Odoo 19 (`orm/fields.py` keeps it private) — this case errored on the
+        first run for exactly that reason.
         """
         declared = {
             name for name, field in self.env[APPROVAL]._fields.items()
-            if field.type == "many2one" and not field.automatic
+            if field.type == "many2one" and name not in MAGIC_COLUMNS
         }
         self.assertEqual(declared, set(_MANY2ONE),
                          "_MANY2ONE must be exactly the model's named many2ones")
