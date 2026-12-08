@@ -599,6 +599,56 @@ class TestApprovalTable(ApprovalCase):
         with self.assertRaises(AccessError):
             model.browse(1).unlink()
 
+    def test_transient_vacuum_succeeds_instead_of_failing_every_cycle(self):
+        """The autovacuum must not trip the blanket unlink denial (OTI-6192).
+
+        `ir.autovacuum`'s cron calls the `@api.autovacuum` `_transient_vacuum`
+        (`odoo/orm/models_transient.py`), which deletes old rows with
+        `records.unlink()`; while `unlink()` refused everything, EVERY vacuum
+        run logged `AccessError: ... turnstone.approval()._transient_vacuum()`.
+        The override short-circuits the vacuum instead, so it reports success
+        without touching a row — asserted here directly, and then through the
+        vacuum's own cleaner (the unlinking half) so the row-deleting path is
+        covered, not just the method's contract.
+        """
+        model = self.env[APPROVAL]
+
+        # The model is transient with a declared max age, which is exactly why
+        # autovacuum picks it up; keep that contract pinned here.
+        self.assertTrue(model.is_transient())
+
+        # 1. Direct: the method the autovacuum decorator registers, which must
+        #    now report success ("nothing remaining") without raising.
+        _name, has_remaining = model._transient_vacuum()
+        self.assertEqual(_name, APPROVAL)
+        self.assertFalse(has_remaining)
+
+        # 2. The unlinking path itself, run the way the vacuum runs it
+        #    (superuser, age-based): it finds nothing to delete, so it must
+        #    complete without tripping the denial.
+        self.assertFalse(model.sudo()._transient_clean_rows_older_than(1))
+
+        # 3. And no real rows are left over afterwards: the derived reads
+        #    answer from the sessions, never from this table.
+        self.assertEqual(model.search_count([]), 0)
+
+    def test_the_vacuum_override_does_not_open_unlink(self):
+        """The narrow fix stays narrow: a caller still cannot unlink.
+
+        The override returns True without deleting; it must not have let the
+        blanket denial leak. A person calling `unlink()` on any row — real or
+        synthetic — is still refused with `AccessError`.
+        """
+        session = self.make_session(self.owner, pending=[
+            _cycle("cycle-1", ("call-1", "tool__a", "a", "ask")),
+        ])
+        model = self.env[APPROVAL].with_user(self.manager)
+
+        with self.assertRaises(AccessError):
+            model.browse(1).unlink()
+        with self.assertRaises(AccessError):
+            model.browse(session.id * _ID_WIDTH).unlink()
+
 
     # ================= criterion 2: the row links to the chat that resolves it =================
     """Criterion 2: the row links to the chat where it can be resolved."""

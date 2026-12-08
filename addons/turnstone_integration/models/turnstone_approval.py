@@ -719,6 +719,23 @@ class TurnstoneApproval(models.TransientModel):
         """Refused: a row goes away when the approval does."""
         self._deny_write("unlink")
 
+    def _transient_vacuum(self):
+        """Report the vacuum done without unlinking anything.
+
+        Odoo's autovacuum (`ir_autovacuum._transient_clean_rows_older_than`)
+        deletes this model's rows with `records.unlink()`, which `unlink()`
+        above refuses for a person — and so refused the vacuum itself, logging
+        an AccessError every cycle (OTI-6192). That blanket denial is right for
+        a caller and wrong for the ORM's own GC.
+
+        Short-circuiting here is the narrow fix: the table never holds a row
+        worth vacuuming (every read is derived from the sessions — see the
+        `_transient_max_hours` docstring above), and nothing else calls
+        `unlink()`, so there is no reason to weaken it. The vacuum reports
+        success with no rows touched, and the cron history stays clean.
+        """
+        return True
+
     # -- what a person does with a row -------------------------------------
 
     def action_transcript(self):
