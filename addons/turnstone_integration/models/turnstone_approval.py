@@ -251,16 +251,38 @@ def _notice_bus_message(values):
     automation parked on an approval was invisible, and a notice you only see
     if you are already looking at the approvals table is nearly as invisible.
 
-    The message is the statement and the tool, because those are what a person
-    triaging from a toast needs. It is NOT the preview: that is untrusted tool
+    The toast names all four facts the spec (OTI-5982 path 2) asks for —
+    automation, run, tool and intent — because an admin triaging from a toast
+    with more than one automation running cannot tell WHICH automation is
+    stuck from the tool alone, and that is the complaint this feature exists to
+    answer. It stays ONE line and is NOT the preview: that is untrusted tool
     arguments and belongs in the mail's second page, not in a one-line toast.
     """
+    automation = (values.get("automation") or "").strip()
+    run = (values.get("run") or "").strip()
+    tool = values.get("tool") or _("a tool")
+    statement = values.get("statement") or ""
+
+    if automation and run:
+        title = _("Turnstone approval waiting: %(automation)s") % {
+            "automation": automation,
+        }
+        message = _("run %(run)s is waiting on %(tool)s. %(statement)s") % {
+            "run": run,
+            "tool": tool,
+            "statement": statement,
+        }
+    else:
+        # A session with no automation or run behind it (interactive, or a
+        # name that did not resolve): name what we do know, never something
+        # false.
+        title = _("Turnstone approval waiting: %(tool)s") % {"tool": tool}
+        message = statement
+
     return {
         "type": "warning",
-        "title": _("Turnstone approval waiting: %(tool)s") % {
-            "tool": values.get("tool") or _("a tool"),
-        },
-        "message": values.get("statement") or "",
+        "title": title,
+        "message": message,
         "sticky": False,
     }
 

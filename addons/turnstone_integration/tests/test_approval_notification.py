@@ -60,6 +60,7 @@ from odoo.tests import TransactionCase, new_test_user, tagged
 
 from odoo.addons.turnstone_integration.models.turnstone_approval import (
     NOTICE_NOT_ASSESSED,
+    _notice_bus_message,
 )
 
 APPROVAL = "turnstone.approval"
@@ -310,6 +311,52 @@ class TestApprovalNotification(NotificationCase):
             "the same value the table's row shows",
         )
         self.assertIn("2026-06-01", values["waiting_since_text"])
+
+    def test_the_toast_names_the_automation_run_tool_and_intent(self):
+        """OTI-6194: the toast identifies WHICH automation is stuck.
+
+        The spec for the waiting notice (OTI-5982 path 2) asks it to name
+        automation, run, tool and intent; the email already did, but the toast
+        named only the tool and the intent, so an admin triaging from it with
+        more than one automation running could not tell which one was parked.
+        This case pins the toast payload (`_notice_bus_message`, which is what
+        `_bus_send` carries as the bus message's `value`) against a fixture
+        whose session has a rule AND a run behind it: all four facts must be in
+        the title or the message, still ONE line, and the untrusted preview must
+        stay OUT of both.
+        """
+        session = self.make_session(name="Toast named session")
+        run = self.make_run(session)
+        self.env[APPROVAL].notify_pending_approvals(session)
+
+        row = self.env[APPROVAL]._rows_for(session)[0]
+        values = self.env[APPROVAL]._notice_vals(row)
+        # The fixture must actually wire session -> run -> rule, or this case
+        # would pass on the empty-name fallback and prove nothing.
+        self.assertEqual(values["automation"], self.rule.display_name)
+        self.assertEqual(values["run"], run.display_name)
+
+        message = _notice_bus_message(values)
+        toast_text = "%s %s" % (message["title"], message["message"])
+        for fact in (
+            self.rule.display_name,
+            run.display_name,
+            "mcp__odoo__odoo_write",
+            NOTICE_NOT_ASSESSED,
+        ):
+            self.assertIn(
+                fact, toast_text,
+                "the toast does not name %r; an admin cannot tell WHICH "
+                "automation is waiting" % fact,
+            )
+        self.assertEqual(
+            0, toast_text.count("\n"),
+            "the toast must stay one line; it grew to %r" % toast_text,
+        )
+        # The untrusted preview is tool arguments; it belongs in the mail's
+        # second page, never in a one-line toast.
+        self.assertNotIn("res.partner", toast_text)
+        self.assertNotIn("Acme", toast_text)
 
     def test_a_second_sync_of_the_same_cycle_sends_nothing(self):
         """Criterion 2: the guard is on the CYCLE, so a re-sync is a no-op.
