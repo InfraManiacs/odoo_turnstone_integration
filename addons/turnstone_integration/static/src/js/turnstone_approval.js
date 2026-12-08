@@ -299,10 +299,15 @@ export class TurnstoneApproval extends Component {
             // ONE call per click, and it is `action_decide()`'s: the session's
             // own `action_approve()` behind it, called once, so the remote reads
             // are not doubled and nothing races #detect into a duplicate turn.
+            // Empty feedback is `null` (Python `None`), never `false`:
+            // `action_decide()` accepts only `None` or a string and raises
+            // "Feedback must be a string." on anything else — which would make
+            // every decision from an empty box fail.
+            const feedback = (this.state.feedback || "").trim();
             const res = await this.orm.call(APPROVAL, "action_decide", [
                 [this.rowId],
                 approved,
-                (this.state.feedback || "").trim() || false,
+                feedback || null,
             ]);
             if (!res) {
                 // The row left the table between the read and the click. Same
