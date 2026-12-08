@@ -14,7 +14,9 @@ What `_send_404()` must do instead, per the ticket:
 
 * verify with one cheap detail GET;
 * **row persisted** -> run the continuation ladder and deliver the message to
-  the row it names, with a message that never says "deleted";
+  the row it names — a `/send` carrying the user's text to the new row's
+  workstream on a revive (OTI-6487: before that fix the payload said "landed"
+  and no send ever happened) — with a message that never says "deleted";
 * **row really gone** -> keep today's behaviour: the original 404 raises;
 * log the branch at WARNING with the workstream id and the detail's verdict.
 
@@ -127,9 +129,28 @@ class TestSend404Recovery(TransactionCase):
     def _session(self, **vals):
         return self.env["turnstone.session"].create(dict(
             {"name": "Dead coordinator", "connection_id": self.connection.id,
-             "ws_id": "ws-dead", "kind": "coordinator", "state": "idle"},
+             "ws_id": "ws-dead", "kind": "coordinator"},
             **vals
         ))
+
+    def _archive(self, body="old turn", seq=0, session=None):
+        """Plant one archived turn, on the sync's own path (OTI-6487 cleanup).
+
+        Field-for-field the shape `test_session_revive.py`'s `_archive` uses —
+        `ws_id`, `session_name`, `connection_id` and `body_bytes` included — so
+        this file's fixtures agree with the rest of the suite's.
+        """
+        session = session or self.session
+        return self.env["turnstone.turn"].create({
+            "session_id": session.id,
+            "ws_id": session.ws_id or False,
+            "session_name": session.name,
+            "connection_id": self.connection.id,
+            "observed_seq": seq,
+            "role": "user",
+            "body": body,
+            "body_bytes": len(body.encode()),
+        })
 
     def _patched(self, client):
         return patch.object(type(self.connection), "_client",
@@ -163,20 +184,20 @@ class TestSend404Recovery(TransactionCase):
                          "forward, not just a refusal")
 
     def test_a_persisted_row_with_an_archive_is_revived_and_the_message_delivered(self):
-        """The full recovery: ladder revives, and the send lands on the new row.
+        """The full recovery: ladder revives, AND the user's message is sent.
 
-        With archived turns, `continue_once()` revives from the archive and
-        `_send_404()` delivers to the NEW row's create (the revive seeds its
-        first message at create time) — so the send payload's `id` is the new
-        row's, which is what the controller routes the client to.
+        With archived turns, `continue_once()` revives from the archive; the
+        new row's create carries the archive seed as its `initial_message`
+        (decisions/002 §7.1), and OTI-6487 added the half that was missing:
+        a SECOND send — a `/send` carrying "hello" to the NEW row's
+        workstream — so the payload's `id` is the new row's AND the message
+        actually arrived. Asserting only the id is what pinned the old
+        false-delivery contract.
         """
         session = self._session()
         client = _ReviveStub()
         # The archived half of the ladder: one turn exists, so the revive applies.
-        self.env["turnstone.turn"].create({
-            "session_id": session.id, "observed_seq": 0, "role": "user",
-            "body": "old turn",
-        })
+        self._archive(session=session)
 
         created = []
 
@@ -200,6 +221,47 @@ class TestSend404Recovery(TransactionCase):
                             "the user's message is a separate delivery")
         self.assertEqual(result["id"], created[0][0],
                          "the payload names the row the message landed in")
+        # The delivery itself (OTI-6487): a send to the NEW row's workstream,
+        # carrying the user's text. This is the assertion the old test lacked.
+        self.assertIn(
+            ("send", "ws-revived", "hello"), client.calls,
+            "the user's message must be delivered to the revived row's "
+            "workstream — the payload claims it landed there",
+        )
+
+    def test_the_gone_warning_names_the_verdict(self):
+        """Criterion 3: a 404 and a 200-without-a-row are different evidence.
+
+        The "genuinely gone" WARNING must say WHICH the detail said, so the
+        log does not blur "the workstream does not exist" into "it exists but
+        describes no row".
+        """
+        session = self._session()
+        logger = "odoo.addons.turnstone_integration.models.turnstone_session"
+
+        class GoneStub(_Stub):
+            def session_detail(self, ws_id):
+                self.calls.append(("session_detail", ws_id))
+                raise TurnstoneNotFound("no such workstream (HTTP 404)")
+
+        with self._patched(GoneStub()), self.assertLogs(logger, level="WARNING") as logs:
+            with self.assertRaises(TurnstoneNotFound):
+                session.action_send("hello")
+        joined = "\n".join(logs.output)
+        self.assertIn("ws-dead", joined)
+        self.assertIn("404", joined,
+                      "the WARNING must name the detail's verdict: a 404 here")
+
+        other = self._session(name="Also gone")
+        with self._patched(_Stub(detail={"error": "workstream not found"})), \
+                self.assertLogs(logger, level="WARNING") as logs2:
+            with self.assertRaises(TurnstoneNotFound):
+                other.action_send("hello")
+        joined2 = "\n".join(logs2.output)
+        self.assertIn("ws-dead", joined2)
+        self.assertIn("200", joined2,
+                      "the WARNING must name the detail's verdict: a 200 with "
+                      "no persisted row reads differently from a 404")
 
     def test_a_genuinely_gone_row_keeps_today_s_behaviour(self):
         """A 404 on BOTH surfaces is the case the old message was written for."""
