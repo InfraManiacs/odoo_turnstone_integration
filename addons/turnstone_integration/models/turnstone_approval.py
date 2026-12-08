@@ -734,7 +734,9 @@ class TurnstoneApproval(models.TransientModel):
         `unlink()`, so there is no reason to weaken it. The vacuum reports
         success with no rows touched, and the cron history stays clean.
         """
-        return True
+        # The default returns (model_name, has_remaining); the tuple shape is
+        # what ir.autovacuum's debug log names, so keep it.
+        return self._name, False
 
     # -- what a person does with a row -------------------------------------
 
