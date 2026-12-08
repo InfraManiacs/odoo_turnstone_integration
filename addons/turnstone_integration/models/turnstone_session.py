@@ -741,6 +741,11 @@ class TurnstoneSession(models.Model):
         `action_retry` is NOT a delivery retry — it asks the model for a fresh
         answer to the turn already sent. Nothing here has anything to do with
         it.
+
+        A 404 from the SEND is the one failure this method answers itself
+        (OTI-6484): it goes through `_send_404()`, which asks the detail whether
+        the workstream is really gone or only its in-memory coordinator is, and
+        either runs the continuation ladder or raises the sentence that is true.
         """
         self.ensure_one()
         if not self.ws_id:
@@ -753,9 +758,18 @@ class TurnstoneSession(models.Model):
             self._ensure_started(first_message=body)
             outcome = None
         else:
-            outcome = SendOutcome.from_body(self.connection_id._client().send(
-                self.ws_id, body, kind=self.kind,
-            ))
+            try:
+                outcome = SendOutcome.from_body(self.connection_id._client().send(
+                    self.ws_id, body, kind=self.kind,
+                ))
+            except TurnstoneNotFound:
+                outcome = self._send_404()
+                # Landed: the ladder resumed this row or revived a new one, and
+                # the verdict is on the row the ladder named. `_send_once`
+                # returns what it delivered TO — a payload — and this is one:
+                # the synced mirror, whose `id` is the row the caller must keep
+                # using (the controller routes the client to it).
+                return outcome
 
         # Only a session that HAS a workstream can be working. This is a
         # backstop, not the primary check: _ensure_started raises rather than
@@ -833,6 +847,91 @@ class TurnstoneSession(models.Model):
                 "message_send", session=self, detail=body[:500],
             )
         return self.sync_from_server()
+
+    def _send_404(self):
+        """A send answered 404: recover when the workstream is still there.
+
+        The incident (OTI-6483, `discoveries/2026-12-08-coordinator-not-found-
+        404.md`): Turnstone's console answers a send on a workstream whose
+        IN-MEMORY coordinator was evicted or lost in a restart with a durable
+        `404 {"error": "coordinator not found"}` — while `GET …/detail` still
+        returns 200 with the row, the transcript and the config intact. The old
+        behaviour raised the client's generic "the session may have been deleted
+        on the server", which is false here: nothing was deleted, and because
+        the detail 200s `_record_remote_gone()` never fired, so the session
+        stayed `idle` and the continuation ladder — the one path that can rebuild
+        it — was unreachable. A dead end for the user and one INFO line for the
+        operator.
+
+        So the 404 is checked rather than believed, with one cheap detail GET:
+
+        * **the row is persisted** — this is "remote coordinator gone, row
+          survives". Run the continuation ladder through `continue_once()` (the
+          same `remote_gone`-aware entry point a closed session's send uses, so
+          no new state is invented): resume, or revive from the archive when
+          there is one, and deliver this message to the row the ladder names.
+        * **the row really is gone** — keep today's behaviour: re-raise, and
+          the client's "may have been deleted" sentence is accurate.
+
+        A detail that raises anything other than a 404 (auth, 5xx, offline) is
+        evidence about the connection, not about the session, so it is NOT read
+        as "gone": the original send's 404 is re-raised instead.
+
+        Returns the landed row's synced payload (which includes its `id`, so
+        `_send_once`'s caller can route to a revived row), or raises.
+        """
+        self.ensure_one()
+        ws_id = self.ws_id or ""
+        detail = None
+        try:
+            detail = self.connection_id._client().session_detail(ws_id)
+        except TurnstoneNotFound:
+            detail = None
+        except Exception as exc:  # noqa: BLE001 — the original 404 wins
+            # Not evidence about the session (OTI-6483 §5: a 401/5xx/offline
+            # must not be read as "gone"), so the send's own 404 is the honest
+            # answer and this one is only context for the operator.
+            _logger.warning(
+                "Session %s: the send 404'd on workstream %s and the follow-up "
+                "detail check could not run (%s); answering the send's own 404.",
+                self.id, ws_id, exc,
+            )
+            raise
+        persisted = detail.get("persisted") if isinstance(detail, dict) else None
+        persisted = persisted if isinstance(persisted, dict) else None
+        if not persisted:
+            # Genuinely gone, as far as this check can tell: today's behaviour
+            # is the accurate one — the client's message says the session may
+            # have been deleted on the server, which is exactly this.
+            _logger.warning(
+                "Session %s: the send was refused for workstream %s and the "
+                "detail check found no persisted row — treating the workstream "
+                "as really gone; the session's own 404 is raised unchanged.",
+                self.id, ws_id,
+            )
+            raise
+        # The row survives: only its in-memory agent is gone. WARNING, not INFO,
+        # because the user is about to be interrupted by a recoverable failure
+        # and the operator needs the branch and the server's own reason in one
+        # searchable line (`_request` has already logged the redacted body).
+        _logger.warning(
+            "Session %s: the send was refused for workstream %s but the detail "
+            "check says the row is persisted (%s) — remote coordinator gone, "
+            "row survives; running the continuation ladder.",
+            self.id, ws_id, persisted.get("state") or "?",
+        )
+        result = self.continue_once()
+        if result["path"] == "impossible":
+            # The ladder could not carry it on. `impossible`'s reason always
+            # names both halves (the server's refusal and the archive's absence)
+            # and tells the user what they CAN do — never "deleted".
+            raise UserError(result["reason"] or _(
+                "Turnstone dropped this session's agent on the server. It "
+                "cannot be continued here; start a new conversation.",
+            ))
+        landed = self.env["turnstone.session"].browse(result["session_id"])
+        landed.check_access("write")
+        return landed.sync_from_server()
 
     def _refused_send_message(self, outcome):
         """What to tell the person whose message the server would not take.

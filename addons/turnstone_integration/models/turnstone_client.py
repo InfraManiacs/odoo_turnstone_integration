@@ -379,6 +379,11 @@ class TurnstoneClient:
             # and no literal can then match. The read is whole either way, so
             # ordering the two costs nothing.
             body = self._redact(exc.read().decode())[:BODY_EXCERPT_CHARS]
+            # The body, not just the code: for a 404 on a send it is the ONLY
+            # place the server says WHY (``{"error": "coordinator not found"}``
+            # — the coordinator was evicted from memory, the row survives,
+            # OTI-6484). Discarding it here is what left the caller nothing to
+            # act on and the log one INFO line.
             _logger.warning(
                 "Turnstone %s %s -> HTTP %s: %s",
                 method, self._redact(path), exc.code, body,
