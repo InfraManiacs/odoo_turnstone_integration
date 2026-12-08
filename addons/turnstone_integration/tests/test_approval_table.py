@@ -57,11 +57,13 @@ import json
 from lxml import etree
 
 from odoo.exceptions import AccessError, UserError
+from odoo.models import MAGIC_COLUMNS
 from odoo.tests import TransactionCase, loader, new_test_user, tagged
 
 from odoo.addons.turnstone_integration.models.turnstone_approval import (
     NOT_ASSESSED,
     _ID_WIDTH,
+    _MANY2ONE,
 )
 
 APPROVAL = "turnstone.approval"
@@ -199,15 +201,46 @@ class ApprovalCase(TransactionCase):
         })
         return run._mark_running()._mark_done(session)
 
-    def rows(self, user=None, **kw):
-        """The rows a user's browser would get, through the real entry point."""
+    #: The pair the real list sends for every many2one — `getFieldsSpec()` adds
+    #: it to each one (`web/static/src/model/relational_model/utils.js:399`).
+    #: Named once so a spec here cannot drift from the client's again.
+    M2O_SPEC = {"type": "many2one", "fields": {"display_name": {"type": "char"}}}
+
+    def list_spec(self, many2one=True):
+        """The field specification the real list view sends, verbatim.
+
+        ``many2one=True`` is the shape the browser actually sends — every
+        many2one carries ``fields.display_name``. Passing ``False`` reproduces
+        the old flat spec the helper used to send by default, which is what let
+        the bare-int bug ship: no test had ever sent the spec a browser sends
+        (OTI-6189).
+        """
+        m2o = dict(self.M2O_SPEC) if many2one else {}
+        return {
+            "id": {},
+            "cycle_id": {"type": "char"},
+            "tool_name": {"type": "char"},
+            "intent_summary": {"type": "char"},
+            "session_id": dict(m2o),
+            "waiting_since": {"type": "datetime"},
+            "automation_run_id": dict(m2o),
+            "automation_id": dict(m2o),
+            "connection_id": dict(m2o),
+            "session_name": {"type": "char"},
+            "preview": {"type": "text"},
+            "call_id": {"type": "char"},
+        }
+
+    def rows(self, user=None, many2one=True, **kw):
+        """The rows a user's browser would get, through the real entry point.
+
+        The specification defaults to the one a browser sends, which is the
+        whole point: the crash this ticket fixes was invisible to a helper that
+        sent ``{}`` for every many2one.
+        """
         model = self.env[APPROVAL].with_user(user or self.manager)
         return model.web_search_read(
-            kw.pop("domain", []),
-            {"id": {}, "cycle_id": {}, "tool_name": {}, "intent_summary": {},
-             "session_id": {}, "waiting_since": {}, "automation_run_id": {},
-             "automation_id": {}, "session_name": {}, "preview": {},
-             "call_id": {}},
+            kw.pop("domain", []), self.list_spec(many2one=many2one), **kw,
         )
 
 
@@ -242,7 +275,8 @@ class TestApprovalTable(ApprovalCase):
         ])
         run = self.make_run(session)
 
-        result = self.rows(domain=[("session_id", "=", session.id)])
+        result = self.rows(many2one=False,
+                           domain=[("session_id", "=", session.id)])
 
         self.assertEqual(len(result["records"]), 1, "one cycle must be one row")
         row = result["records"][0]
@@ -345,7 +379,9 @@ class TestApprovalTable(ApprovalCase):
 
         result = self.rows()
 
-        self.assertEqual([r["session_id"] for r in result["records"]],
+        # The real spec asks for pairs, so the session is `[id, name]` here —
+        # `value[0]` is the id the ordering claim is about.
+        self.assertEqual([r["session_id"][0] for r in result["records"]],
                          [first.id, second.id])
 
     def test_waiting_time_grows_across_poll_ticks_once_the_cycle_is_noticed(
@@ -527,7 +563,7 @@ class TestApprovalTable(ApprovalCase):
             _cycle("cycle-theirs", ("call-2", "tool__b", "b", "ask")),
         ], name="Other session")
 
-        result = self.rows(user=self.manager)
+        result = self.rows(user=self.manager, many2one=False)
 
         session_ids = {r["session_id"] for r in result["records"]}
         self.assertEqual(session_ids, {mine.id, theirs.id},
@@ -541,7 +577,7 @@ class TestApprovalTable(ApprovalCase):
             _cycle("cycle-theirs", ("call-2", "tool__b", "b", "ask")),
         ], name="Other session")
 
-        result = self.rows(user=self.owner)
+        result = self.rows(user=self.owner, many2one=False)
 
         self.assertEqual([r["session_id"] for r in result["records"]], [mine.id],
                          "an owner sees their own approval and nobody else's")
@@ -581,7 +617,7 @@ class TestApprovalTable(ApprovalCase):
         ])
 
         model = self.env[APPROVAL].with_user(self.owner)
-        rows = model.search_read([], ["session_id", "cycle_id"])
+        rows = model.search_read([], ["session_id", "cycle_id"], load=None)
         count = model.search_count([])
 
         self.assertEqual([r["session_id"] for r in rows], [mine.id])
@@ -604,7 +640,7 @@ class TestApprovalTable(ApprovalCase):
         forged_id = theirs.id * _ID_WIDTH  # the first cycle's synthetic id
 
         model = self.env[APPROVAL].with_user(self.owner)
-        values = model.browse(forged_id).read(["cycle_id", "session_id"])
+        values = model.browse(forged_id).read(["cycle_id", "session_id"], load=None)
 
         self.assertEqual(values, [{"id": forged_id}],
                          "a row the caller may not see reads as no row at all")
@@ -618,7 +654,7 @@ class TestApprovalTable(ApprovalCase):
         row_id = mine.id * _ID_WIDTH
 
         model = self.env[APPROVAL].with_user(self.manager)
-        values = model.browse(row_id).read(["cycle_id", "session_id"])
+        values = model.browse(row_id).read(["cycle_id", "session_id"], load=None)
 
         self.assertEqual(values[0]["cycle_id"], "cycle-mine")
         self.assertEqual(values[0]["session_id"], mine.id)
@@ -815,7 +851,7 @@ class TestApprovalTable(ApprovalCase):
 
         result = self.rows()
 
-        self.assertEqual([r["session_id"] for r in result["records"]], [healthy.id],
+        self.assertEqual([r["session_id"][0] for r in result["records"]], [healthy.id],
                          "the healthy session is still shown")
 
     def test_a_payload_that_is_not_a_list_yields_no_row(self):
@@ -864,7 +900,8 @@ class TestApprovalTable(ApprovalCase):
 
         result = self.rows(domain=[("automation_id", "=", self.rule.id)])
 
-        self.assertEqual([r["session_id"] for r in result["records"]], [ours.id])
+        self.assertEqual([r["session_id"][0] for r in result["records"]], [ours.id],
+                         "only the named rule's row, and its session is a pair")
 
     def test_the_search_box_filter_is_applied(self):
         """An `ilike` from the search box narrows the table."""
@@ -877,7 +914,7 @@ class TestApprovalTable(ApprovalCase):
 
         result = self.rows(domain=[("tool_name", "ilike", "odoo_write")])
 
-        self.assertEqual([r["session_id"] for r in result["records"]], [wanted.id])
+        self.assertEqual([r["session_id"][0] for r in result["records"]], [wanted.id])
 
     def test_an_unsupported_operator_raises_instead_of_matching_everything(self):
         """A filter that silently does nothing is worse than a refusal.
@@ -967,6 +1004,220 @@ class TestApprovalTable(ApprovalCase):
         self.assertEqual(action["res_model"], APPROVAL)
         self.assertEqual(action["domain"], [("automation_id", "=", self.rule.id)])
         self.assertIn("Nothing waiting is the healthy state", action["help"])
+
+
+    # ================= criterion 6: the spec a browser REALLY sends (OTI-6189) =================
+    """The client's own specification — the one no test sent until this ticket.
+
+    Every case before this block asks for a many2one with an empty ``{}`` spec,
+    which no browser sends: `getFieldsSpec()` puts ``fields.display_name`` under
+    every many2one
+    (`web/static/src/model/relational_model/utils.js:399`), and the client's
+    `formatMany2one` reads ``value[1]`` or ``value.display_name`` — never a
+    number. So the whole suite was green while the real list crashed the page
+    with ``TypeError: Cannot use 'display_name' in 4`` (OTI-6189).
+
+    These cases therefore send the real spec, and the pair assertions are the
+    point: a bare int must fail here, not in a browser.
+    """
+
+    def test_web_search_read_answers_every_many2one_as_a_pair_with_the_real_spec(self):
+        """The list, with the specification the browser sends.
+
+        All four many2one fields are asserted, because a fix that shaped only the
+        one column in the first screenshot would pass a narrower test and leave
+        `connection_id` (a manager-only column, so the one nobody reviewing as
+        an admin sees first) still bare.
+        """
+        session = self.make_session(self.owner, pending=[
+            _cycle("cycle-1", ("call-1", "mcp__odoo__odoo_write", "a", "ask")),
+        ])
+        run = self.make_run(session)
+
+        result = self.rows(domain=[("session_id", "=", session.id)])
+
+        self.assertEqual(len(result["records"]), 1)
+        row = result["records"][0]
+        for name, expected_id, expected_name in (
+            ("session_id", session.id, session.name),
+            ("automation_id", self.rule.id, self.rule.name),
+            ("automation_run_id", run.id, run.name),
+            ("connection_id", self.connection.id, self.connection.name),
+        ):
+            value = row[name]
+            self.assertIsInstance(
+                value, list,
+                "%s must be an [id, display_name] pair with the real spec, got %r"
+                % (name, value))
+            self.assertEqual(value, [expected_id, expected_name],
+                             "%s must name its record" % name)
+            # The exact assertion the crash was: `'display_name' in 4`.
+            self.assertIsInstance(value[0], int)
+            self.assertIsInstance(value[1], str)
+
+    def test_read_answers_every_many2one_as_a_pair_with_the_real_spec(self):
+        """`read()` — the classic RPC, and the shape `_classic_read` always had.
+
+        Called with no `load`, because the default is what every plain RPC and
+        `search_read` use; a caller that asked for a field asked for the pair.
+        """
+        session = self.make_session(self.owner, pending=[
+            _cycle("cycle-1", ("call-1", "mcp__odoo__odoo_write", "a", "ask")),
+        ])
+        run = self.make_run(session)
+        model = self.env[APPROVAL].with_user(self.manager)
+
+        values = model.browse(session.id * _ID_WIDTH).read(
+            ["session_id", "automation_id", "automation_run_id", "connection_id"],
+        )
+
+        self.assertEqual(values, [{
+            "id": session.id * _ID_WIDTH,
+            "session_id": [session.id, session.name],
+            "automation_id": [self.rule.id, self.rule.name],
+            "automation_run_id": [run.id, run.name],
+            "connection_id": [self.connection.id, self.connection.name],
+        }])
+
+    def test_web_read_opens_the_form_with_the_real_spec(self):
+        """The form: `web_read`, which the base class could not answer at all.
+
+        This is the other half of the same bug and the reason the form was
+        unusable too: `Base.web_read()` resolves a many2one through
+        ``self[field_name]``, which fetches the *stored* column — and a derived
+        row has none, so it raised ``MissingError`` rather than returning a
+        wrong shape.
+        """
+        session = self.make_session(self.owner, pending=[
+            _cycle("cycle-1", ("call-1", "mcp__odoo__odoo_write", "a", "ask")),
+        ])
+        run = self.make_run(session)
+        model = self.env[APPROVAL].with_user(self.manager)
+        row_id = session.id * _ID_WIDTH
+
+        values = model.browse(row_id).web_read(self.list_spec())
+
+        self.assertEqual(len(values), 1)
+        row = values[0]
+        self.assertEqual(row["id"], row_id)
+        self.assertEqual(row["session_id"], [session.id, session.name])
+        self.assertEqual(row["automation_id"], [self.rule.id, self.rule.name])
+        self.assertEqual(row["automation_run_id"], [run.id, run.name])
+        self.assertEqual(row["connection_id"],
+                         [self.connection.id, self.connection.name])
+        # The plain fields still come through the form path.
+        self.assertEqual(row["tool_name"], "mcp__odoo__odoo_write")
+        self.assertEqual(row["cycle_id"], "cycle-1")
+
+    def test_web_read_with_an_id_only_spec_answers_ids_only(self):
+        """The client's cheap path: `{'id': {}}` must not start naming records."""
+        session = self.make_session(self.owner, pending=[
+            _cycle("cycle-1", ("call-1", "tool__a", "a", "ask")),
+        ])
+        model = self.env[APPROVAL].with_user(self.manager)
+
+        values = model.browse(session.id * _ID_WIDTH).web_read({"id": {}})
+
+        self.assertEqual(values, [{"id": session.id * _ID_WIDTH}])
+
+    def test_the_flat_spec_still_keeps_the_bare_int(self):
+        """The other half of the contract, kept deliberately.
+
+        A specification with no ``fields`` entry asked for the field's value and
+        not its sub-record, and the client accepts a bare id there — that is the
+        shape every pre-existing test sends, so it must keep working.
+        """
+        session = self.make_session(self.owner, pending=[
+            _cycle("cycle-1", ("call-1", "tool__a", "a", "ask")),
+        ])
+
+        row = self.rows(many2one=False,
+                        domain=[("session_id", "=", session.id)])["records"][0]
+
+        self.assertEqual(row["session_id"], session.id,
+                         "no `fields` entry means the bare id is still right")
+        self.assertEqual(row["connection_id"], self.connection.id)
+
+    def test_a_related_record_that_is_gone_answers_false_and_never_raises(self):
+        """The resolver, driven with ids that name nothing.
+
+        `_rows_for()` reads the run and rule out of the database, so a deleted
+        one arrives here as ``False`` already — but the resolver is the thing a
+        future caller reaches with an id it was handed, and it must not raise
+        there. `False` renders as an empty cell; the bare id would crash the
+        client, and a `MissingError` would take the table down for every
+        manager. Both are worse than an empty cell on one column.
+        """
+        model = self.env[APPROVAL].with_user(self.manager)
+        gone = 2 ** 30  # no row will ever have this id
+
+        for name in ("session_id", "automation_id", "automation_run_id",
+                     "connection_id"):
+            self.assertFalse(
+                model._many2one_value(name, gone, wants_name=True),
+                "%s naming a record that is gone must answer False" % name)
+        # And through the real entry point, which is where it would crash.
+        row = model._project(
+            {"id": 1, "session_id": gone, "automation_id": gone,
+             "automation_run_id": gone, "connection_id": gone},
+            self.list_spec(),
+        )
+        self.assertEqual(row["session_id"], False)
+        self.assertEqual(row["automation_id"], False)
+        self.assertEqual(row["automation_run_id"], False)
+        self.assertEqual(row["connection_id"], False)
+
+    def test_a_deleted_rule_leaves_the_list_renderable(self):
+        """The integration shape of the same outage: delete the rule, read on.
+
+        The run cascades with the rule (`automation_id` is `ondelete='cascade'`),
+        so both many2ones come back empty and the rest of the row still reads —
+        the table answers, it does not fail for everyone because one rule went
+        away. That distinction is the whole point of the never-raise rule above.
+        """
+        session = self.make_session(self.owner, pending=[
+            _cycle("cycle-1", ("call-1", "tool__a", "a", "ask")),
+        ])
+        run = self.make_run(session)
+        stale_rule_id, stale_run_id = self.rule.id, run.id
+        # `ondelete='cascade'` from the rule to its runs, so deleting the rule is
+        # the real deletion path rather than a hand-edited foreign key.
+        self.rule.unlink()
+        self.assertFalse(self.env[RUN].browse(stale_run_id).exists())
+
+        row = self.rows(domain=[])["records"][0]
+
+        self.assertFalse(row["automation_id"],
+                         "a rule that is gone answers False, not id %s" % stale_rule_id)
+        self.assertFalse(row["automation_run_id"],
+                         "a run that is gone answers False, not id %s" % stale_run_id)
+        # The session still exists, so it still names itself.
+        self.assertEqual(row["session_id"], [session.id, session.name])
+
+    def test_every_declared_many2one_is_shaped_by_the_pair_path(self):
+        """No many2one may exist that the pair path does not know about.
+
+        The list is written in two places — the model's declarations and
+        `_MANY2ONE` — and a relation added later without the constant would go
+        back to answering a bare int in the very spec that crashes the client.
+        Asserted against the ORM, so it fails on the declaration rather than on
+        a spec someone forgot to update.
+
+        `create_uid` / `write_uid` are excluded on purpose and it is not a
+        loophole: they are the audit columns of the (always empty) transient
+        table, no view declares them, and a row built by `_rows_for()` never
+        carries them — so they can never reach a specification. They are named
+        by Odoo's own `MAGIC_COLUMNS` rather than a hand-written list, because
+        a field's `automatic` attribute is not exposed on the field object in
+        Odoo 19 (`orm/fields.py` keeps it private) — this case errored on the
+        first run for exactly that reason.
+        """
+        declared = {
+            name for name, field in self.env[APPROVAL]._fields.items()
+            if field.type == "many2one" and name not in MAGIC_COLUMNS
+        }
+        self.assertEqual(declared, set(_MANY2ONE),
+                         "_MANY2ONE must be exactly the model's named many2ones")
 
 
     # ================= criterion 5: the module really is collected =================

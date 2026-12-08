@@ -30,9 +30,31 @@ be to `create()` rows, which is the stored copy this model exists to avoid. So
 the calls a client actually makes are answered directly:
 
 * ``web_search_read()`` — Odoo 19's list-view call (`web/models/models.py:66`);
+* ``web_read()`` — the form's read, which the base implementation cannot make
+  (it resolves each many2one through ``self[field_name]``, and a derived row has
+  no stored record for that to find — it raises ``MissingError``);
 * ``search_read()`` / ``search_count()`` — the classic RPC and the pager;
 * ``read()`` — one row, which is what ``web_read()`` falls back to
   (``models.py:web_read`` calls ``self.read(fields, load=None)``).
+
+WHY A MANY2ONE IS ANSWERED WITH A PAIR (OTI-6189)
+
+A many2one on a derived row has to be answered in the shape the client asked
+for. The web client's list and form send a field *specification* that asks for
+``display_name`` under each many2one (`web/static/src/model/relational_model/
+utils.js:399`, and `web/models/models.py:136` is the server half), and its
+`formatMany2one` then reads ``value[1]`` of an array or ``value.display_name``
+of an object — but never a number. Answering a bare id to a specification that
+asked for sub-fields is therefore not a cosmetic mismatch: it is
+``TypeError: Cannot use 'display_name' in 4`` and the client renders "Oops!
+Something went wrong" over the whole page, for every user.
+
+So `_project()` (the list) and `read()` / `web_read()` (the form) answer
+``[id, display_name]`` — the classic ``_classic_read`` shape
+(`orm/fields_relational.py:366`) — when sub-fields were asked for, and the bare
+id when they were not. A related row that no longer exists answers ``False``
+rather than its bare id, because a bare id is the one shape the client cannot
+render.
 
 THE SYNTHETIC ID, AND WHY IT IS DECODED RATHER THAN TRUSTED
 
@@ -286,6 +308,18 @@ def _notice_bus_message(values):
         "sticky": False,
     }
 
+
+#: The many2one fields a row carries, and so the ones that have to be answered
+#: with an `[id, display_name]` pair when a client asks for their sub-fields.
+#: Named once rather than repeated in the three read paths (`_project()`,
+#: `read()`/`web_read()`, `search_read()`), so none of them can drift back to a
+#: bare id on a screen the others shape correctly (OTI-6189).
+_MANY2ONE = ("session_id", "automation_id", "automation_run_id", "connection_id")
+
+#: The fields `read()` and `search_read()` answer when the caller names none —
+#: the handful the table and its own buttons use. One constant so the two
+#: classic entry points cannot come to have different defaults.
+_CLASSIC_FIELDS = ("id", "session_id", "cycle_id", "tool_name")
 
 #: How many cycles one session's synthetic ids are spread over.
 #:
@@ -653,25 +687,99 @@ class TurnstoneApproval(models.TransientModel):
                 return row
         return None
 
-    @staticmethod
-    def _project(row, specification):
+    def _many2one_name(self, name, res_id, context=None):  # noqa: D401 - see below
+        """The display name of one related record, or False when it is gone.
+
+        ``sudo()`` on purpose, exactly as ``Many2one.convert_to_read()`` is
+        (`orm/fields_relational.py:366`): whether a many2one can be *named* is a
+        property of the record it points at, not of the reader's rights on it —
+        and the row already carries the session's title as a plain column, so
+        this discloses nothing the reader could not already read.
+
+        Never raises. A rule, run or connection deleted between the row being
+        built and this call answers ``False``, which the client draws as an
+        empty cell; a `MissingError` here would take the list down for every
+        user, which is the failure this ticket exists to remove. ``exists()`` is
+        the guard because it answers from the recordset instead of raising.
+        """
+        if not res_id:
+            return False
+        record = self.sudo().env[self._fields[name].comodel_name].browse(res_id)
+        if context:
+            # The list's specification carries the field's own context
+            # (`getFieldsSpec()` adds one to every many2one). Base `web_read`
+            # applies it to the co-recordset, so it is applied here too: a
+            # translation or a company filter the view asked for is honoured
+            # rather than silently dropped.
+            record = record.with_context(**context)
+        if not record.exists():
+            return False
+        return record.display_name or False
+
+    def _many2one_value(self, name, res_id, wants_name, context=None):
+        """How one many2one leaves this model: ``[id, name]``, a bare id, False.
+
+        `wants_name` is whether the caller asked for the field's own sub-fields
+        — a specification's ``fields`` entry, or a classic ``read()`` (which has
+        always answered many2one fields as a pair, `orm/models.py:_read_format`).
+
+        Returning a **list** rather than a dict is deliberate: it is the shape
+        `_classic_read` produces, the shape the client's `parseServerValue`
+        accepts for a many2one (`utils.js:517`), and it is what the acceptance
+        criterion for OTI-6189 names. A caller that asked for no sub-fields gets
+        the bare id, which is the shape the pre-existing tests read.
+
+        With no name asked for, the id is returned **without a lookup**: the
+        caller wanted the value, the client asked for nothing to render, and a
+        per-row `exists()` on every column would be a query the bare path does
+        not need. With a name asked for, an id that names nothing answers
+        ``False`` rather than a bare id — because in that shape a bare id is not
+        a lesser answer, it is the crash this ticket is about (`'display_name'
+        in 4`), and a deleted rule rendered as an empty cell is the honest
+        thing.
+        """
+        if not res_id:
+            return False
+        if not wants_name:
+            return res_id
+        label = self._many2one_name(name, res_id, context=context)
+        if label is False:
+            return False
+        return [res_id, label]
+
+    def _project(self, row, specification):
         """Shape one row to a client `specification` (Odoo 19's field dict).
 
-        A nested ``fields`` entry asks for a sub-record; a derived row has none
-        to give, so the field's own value is returned. `display_name` is
-        synthesised from the tool name because the client falls back to it, and a
-        row with no label is unclickable in practice.
+        Three kinds of entry, and the difference matters:
+
+        * a **many2one** whose spec carries ``fields`` is answered with
+          ``[id, display_name]`` — the client asked for the sub-record, and a
+          bare id makes it crash on `'display_name' in 4`. With no ``fields``
+          entry it keeps the bare id, which is the shape the current tests send
+          and the client accepts.
+        * ``display_name`` on the row itself is synthesised from the tool name,
+          because a derived row has none and a row with no label is unclickable
+          in practice.
+        * everything else is the row's own value.
         """
         values = {"id": row["id"]}
-        for name in specification or {}:
-            if name == "display_name":
-                values[name] = row.get("tool_name") or _("Approval")
-            elif name == "__count":
+        for name, spec in (specification or {}).items():
+            if name == "__count":
                 # A grouped read's total. This table does not group (there is no
                 # `read_group` here), so answering it would invent a number.
                 continue
-            else:
-                values[name] = row.get(name, False)
+            if name == "display_name":
+                values[name] = row.get("tool_name") or _("Approval")
+                continue
+            if name in _MANY2ONE:
+                subs = (spec or {}).get("fields") or {}
+                values[name] = self._many2one_value(
+                    name, row.get(name),
+                    wants_name=bool(subs),
+                    context=(spec or {}).get("context"),
+                )
+                continue
+            values[name] = row.get(name, False)
         return values
 
     # -- the calls a client actually makes ---------------------------------
@@ -701,20 +809,60 @@ class TurnstoneApproval(models.TransientModel):
             "records": [self._project(row, specification) for row in page],
         }
 
+    @api.readonly
+    def web_read(self, specification):
+        """The form's read — answered here because the base one cannot be.
+
+        ``Base.web_read()`` resolves each many2one through ``self[field_name]``
+        (`web/models/models.py:140`), which fetches the *stored* column. A
+        derived row has no stored record, so that read raises
+        ``MissingError: Record does not exist or has been deleted`` — the form
+        was not merely mis-rendered, it could not be opened at all.
+
+        So the shape is built from the same rows the list uses: one dict per
+        record, many2one fields answered as ``[id, display_name]`` when the
+        specification asked for sub-fields (which is always, from the client).
+        Answering it here rather than letting the base implementation fall back
+        to `read()` is what keeps `load=None` ("no display names") meaningful —
+        the form asks for ids alone in some flows.
+        """
+        # An empty specification is "ids only", exactly as the base method reads
+        # it, and a spec of `{'id': {}}` likewise: answering the classic default
+        # fields unasked would make a cheap id read compute display names.
+        return self._read_rows(
+            self, list(specification) or ["id"], wants_names=True,
+        )
+
     @api.model
     def search_read(self, domain=None, fields=None, offset=0, limit=None,
                     order=None, **kwargs):
-        """The classic RPC, and what `read_group`-less clients fall back to."""
+        """The classic RPC, and what `read_group`-less clients fall back to.
+
+        A classic read answers many2one fields as ``[id, name]``
+        (`orm/models.py:_read_format`, ``load='_classic_read'``), so this does
+        too — the caller asked for the field, not for an id. ``load=None``, the
+        documented way to ask for bare ids, is honoured the same way it is in
+        `read()`.
+        """
         self._check_read_access()
         rows = self._all_rows(domain)
         page = rows[offset:] if offset else rows
         if limit:
             page = page[:limit]
-        wanted = fields or ["id", "session_id", "cycle_id", "tool_name"]
-        return [
-            {name: row.get(name, False) for name in wanted}
-            for row in page
-        ]
+        wanted = fields or list(_CLASSIC_FIELDS)
+        wants_names = kwargs.get("load", "_classic_read") == "_classic_read"
+        out = []
+        for row in page:
+            values = {}
+            for name in wanted:
+                if name in _MANY2ONE:
+                    values[name] = self._many2one_value(
+                        name, row.get(name), wants_name=wants_names,
+                    )
+                else:
+                    values[name] = row.get(name, False)
+            out.append(values)
+        return out
 
     @api.model
     def search_count(self, domain=None, limit=None):
@@ -732,11 +880,24 @@ class TurnstoneApproval(models.TransientModel):
         reads as resolved, not as a stale copy — and a row whose cycle is gone
         returns just its id, which is the honest answer for something that no
         longer exists.
+
+        ``load='_classic_read'`` (the default) answers many2one fields as
+        ``[id, display_name]``, which is what the base ORM does for a stored
+        field; ``load=None`` gives the bare ids, for a caller reading shapes
+        rather than names.
+        """
+        return self._read_rows(self, fields, wants_names=(load == "_classic_read"))
+
+    def _read_rows(self, records, fields, wants_names):  # noqa: D401 - see read()
+        """`read()` and `web_read()` — one implementation, so they agree.
+
+        Two paths that shape the same row and can drift is exactly how the list
+        came to answer a pair and the form to answer nothing at all.
         """
         self._check_read_access()
-        wanted = fields or ["id", "session_id", "cycle_id", "tool_name"]
+        wanted = fields or list(_CLASSIC_FIELDS)
         out = []
-        for record in self:
+        for record in records:
             row = self._row_by_id(record.id)
             if row is None:
                 out.append({"id": record.id})
@@ -745,6 +906,10 @@ class TurnstoneApproval(models.TransientModel):
             for name in wanted:
                 if name == "display_name":
                     values[name] = row.get("tool_name") or _("Approval")
+                elif name in _MANY2ONE:
+                    values[name] = self._many2one_value(
+                        name, row.get(name), wants_name=wants_names,
+                    )
                 else:
                     values[name] = row.get(name, False)
             out.append(values)
