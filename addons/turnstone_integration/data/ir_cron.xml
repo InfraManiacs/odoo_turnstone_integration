@@ -74,4 +74,64 @@
         <field name="priority">10</field>
         <field name="active" eval="False"/>
     </record>
+
+    <!--
+        The headless poll (OTI-5976).
+
+        A run in state `done` means "a session exists and the prompt was
+        delivered"; from there the SESSION carries the work. Nothing opens a
+        headless chat, so before this cron a session that hit a tool approval sat
+        in `attention` forever, with `has_pending_approval` set only on the
+        server and never mirrored into Odoo. Nothing was recorded, nobody was
+        told, and the run looked fine.
+
+        WHAT IT DOES, AND WHAT IT MUST NEVER DO
+
+        It reads the detail of each `done` run's session through
+        `session.sync_from_server()` — the same path a user's own chat poll
+        takes, which in turn goes through the client's bounded GET retry
+        (OTI-5969): a 404 is believed only after every attempt answered it, so a
+        transient routing miss cannot clear a headless transcript. That is also
+        why it calls the session's sync rather than fetching anything itself: a
+        second fetch path would be a second place to get "a blip is not an
+        expiry" wrong.
+
+        It reads ONLY. No send, no approve, no cancel, no create: a session this
+        cron finds waiting for a person is left waiting, and recording that is
+        the entire point. It also never creates or moves a RUN — `done` stays the
+        truth about the launch.
+
+        Two crons now touch the run table and they must not claim the same rows:
+        the drain above is `queued` runs only, this one is `done` runs only, and
+        each takes its own advisory lock (on a run, and on a session,
+        respectively), in its own namespace.
+
+        WHY `base.user_root`, AND WHY THAT IS NOT A WIDENING
+
+        The cron must be able to read every `done` run's session, and a run's
+        `run_as` user need not be a Turnstone user at all. So the session rows are
+        read with `sudo()` — but every write keeps the session's own `user_id`,
+        and no record rule is changed: this cron makes nothing visible to anyone
+        that was not visible before.
+
+        WHY FIVE MINUTES
+
+        An approval that waits five minutes is still an approval somebody can
+        act on, while a per-minute poll of every live automation session would
+        be a per-minute HTTP read each, for news that arrives once a turn. The
+        batch is bounded (`POLL_BATCH_SIZE`), so a large deployment degrades to
+        "later" rather than to a tick that never finishes.
+    -->
+    <record id="ir_cron_turnstone_poll_launched" model="ir.cron">
+        <field name="name">Turnstone: poll launched automation sessions</field>
+        <field name="model_id" ref="model_turnstone_automation_run"/>
+        <field name="state">code</field>
+        <field name="code">model._poll_launched_sessions()</field>
+        <field name="user_id" ref="base.user_root"/>
+        <field name="interval_number">5</field>
+        <field name="interval_type">minutes</field>
+        <field name="nextcall" eval="(DateTime.now() + timedelta(minutes=5)).strftime('%Y-%m-%d %H:%M:%S')"/>
+        <field name="priority">15</field>
+        <field name="active" eval="True"/>
+    </record>
 </odoo>

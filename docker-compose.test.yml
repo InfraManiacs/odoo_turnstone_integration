@@ -37,10 +37,21 @@ services:
       # one name the script can predict.
       - db-data:/var/lib/postgresql/data/pgdata
     healthcheck:
-      # Odoo's entrypoint waits for Postgres anyway, but `up --wait` needs the
-      # healthcheck to know the database is actually accepting connections
-      # before the test container starts.
-      test: ["CMD-SHELL", "pg_isready -U odoo -d postgres"]
+      # Readiness here is a *query over TCP*, and both halves of that matter
+      # (OTI-6179):
+      #
+      #   * a query, because `pg_isready` alone reported "accepting connections"
+      #     while the cluster could not serve one, so the run went on to fail
+      #     with "FATAL: the database system is in recovery mode";
+      #   * over TCP, because the image's entrypoint runs a temporary
+      #     socket-only server while it runs initdb. A check that talks to the
+      #     unix socket answers happily against that temporary server and marks
+      #     the container healthy before the real server has even started —
+      #     measured: `up --wait` returned Healthy and the very next psql failed
+      #     with "No such file or directory". The temporary server never opens a
+      #     TCP socket, so -h 127.0.0.1 cannot be answered by it. (Loopback is
+      #     `trust` in the image's pg_hba.conf, so no password is needed.)
+      test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 -U odoo -d postgres && psql -h 127.0.0.1 -U odoo -d postgres -tAc 'select 1' >/dev/null"]
       interval: 2s
       timeout: 5s
       retries: 30

@@ -1,0 +1,175 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <!--
+        The Pending approvals table (OTI-5977, decision 005 §3).
+
+        Three choices are visible in this file and worth stating once:
+
+        1. **It is a list, not a stored table.** The rows are derived on read from
+           each session's `pending_approval_json` — see
+           `models/turnstone_approval.py` for why a stored copy is the thing that
+           goes wrong. Nothing here creates or edits a row: `create="false"`,
+           `edit="false"`, `delete="false"` is the whole of it. The decision
+           itself is `action_decide()` on the model, reached from the row's own
+           screen (OTI-5979), never written to the row: it has nothing to write
+           to.
+
+        2. **Every row opens the conversation it came from**, and the decision has
+           a screen of its own. `action_open_approval` (OTI-5979) is where a
+           person reads the stream and answers; `action_open_session` is the chat
+           itself, for the live thread and anything the approval screen is not
+           showing. Both are on the row, because they answer different questions:
+           "what am I deciding about" and "what is the agent doing now".
+
+        3. **The empty state says what it means.** "No tool call is waiting on a
+           person right now… Nothing waiting is the healthy state." An empty
+           approvals table is good news, and a bare "No records" reads like a
+           broken screen — which is exactly what someone would go and report.
+    -->
+
+    <record id="view_turnstone_approval_list" model="ir.ui.view">
+        <field name="name">turnstone.approval.list</field>
+        <field name="model">turnstone.approval</field>
+        <field name="arch" type="xml">
+            <list string="Pending Approvals" create="false" edit="false" delete="false"
+                  default_order="waiting_since asc">
+                <!-- The oldest wait first, and `waiting_since` as a relative
+                     stamp: "waiting since" is a duration question ("how long has
+                     this been stuck"), not a calendar one. -->
+                <field name="waiting_since" widget="relative" string="Waiting Since"/>
+                <field name="automation_id" optional="show"/>
+                <field name="session_name" optional="show"/>
+                <field name="automation_run_id" optional="show"/>
+                <field name="tool_name"/>
+                <field name="intent_summary"/>
+                <field name="cycle_id" optional="hide"/>
+                <field name="preview" optional="hide"/>
+                <field name="connection_id" optional="hide"
+                       groups="turnstone_integration.group_turnstone_manager"/>
+                <!-- The decision (OTI-5979). Two buttons, and they open the
+                     row's own screen rather than deciding from the list: the
+                     person has to read the conversation before they answer, and
+                     a button in a list row is a button whose stream is one click
+                     further away than the thing it approves. `action_open_approval`
+                     returns the client action for `action_decide()`'s own row id. -->
+                <button name="action_open_approval" type="object" string="Review and decide"
+                        icon="fa-check" class="btn-link"
+                        groups="turnstone_integration.group_turnstone_user"/>
+                <button name="action_open_session" type="object" string="Open Chat"
+                        icon="fa-comments" class="btn-link"/>
+            </list>
+        </field>
+    </record>
+
+    <!--
+        A minimal form, because the list's "Open Chat" button is the real
+        interaction but a client can still ask for a form (the row is a record to
+        the web client). It shows the same facts without offering an edit.
+    -->
+    <record id="view_turnstone_approval_form" model="ir.ui.view">
+        <field name="name">turnstone.approval.form</field>
+        <field name="model">turnstone.approval</field>
+        <field name="arch" type="xml">
+            <form string="Pending Approval" create="false" edit="false" delete="false">
+                <header>
+                    <!-- The decision belongs on its own screen (OTI-5979): the
+                         stream has to be read before it is answered, and a
+                         form's header cannot hold a conversation. This button
+                         opens that screen; `action_decide()` is reachable only
+                         from it. -->
+                    <button name="action_open_approval" type="object"
+                            string="Review and decide" class="btn-primary" icon="fa-check"/>
+                    <button name="action_open_session" type="object"
+                            string="Open Chat" icon="fa-comments"/>
+                </header>
+                <sheet>
+                    <div class="oe_title">
+                        <h1><field name="tool_name" readonly="1"/></h1>
+                    </div>
+                    <group>
+                        <group string="What is waiting">
+                            <field name="intent_summary" readonly="1"/>
+                            <field name="waiting_since" readonly="1"/>
+                            <field name="cycle_id" readonly="1"/>
+                            <field name="call_id" readonly="1"/>
+                        </group>
+                        <group string="Where">
+                            <field name="session_id" readonly="1"/>
+                            <field name="session_name" readonly="1"/>
+                            <field name="automation_run_id" readonly="1"/>
+                            <field name="automation_id" readonly="1"/>
+                            <field name="connection_id" readonly="1"
+                                   groups="turnstone_integration.group_turnstone_manager"/>
+                        </group>
+                    </group>
+                    <group string="The tool call">
+                        <field name="preview" nolabel="1" colspan="2" readonly="1"/>
+                    </group>
+                    <div class="text-muted small mt-2">
+                        This is Turnstone's own rendering of the call's arguments. It is
+                        untrusted content — it can contain whatever the agent read — so read
+                        it before you approve anything.
+                    </div>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="view_turnstone_approval_search" model="ir.ui.view">
+        <field name="name">turnstone.approval.search</field>
+        <field name="model">turnstone.approval</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="tool_name"/>
+                <field name="session_name"/>
+                <field name="automation_id"/>
+                <field name="cycle_id"/>
+                <group name="group_by">
+                    <filter name="by_automation" string="Automation"
+                            context="{'group_by': 'automation_id'}"/>
+                    <filter name="by_tool" string="Tool"
+                            context="{'group_by': 'tool_name'}"/>
+                    <filter name="by_session" string="Session"
+                            context="{'group_by': 'session_id'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="action_turnstone_approval" model="ir.actions.act_window">
+        <field name="name">Pending Approvals</field>
+        <field name="res_model">turnstone.approval</field>
+        <field name="view_mode">list,form</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">Nothing is waiting on anyone</p>
+            <p>
+                No tool call is waiting on a person right now. This table fills when an
+                automated session stops for a tool approval: the session parks in Turnstone,
+                the poll records the approval here, and the row opens the conversation it came
+                from so it can be read and answered. Nothing waiting is the healthy state.
+            </p>
+        </field>
+    </record>
+
+    <!--
+        The decision screen (OTI-5979): a read-only stream, then Approve or Deny.
+
+        A client action rather than a wizard, because what it draws is a
+        conversation — the chat's own transcript column, at the chat's reading
+        measure, in the chat's palette — and a modal form is the wrong shape for
+        reading something before deciding about it. The JS is
+        `static/src/js/turnstone_approval.js`; the template is
+        `static/src/xml/turnstone_approval.xml`.
+
+        `row_id` is the table's synthetic id, not a session id: one session can
+        hold several pending cycles and the decision is per cycle (#5977). It is
+        passed by `action_open_approval()` on the row, which is the only caller —
+        a hand-typed row id is decoded and refused like any other forged one.
+    -->
+    <record id="action_turnstone_approval_decide" model="ir.actions.client">
+        <field name="name">Review approval</field>
+        <field name="tag">turnstone_integration.approval</field>
+    </record>
+
+</odoo>

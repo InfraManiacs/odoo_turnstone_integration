@@ -301,11 +301,42 @@ export class TurnstoneChat extends RailMixin(Component) {
 
         this.threadRef = useRef("thread");
         this.pollHandle = null;
+        // The keepalive is its OWN timer, deliberately not `pollHandle` and not
+        // a resumed poll: a hidden tab must stay off the 2s loop (no transcript
+        // replace, no token spend, nothing to re-render) while the workstream
+        // is still touched often enough never to idle out. Decision 004: one
+        // cheap read a minute, and the 2s poll stays stopped.
+        this.heartbeatHandle = null;
+        this.heartbeatInterval = 60000;  // 60s, well inside the 120 min idle window
+        // Set by `onWillUnmount`, and checked at BOTH places that arm a timer
+        // for this pane (`maybePoll()` and `startHeartbeat()`) before either
+        // one calls `setTimeout`. Why a flag rather than trusting the two
+        // `clearTimeout`s: `heartbeat()` sets `heartbeatHandle = null` at its
+        // ENTRY and re-arms in its own `finally`, so while a beat's GET is in
+        // flight there is no armed timer to clear — teardown then clears
+        // nothing, and the in-flight `finally` re-arms a component that no
+        // longer has a DOM, a state worth reading, or a user. 60s later that
+        // beat's GET would fire, and its own `finally` would re-arm again: a
+        // one-GET-a-minute loop against a session nobody is viewing, from a
+        // tab that is not even hidden on purpose (OTI-6008; reproduced in a
+        // real browser by `artifacts/oti6004/teardown-race-probe.mjs`).
+        //
+        // The same interleaving exists on the visible side — a `tick()` whose
+        // sync is in flight when the pane unmounts also reaches its `finally`
+        // and calls `maybePoll()` — so the flag guards that timer as well.
+        // "No timer may outlive the component" is one fact, checked at the
+        // two arming sites rather than at each of the fifteen stopping ones.
+        this._destroyed = false;
         this.pollInterval = 2000;   // while a turn is in flight
         this.idleInterval = 6000;   // while idle, so external changes still show
         this.inFlight = false;
         this.consecutiveFailures = 0;
-        this.hidden = false;
+        // Where the tab actually IS, not where it was the last time a change
+        // was announced: a pane that mounts in a background tab (a link opened
+        // behind the current page) never sees a `visibilitychange`, and
+        // assuming visible would start the 2s poll in the one place it must
+        // not run.
+        this.hidden = document.hidden;
         // Where "back" goes, so descending into a subagent and returning is one
         // click rather than hunting the parent in the sidebar.
         this.navStack = [];
@@ -319,17 +350,45 @@ export class TurnstoneChat extends RailMixin(Component) {
         this._stopFailureClose = null;
 
         // A background tab should not keep polling, but coming back to it
-        // should feel instant rather than waiting out the next interval.
+        // should feel instant rather than waiting out the next interval — and
+        // going away must not let the workstream idle out, so the poll is
+        // swapped for the keepalive rather than stopped outright.
         this.onVisibility = () => {
             this.hidden = document.hidden;
             if (this.hidden) {
                 this.stopPolling();
+                this.startHeartbeat();
             } else {
+                this.stopHeartbeat();
                 this.stopPolling();
                 this.tick();
             }
         };
         document.addEventListener("visibilitychange", this.onVisibility);
+
+        // A closing tab takes the pane down without unmounting it in every
+        // browser, so this is the one teardown signal `onWillUnmount` may not
+        // get: `pagehide` fires on a close and on a navigation away. Nothing
+        // may keep touching a workstream on behalf of a tab that is gone, so the
+        // beat stops here.
+        //
+        // `browser.addEventListener` rather than `window.addEventListener`: it
+        // IS `window`'s, bound, and it is the seam Odoo provides so a component
+        // that binds to the window can be driven in a test without one. Same
+        // reason `this.storage = browser.localStorage` above.
+        //
+        // `persisted` distinguishes the two kinds of leaving. True means the
+        // page went into the back/forward cache: its timers are SUSPENDED, not
+        // destroyed, and they resume on restore — so the heartbeat is left
+        // alone and keeps working when the user presses Back. Stopping it there
+        // would quietly reintroduce the idle timeout this ticket exists to
+        // remove, in the one path where no action ever re-arms it.
+        this.onPageHide = (event) => {
+            if (!event.persisted) {
+                this.stopHeartbeat();
+            }
+        };
+        browser.addEventListener("pagehide", this.onPageHide);
 
         onWillStart(async () => {
             await this.bootstrap();
@@ -349,8 +408,15 @@ export class TurnstoneChat extends RailMixin(Component) {
         });
 
         onWillUnmount(() => {
+            // First, before the clears: a beat whose GET is already in flight
+            // is not holding an armed timer, so `stopHeartbeat()` cannot see
+            // it. The flag is what that in-flight `finally` reads before it
+            // re-arms — see `startHeartbeat()` and `_destroyed` in `setup()`.
+            this._destroyed = true;
             this.stopPolling();
+            this.stopHeartbeat();
             document.removeEventListener("visibilitychange", this.onVisibility);
+            browser.removeEventListener("pagehide", this.onPageHide);
             if (this._drainTimer) {
                 clearTimeout(this._drainTimer);
                 this._drainTimer = null;
@@ -614,10 +680,27 @@ export class TurnstoneChat extends RailMixin(Component) {
     }
 
     maybePoll() {
-        this.stopPolling();
+        if (this._destroyed) {
+            // The pane is gone. A `tick()` whose sync was in flight when it
+            // unmounted reaches here from its own `finally`, and arming the
+            // poll now would be the same post-teardown timer the beat's case
+            // is: nothing to render into, nothing to watch.
+            return;
+        }
+        // The visible loop only: `maybePoll()` runs after every action, and a
+        // keepalive whose timer was re-armed on each one would let the interval
+        // slip further and further apart — the beat's rate must be the interval,
+        // not the interval plus whatever happened before it. `stopPolling()` is
+        // the one that stops both timers ("nothing is watching any more").
+        this.clearPollHandle();
         if (this.hidden) {
+            // The visible loop stays stopped, and the keepalive takes over: a
+            // tab nobody is looking at must still touch the workstream (or it
+            // idles out and the next read 404s) but must not run the 2s poll.
+            this.startHeartbeat();
             return;  // resumed by the visibilitychange handler
         }
+        this.stopHeartbeat();
         const delay = this.pollDelay();
         if (!delay) {
             return;
@@ -729,10 +812,130 @@ export class TurnstoneChat extends RailMixin(Component) {
         }
     }
 
-    stopPolling() {
+    /** Stop the visible poll's timer ONLY — the keepalive has its own. */
+    clearPollHandle() {
         if (this.pollHandle) {
             clearTimeout(this.pollHandle);
             this.pollHandle = null;
+        }
+    }
+
+    /**
+     * Stop watching this conversation — the poll AND the keepalive.
+     *
+     * One call, both timers, because "nothing is watching any more" is one
+     * fact: two ways to say it is how one of the two gets forgotten, and a
+     * keepalive against a session nobody is looking at is exactly what decision
+     * 004 forbids. Fifteen places stop the poll; none of them has to know about
+     * the heartbeat. `maybePoll()` is the caller that re-arms it straight
+     * afterwards, when the tab is hidden — and it clears only the poll handle,
+     * so a beat already running is not restarted.
+     */
+    stopPolling() {
+        this.clearPollHandle();
+        this.stopHeartbeat();
+    }
+
+    /**
+     * Keep the workstream alive while the tab is hidden — one cheap read a minute.
+     *
+     * Why this exists at all: `visibilitychange` used to stop the poll outright
+     * and `tick()` returns immediately while hidden, so a backgrounded chat
+     * touched the workstream never. It idled past Turnstone's workstream idle
+     * window (and any proxy's) and the next read answered 404 — the same 404
+     * `_record_remote_gone` treats as a statement about the session. Decision
+     * 004 keeps the connection alive with a slow read-only beat instead of
+     * resuming the 2s poll, so a hidden tab costs one GET a minute and **no
+     * model tokens**: nothing is sent, cancelled or approved.
+     *
+     * Its own timer — never `pollHandle` — because the two facts are different:
+     * "show me what changed" (the poll, which renders) and "prove I am still
+     * here" (the beat, which must not). Two timers is what lets the poll stay
+     * stopped while the beat runs; one shared handle would make stopping the
+     * poll stop the keepalive, which is the original bug.
+     */
+    startHeartbeat() {
+        if (this._destroyed) {
+            // A beat that was mid-flight when the pane was torn down lands
+            // here from its own `finally` — the one caller `stopHeartbeat()`
+            // cannot cover, because an in-flight beat holds no armed timer.
+            // Re-arming now is a keepalive for a component that no longer
+            // exists: a GET a minute, forever, against a session nobody is
+            // looking at (OTI-6008).
+            return;
+        }
+        const s = this.state.session;
+        if (!this.hidden || !s || s.state === "closed") {
+            // Visible: the poll owns the traffic. No session: nothing to keep
+            // alive. Closed: nothing more will happen (`pollDelay()` says the
+            // same thing about the poll).
+            this.stopHeartbeat();
+            return;
+        }
+        if (this.heartbeatHandle) {
+            // One timer, never restarted: `maybePoll()` runs after every action
+            // and every poll, so re-arming here would let a busy second delay
+            // the beat indefinitely — the rate must be the interval, not the
+            // interval plus whatever happened before it.
+            return;
+        }
+        this.heartbeatHandle = setTimeout(() => this.heartbeat(), this.heartbeatInterval);
+    }
+
+    /** One keepalive beat: read the session, touch nothing else. */
+    async heartbeat() {
+        this.heartbeatHandle = null;
+        const open = this.state.session;
+        if (!open) {
+            return;  // closed while the beat was in flight
+        }
+        try {
+            const res = await rpc("/turnstone/session/get", {
+                session_id: open.id,
+                // `sync: true` is the point: only a syncing read actually asks
+                // Turnstone for the detail, which is the request that keeps the
+                // workstream from idling out. A read of the local mirror would
+                // be a no-op on the wire and keep nothing alive.
+                sync: true,
+            });
+            // The response is read for its ERROR and otherwise DROPPED. This is
+            // the whole design, not an omission:
+            //
+            // * the beat exists to touch the workstream, not to refresh the
+            //   view — the user is not looking at it;
+            // * `res.session` is a full detail with the transcript in it, and
+            //   replacing the session with it rewrites `threadMessages`, which
+            //   is the scroll effect's key. A hidden tab would then come back
+            //   scrolled to the bottom of a conversation the reader had
+            //   scrolled up in (decision 004's gotcha);
+            // * even the header is not worth writing: `state` is in that same
+            //   scroll signature, and a beat that happens to see the turn
+            //   finish would fire the effect from a tab nobody is watching.
+            //   The next visible `tick()` replaces the entire payload properly,
+            //   within one poll interval of the user coming back.
+            if (res.error) {
+                return;
+            }
+        } catch (error) {
+            // A beat that fails says nothing to the user: it is not a request
+            // they made, and a toast every minute from a background tab is
+            // worse than the idle timeout it is preventing. The next beat
+            // tries again; the visible poll narrates a real outage when the
+            // user comes back.
+        } finally {
+            // Re-arm only while the tab is still hidden. On return the
+            // visibilitychange handler has already stopped the beat and started
+            // the poll, and this must not restart it behind that decision.
+            if (this.hidden) {
+                this.startHeartbeat();
+            }
+        }
+    }
+
+    stopHeartbeat() {
+        if (this.heartbeatHandle) {
+            clearTimeout(this.heartbeatHandle);
+            this.heartbeatHandle = null;
         }
     }
 
@@ -1756,6 +1959,10 @@ export class TurnstoneChat extends RailMixin(Component) {
         }
         this.state.session = null;
         this.state.sessions = res.sessions || [];
+        // Nothing is open, so there is nothing to keep alive — and no timer may
+        // outlive the conversation it was keeping (decision 004: "no heartbeat
+        // against a session nobody is looking at"). `stopPolling()` stops the
+        // beat too; this line is the intent, not a second mechanism.
         this.stopPolling();
         this.forgetSession();
         // There is no conversation left to show: a phone goes back to the list

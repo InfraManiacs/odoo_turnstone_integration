@@ -1,0 +1,158 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <!--
+        The approval notice (OTI-6010, decision 005 §2).
+
+        WHAT IT IS
+
+        The body of the mail that tells every Turnstone administrator an
+        automated session is stopped on a tool call. It is rendered by
+        `turnstone.approval.render_notice()` / `_notice_vals()` and — this
+        ticket only — nothing sends it. Delivery and the once-per-cycle guard
+        are #6011.
+
+        WHY IT IS A TEMPLATE AND NOT A PYTHON STRING
+
+        The wording is a deployment's own: which facts it shows, in what order,
+        whether it names the session. An administrator can edit this record in
+        Settings › Technical › Email Templates and the change reaches the mail,
+        because `_notice_part()` renders *this* record rather than a second copy
+        of the sentence in Python. A body assembled in code would be a template
+        that editing did nothing to, which is worse than no template at all.
+
+        WHAT IT TAKES
+
+        Every value below is one key of `render_notice()`'s return value, so the
+        template and the renderer cannot drift:
+
+        * ``statement`` — the one-line answer to "what is it trying to do".
+          The judge's `intent_summary` when one reached Odoo, and otherwise
+          exactly "intent not assessed (judge disabled)". It is never the tool
+          name: a reader must be able to tell "something assessed this" from
+          "nothing did" (`models/turnstone_approval.py`, `_statement()`).
+        * ``automation`` / ``run`` — the rule that fired and the run it
+          produced, so the mail says what work is stuck and not just that
+          something is.
+        * ``tool`` — the tool waiting for a human.
+        * ``session_name`` / ``waiting_since_text`` — where it is happening and
+          how long it has been waiting.
+        * ``preview`` — Turnstone's own rendering of the call's arguments.
+
+        WHY THE PAGE BREAK
+
+        ``preview`` is **untrusted content**: it is a tool call's arguments, and
+        those can contain whatever the agent read — a customer's message, a
+        file, a page. It is evidence, not an explanation, so it sits on the far
+        side of a page break: a printed notice, or a print-to-PDF, keeps the
+        statement and the facts on the first page and puts the raw arguments
+        after them. The visible rule is the on-screen counterpart for the many
+        mail clients that ignore print CSS, so the reader can still see where
+        the trusted part stops.
+
+        `t-out` (not `t-esc`/raw) is deliberate for every value: the statement
+        comes from an LLM verdict and the preview from a tool call, and neither
+        may be able to inject markup into a mail that an administrator trusts.
+    -->
+    <data noupdate="1">
+
+        <record id="mail_template_turnstone_approval_notice" model="mail.template">
+            <field name="name">Turnstone: tool approval waiting</field>
+            <field name="description">Sent to every Turnstone administrator when
+                an automated session stops on a tool call that needs a person's
+                decision. Rendered by the Turnstone integration; not sent by it.</field>
+            <!-- `turnstone.approval` is the record this notice is ABOUT: one
+                 pending cycle. The template never goes through `send_mail()`
+                 with approval ids — the renderer reads this body with
+                 `ir.qweb` — but naming the model is what makes the template
+                 findable and editable as "the approval notice". -->
+            <field name="model_id" ref="model_turnstone_approval"/>
+            <!-- Subject and body are both QWeb, and both rendered by
+                 `_notice_part()` with the same values, so one template holds
+                 the whole wording. `<t t-out="…"/>` rather than `{{ … }}`
+                 because the subject is rendered by the same engine as the body
+                 — two engines would be two sets of placeholders to keep in
+                 step, and an administrator editing this form would have to
+                 know which field used which.
+
+                 The subject's QWeb is ESCAPED here (`&lt;t …&gt;`), and that
+                 is load-bearing, not tidiness: `subject` is a plain Char
+                 field, so a `<t>` element inside it is mixed content that
+                 Odoo's import RELAXNG schema (`import_xml.rng`) refuses — the
+                 whole module fails to install (`Element odoo has extra
+                 content: data`), which is how OTI-6065 was found. The
+                 renderer un-escapes it: `_notice_part()` reads the field as a
+                 string and parses it with `html.fragment_fromstring()`, so the
+                 text becomes the `<t t-out="tool"/>` element again at render
+                 time and the tool name is substituted exactly as before.
+                 Edit it the same way — escaped — or the module stops
+                 installing. -->
+            <field name="subject">Turnstone approval waiting: &lt;t t-out="tool"/&gt;</field>
+            <field name="use_default_to" eval="False"/>
+            <field name="auto_delete" eval="False"/>
+            <!-- lang=None: rendered in the language of whoever renders it, which
+                 is the cron's environment rather than a customer's. The body is
+                 operational, and `translate` on the fields still lets a
+                 deployment translate it. -->
+            <field name="body_html" type="html">
+                <div style="margin:0;padding:0;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5;color:#1f1a17;">
+                    <p style="margin:0 0 16px 0;">
+                        An automated Turnstone session has stopped on a tool call
+                        that needs a person to approve or deny it.
+                    </p>
+
+                    <!-- The statement first, and on its own: it is the only
+                         thing in the mail that answers "what is it trying to
+                         do", and it is either the judge's words or the honest
+                         admission that nothing assessed the call. -->
+                    <p style="margin:0 0 16px 0;font-size:16px;" t-out="statement"/>
+
+                    <table style="border-collapse:collapse;margin:0 0 16px 0;">
+                        <tr t-if="automation">
+                            <td style="padding:2px 12px 2px 0;color:#5f574f;">Automation</td>
+                            <td style="padding:2px 0;"><strong t-out="automation"/></td>
+                        </tr>
+                        <tr t-if="run">
+                            <td style="padding:2px 12px 2px 0;color:#5f574f;">Run</td>
+                            <td style="padding:2px 0;" t-out="run"/>
+                        </tr>
+                        <tr>
+                            <td style="padding:2px 12px 2px 0;color:#5f574f;">Tool</td>
+                            <td style="padding:2px 0;"><strong t-out="tool"/></td>
+                        </tr>
+                        <tr t-if="session_name">
+                            <td style="padding:2px 12px 2px 0;color:#5f574f;">Session</td>
+                            <td style="padding:2px 0;" t-out="session_name"/>
+                        </tr>
+                        <tr t-if="waiting_since_text">
+                            <td style="padding:2px 12px 2px 0;color:#5f574f;">Waiting since</td>
+                            <td style="padding:2px 0;" t-out="waiting_since_text"/>
+                        </tr>
+                    </table>
+
+                    <p style="margin:0 0 24px 0;">
+                        Open the Pending Approvals table in Odoo to read the
+                        conversation and decide.
+                    </p>
+
+                    <!-- Everything above is what a person deciding needs.
+                         Everything below is the call itself, which is not an
+                         explanation and is not trusted. The page break keeps the
+                         two apart on paper; the rule keeps them apart on
+                         screen. -->
+                    <div style="page-break-after: always;"></div>
+                    <hr style="border:none;border-top:1px solid #d8d2cb;margin:24px 0 16px 0;"/>
+
+                    <p style="margin:0 0 8px 0;color:#5f574f;">
+                        The call, as Turnstone rendered it. This is the tool's
+                        own arguments, not a summary — it can contain whatever
+                        the agent read, so read it as untrusted.
+                    </p>
+                    <pre style="margin:0;padding:12px;background:#f6f4f1;border-radius:4px;white-space:pre-wrap;word-break:break-word;font-family:Menlo,Consolas,monospace;font-size:12px;" t-out="preview"/>
+                </div>
+            </field>
+        </record>
+
+    </data>
+
+</odoo>

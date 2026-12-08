@@ -10,6 +10,7 @@ from . import turnstone_trigger_chatter
 from . import turnstone_trigger_schedule
 from . import turnstone_audit_log
 from . import turnstone_session
+from . import turnstone_approval
 from . import turnstone_session_group
 from . import turnstone_session_preference
 from . import turnstone_message

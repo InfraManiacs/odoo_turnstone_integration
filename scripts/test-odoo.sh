@@ -42,7 +42,7 @@
 #                          --resume, re-attach to a --keep run
 #   OTI_TEST_ODOO_IMAGE    default odoo:19.0-20260926
 #   OTI_TEST_REQUIRE_TESTS 1 = a run that collects no test is a failure
-#   OTI_TEST_WAIT_TIMEOUT  seconds to wait for db+mock health, default 180
+#   OTI_TEST_WAIT_TIMEOUT  seconds to wait for db+mock readiness, default 180
 #   OTI_TEST_LOG_DIR       where the run log goes, default $TMPDIR
 #   OTI_TEST_LOG           exact path for the run log
 #   OTI_TEST_MOCK_LOG_LEVEL  mock server verbosity, default WARNING
@@ -207,9 +207,88 @@ echo "test-odoo: database $database (fresh; never reused)"
 echo "test-odoo: log     $log_file"
 
 # ---------------------------------------------------------------------------
-# 1. Dependencies up, and the mock reachable *by service name* from Odoo.
+# 1. Dependencies up and *ready*.
+#
+# `pg_isready` is not a readiness check: it returns 0 as soon as the postmaster
+# accepts a connection, which on a fresh volume happens while the cluster is
+# still in crash recovery. `compose up --wait` trusting that healthcheck sent
+# the run on into "FATAL: the database system is in recovery mode" and ten
+# minutes of installing nothing (OTI-6179). The db healthcheck now requires a
+# successful query too; this loop is the other half of the same rule. It waits
+# on real queries, and when it gives up it says what it was waiting on and what
+# the last failure was, rather than leaving a psql error to explain itself to
+# somebody reading a log 200 lines further down.
 # ---------------------------------------------------------------------------
-compose up -d --wait --wait-timeout "$wait_timeout" db mock-turnstone
+ready_start=$SECONDS
+ready_deadline=$((SECONDS + wait_timeout))
+
+# No --wait here: compose's wait would gate on the healthchecks and report a
+# timeout in its own words. The loop below is the only readiness gate, so its
+# diagnosis is the one you see.
+if ! compose up -d db mock-turnstone; then
+    echo "test-odoo: FAILED: could not start db and mock-turnstone (compose up -d)." >&2
+    echo "test-odoo: if this is a subnet collision with a --keep run, set OTI_TEST_SUBNET." >&2
+    exit 1
+fi
+
+# Both checks share the one OTI_TEST_WAIT_TIMEOUT budget. last_db_error keeps
+# the most recent failure so an expiry names the real cause -- recovery mode,
+# auth, refused connection -- instead of only "timed out".
+db_ready=0
+mock_ready=0
+last_db_error=""
+while :; do
+    # Always attempt the checks before judging the deadline: an expiry that
+    # reported before the first attempt would have nothing to say about why.
+    if [ "$db_ready" = 0 ]; then
+        # -tAc: tuple only, unaligned, command -- so success is exactly "1". A
+        # database still in recovery answers this with an error rather than a
+        # 1, which is the whole point of asking.
+        #
+        # -h 127.0.0.1 is equally load-bearing: the image's entrypoint runs a
+        # temporary socket-only server during initdb, and a socket connection
+        # reaches *that* one and gets a cheerful "1" while the real server has
+        # not started. The temporary server never listens on TCP, so asking
+        # over loopback cannot be answered early.
+        if db_out=$(compose exec -T db psql -h 127.0.0.1 -U odoo -d postgres -tAc 'select 1' 2>&1) &&
+                [ "$(printf '%s' "$db_out" | tr -d '[:space:]')" = 1 ]; then
+            db_ready=1
+            echo "test-odoo: db ready -- 'select 1' answered over TCP after $((SECONDS - ready_start))s"
+        else
+            last_db_error=$(printf '%s' "$db_out" | tr '\n' ' ' | sed 's/  */ /g' | cut -c1-200)
+            [ -n "$last_db_error" ] || last_db_error="psql exited non-zero with no output"
+        fi
+    fi
+
+    if [ "$mock_ready" = 0 ]; then
+        if compose exec -T mock-turnstone python -c \
+                "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8099/health', timeout=3)" \
+                >/dev/null 2>&1; then
+            mock_ready=1
+            echo "test-odoo: mock ready -- /health answered after $((SECONDS - ready_start))s"
+        fi
+    fi
+
+    if [ "$db_ready" = 1 ] && [ "$mock_ready" = 1 ]; then
+        break
+    fi
+
+    if [ "$SECONDS" -ge "$ready_deadline" ]; then
+        echo "test-odoo: FAILED: dependencies were not ready after ${wait_timeout}s (OTI_TEST_WAIT_TIMEOUT)." >&2
+        if [ "$db_ready" = 0 ]; then
+            echo "test-odoo:   waited on db:   a successful 'select 1' over TCP (psql -h 127.0.0.1 -U odoo -d postgres)" >&2
+            echo "test-odoo:   last db error:  ${last_db_error:-psql produced no output}" >&2
+        fi
+        if [ "$mock_ready" = 0 ]; then
+            echo "test-odoo:   waited on mock: HTTP GET http://127.0.0.1:8099/health did not answer" >&2
+        fi
+        echo "test-odoo:   logs follow; project $project is torn down on exit:" >&2
+        compose logs --no-color db mock-turnstone >&2 || true
+        exit 1
+    fi
+
+    sleep 1
+done
 
 # The tests will talk to the mock as http://mock-turnstone:8099, so prove that
 # name resolves and answers before spending time on an Odoo install. A failure

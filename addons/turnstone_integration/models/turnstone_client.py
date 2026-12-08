@@ -12,6 +12,7 @@ exists to enforce:
 
 import json
 import logging
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,6 +29,34 @@ DEFAULT_TIMEOUT = 30
 # Creating a session with an initial_message can block while the first turn is
 # dispatched, and a tool-heavy turn is slower still.
 LONG_TIMEOUT = 120
+
+# -- retrying a read that a 404 may not have meant --------------------------
+#
+# A 404 from `/cluster/ws/{id}/detail` does NOT only mean "expired". Through the
+# route proxy it also means a routing/ownership miss for a node that does not
+# host the workstream ("Transparent retry on 404 (at most once) … it can heal on
+# one retry", `console/server.py:2973-2981`), and it is the console's identical
+# body for a row the caller may not see. So the read is retried before the 404
+# is believed, because `turnstone_session._sync_from_server()` clears the
+# transcript the moment `TurnstoneNotFound` is raised, and one transient blip
+# must not cost the conversation (decision 004, OTI-5969).
+#
+# Transport failures are retried for the same reason: a reset connection is not
+# evidence about the workstream either.
+#
+# The bounds are load-bearing: 3 attempts total with 0.5 s then 1.5 s between
+# them (~2 s worst case) fits inside the chat's 2 s poll, and a deeper retry
+# would turn one slow console into a hung request. IDEMPOTENT READS ONLY.
+# Every POST — `send`, `cancel`, `approve`, `cancel_queued`, `close`, `retry`,
+# `rewind` — is single-shot, always: a retried send is a duplicate message and a
+# retried approve is a second decision the user did not make.
+RETRY_ATTEMPTS = 3
+#: `RETRY_ATTEMPTS - 1` is how long this is: the sleep after each failed attempt
+#: except the last, which has nothing left to wait for.
+RETRY_BACKOFF_SECONDS = (0.5, 1.5)
+#: The one method that may be retried. Named rather than derived from "not POST"
+#: so a future PUT/PATCH cannot inherit retries by accident.
+RETRY_METHOD = "GET"
 
 # How much of a failing response body is kept. A 500 body is a sentence or a
 # JSON object at best and a proxy's HTML error page at worst; 500 characters is
@@ -110,6 +139,29 @@ class TurnstoneNotFound(TurnstoneError):
     for a session: the workstream is gone, rather than unreachable, and only a
     caller that can tell the two apart may act on the difference. The same
     message text is useless for that decision -- it is translated.
+
+    Raised by ``_request`` only after ``RETRY_ATTEMPTS`` GET attempts have all
+    answered 404. A 404 the first time is not proof of expiry: through the route
+    proxy it can be a routing/ownership miss that heals on one retry (decision
+    004, OTI-5969).
+    """
+
+
+class TurnstoneUnreachable(TurnstoneError):
+    """The server was never reached: `URLError` — a reset, a timeout, a DNS miss.
+
+    A subclass so every existing ``except TurnstoneError`` still catches it, and
+    the message is the one callers have always seen ("Cannot reach Turnstone
+    at …"). It exists for one decision only: ``_request`` retries a `GET` on
+    this and on ``TurnstoneNotFound``, and must not retry the statuses that are
+    statements about the request (401/403/409/5xx). Without a class the two
+    would be indistinguishable inside a ``TurnstoneError``, since
+    ``_request_once`` has already replaced the urllib exception by the time the
+    retry sees it.
+
+    It is deliberately NOT a ``TurnstoneNotFound``: an unreachable server is not
+    evidence about the workstream, so the session layer must not clear a
+    transcript on it.
     """
 
 
@@ -229,6 +281,71 @@ class TurnstoneClient:
     # -- transport ---------------------------------------------------------
 
     def _request(self, method, path, payload=None, params=None, timeout=None):
+        """One API call, retried only when retrying cannot duplicate a side effect.
+
+        A `GET` is attempted up to ``RETRY_ATTEMPTS`` times, sleeping
+        ``RETRY_BACKOFF_SECONDS`` between failures, and only a 404 or a
+        `urllib.error.URLError` is retried — those are the two answers that may
+        not be about the resource: a transient route miss through the proxy, and
+        a transport that did not reach the server. 401/403/409/5xx and a
+        non-JSON body are statements rather than blips, so they raise at once, as
+        they always did.
+
+        Everything else — every POST — goes through `_request_once` exactly once.
+        A retried send is a duplicate message; a retried approve resolves a cycle
+        twice. There is no retry path that reaches them, and no caller has to
+        know: the bound lives here, once, so `_sync_from_server` stays the code
+        that decides what a 404 *means*.
+        """
+        if method != RETRY_METHOD:
+            return self._request_once(method, path, payload, params, timeout)
+        attempt = 1
+        while True:
+            try:
+                return self._request_once(method, path, payload, params, timeout)
+            except (TurnstoneNotFound, TurnstoneUnreachable, urllib.error.URLError) as exc:
+                # `urllib.error.URLError` is named as well as `TurnstoneUnreachable`
+                # because `_request_once` is what replaces the former with the
+                # latter; this catches a raw urllib failure from a future code
+                # path that forgets to. `HTTPError` is a `URLError` subclass and
+                # never arrives here raw: `_request_once` classifies every status
+                # before it returns, so only transport failures reach this tuple.
+                if attempt >= RETRY_ATTEMPTS:
+                    raise
+                delay = RETRY_BACKOFF_SECONDS[attempt - 1]
+                _logger.warning(
+                    "Turnstone %s %s -> attempt %s of %s failed (%s); retrying in %ss",
+                    method, self._redact(path), attempt, RETRY_ATTEMPTS,
+                    self._describe_failure(exc), delay,
+                )
+                self._sleep(delay)
+                attempt += 1
+
+    def _sleep(self, seconds):
+        """The one place a retry waits.
+
+        A method rather than a bare ``time.sleep`` call, so a test can pace its
+        own retry without patching the process-wide `time` module: freezing
+        `time.sleep` globally would also stop the fixture's own timeouts and any
+        other thread's waiting. This names the wait, and nothing else about it.
+        """
+        time.sleep(seconds)
+
+    @staticmethod
+    def _describe_failure(exc):
+        """A short, redaction-safe word for why an attempt failed.
+
+        The retry line is a log line, and the failure it is about has already
+        been logged (and redacted) by `_request_once`. So this names only the
+        shape — the status code, or "transport" for a failure that never got an
+        answer — and never repeats the body, which is where a token would be.
+        """
+        if isinstance(exc, TurnstoneNotFound):
+            return "HTTP 404"
+        return "transport"
+
+    def _request_once(self, method, path, payload=None, params=None, timeout=None):
+        """One attempt. Raises exactly as `_request` always has."""
         url = self.api + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
@@ -262,6 +379,11 @@ class TurnstoneClient:
             # and no literal can then match. The read is whole either way, so
             # ordering the two costs nothing.
             body = self._redact(exc.read().decode())[:BODY_EXCERPT_CHARS]
+            # The body, not just the code: for a 404 on a send it is the ONLY
+            # place the server says WHY (``{"error": "coordinator not found"}``
+            # — the coordinator was evicted from memory, the row survives,
+            # OTI-6484). Discarding it here is what left the caller nothing to
+            # act on and the log one INFO line.
             _logger.warning(
                 "Turnstone %s %s -> HTTP %s: %s",
                 method, self._redact(path), exc.code, body,
@@ -286,7 +408,7 @@ class TurnstoneClient:
                 % {"code": exc.code, "path": path, "body": body}
             ) from exc
         except urllib.error.URLError as exc:
-            raise TurnstoneError(
+            raise TurnstoneUnreachable(
                 _("Cannot reach Turnstone at %(url)s: %(reason)s")
                 % {"url": self.base_url, "reason": exc.reason}
             ) from exc
