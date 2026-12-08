@@ -256,7 +256,8 @@ class TestApprovalTable(ApprovalCase):
         self.assertEqual(row["automation_id"], self.rule.id,
                          "the row names its automation")
         self.assertEqual(row["waiting_since"], session.last_activity,
-                         "waiting-since is the session's last known activity")
+                         "no notice row yet: waiting-since falls back to the "
+                         "session's last known activity")
         self.assertIn("odoo_write", row["preview"])
 
     def test_two_cycles_in_one_session_are_two_rows(self):
@@ -346,6 +347,61 @@ class TestApprovalTable(ApprovalCase):
 
         self.assertEqual([r["session_id"] for r in result["records"]],
                          [first.id, second.id])
+
+    def test_waiting_time_grows_across_poll_ticks_once_the_cycle_is_noticed(
+            self):
+        """OTI-6193: the wait must not reset when the poll re-stamps the session.
+
+        `sync_from_server()` writes `last_activity = now()` on every poll tick
+        (models/turnstone_session.py), so a row that read `last_activity` would
+        show a 40-minute-old approval as "a few seconds". The fix keys the
+        waiting time on the notice row's `notified_at` — written once, when the
+        poll first saw the cycle pending. Two syncs (the second one moving
+        `last_activity` forward, as the real one does) must show the SAME,
+        older waiting time, and a tick AFTER the first announce must show it
+        growing rather than resetting to the tick's own stamp.
+        """
+        session = self.make_session(self.owner, pending=[
+            _cycle("cycle-grow", ("call-1", "tool__a", "a", "ask")),
+        ], name="Growing wait session")
+
+        # First tick: no notice row yet, so the row shows the fallback — the
+        # session's current `last_activity`, not an empty column.
+        first_stamp = session.last_activity
+        row = self.rows(domain=[("session_id", "=", session.id)])["records"][0]
+        self.assertEqual(row["waiting_since"], first_stamp,
+                         "before the first announce the fallback still shows")
+
+        # The first announce writes the notice row. Pin `notified_at` to a
+        # planted older moment — the first-seen time, which is what the poll
+        # recorded when it first saw the cycle pending.
+        self.env["turnstone.approval.notice"].sudo().create({
+            "session_id": session.id,
+            "cycle_id": "cycle-grow",
+            "notified_at": "2026-06-01 00:00:00",
+        })
+
+        # Second poll tick: the sync re-stamps `last_activity` to now, exactly
+        # as `sync_from_server()` does on every tick.
+        session.last_activity = "2026-06-02 12:00:00"
+        row = self.rows(domain=[("session_id", "=", session.id)])["records"][0]
+        self.assertEqual(row["waiting_since"], "2026-06-01 00:00:00",
+                         "the waiting time kept the first-seen moment instead "
+                         "of resetting to the tick's stamp")
+
+        # And a tick LATER (the wait has grown by an hour of real time) still
+        # shows the first-seen moment: the value grows with the wait because
+        # `notified_at` is fixed in the past and now keeps moving past it, not
+        # because the row re-reads a moving field. What must NOT happen is the
+        # value jumping to the tick's own stamp.
+        session.last_activity = "2026-06-02 13:00:00"
+        row = self.rows(domain=[("session_id", "=", session.id)])["records"][0]
+        self.assertEqual(row["waiting_since"], "2026-06-01 00:00:00",
+                         "the wait is measured from first seen and grows as "
+                         "now moves past the planted `notified_at`")
+        self.assertLess(row["waiting_since"], session.last_activity,
+                        "the displayed wait is older than the newest tick's "
+                        "stamp — it did not reset to it")
 
     def test_a_limit_counts_rows_not_sessions(self):
         """Paging is over rows: a session with two cycles is two of them."""

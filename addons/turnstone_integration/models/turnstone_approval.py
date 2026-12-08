@@ -342,10 +342,14 @@ class TurnstoneApproval(models.TransientModel):
     )
     waiting_since = fields.Datetime(
         readonly=True,
-        help="When Odoo last heard from the server about this session. The "
-             "payload carries no per-cycle timestamp — `PendingApprovalDetail` "
-             "has no such field — so this is the honest bound: the approval has "
-             "been waiting at least since this moment.",
+        help="When this cycle was first seen pending — the `notified_at` of "
+             "its `turnstone.approval.notice` row, written once when the poll "
+             "first announced it. For a cycle with no notice row yet (before "
+             "the first announce), the session's `last_activity`, which the "
+             "sync re-stamps on every poll tick and so is only a lower bound "
+             "until the notice exists. Never `last_activity` once a notice "
+             "row exists: that value moves forward with every tick and would "
+             "reset the waiting time (OTI-6193).",
     )
 
     # -- what the row is attached to ---------------------------------------
@@ -449,6 +453,19 @@ class TurnstoneApproval(models.TransientModel):
             [("session_id", "=", session.id)],
             order="create_date desc, id desc", limit=1,
         )
+        # The first-seen moment of each pending cycle, from the notice rows the
+        # delivery half writes (OTI-6193). `session.last_activity` cannot carry
+        # the waiting time: `sync_from_server()` re-stamps it on EVERY poll
+        # tick, so a cycle waiting 40 minutes would display as "a few seconds"
+        # five minutes after it was first seen. The notice row's `notified_at`
+        # is written once, when the poll first saw the cycle pending, and never
+        # moves. Read with `sudo()`: a notice is a fact about a cycle, and a
+        # user who can see the row (their session passed `search()` above)
+        # need not be able to read the notice model directly.
+        notice_model = self.env["turnstone.approval.notice"].sudo()
+        waiting = {n.cycle_id: n.notified_at for n in notice_model.search([
+            ("session_id", "=", session.id),
+        ])}
 
         rows = []
         seen = set()
@@ -476,7 +493,12 @@ class TurnstoneApproval(models.TransientModel):
                 "tool_name": flat.get("tool") or False,
                 "preview": flat.get("preview") or False,
                 "intent_summary": self._intent(flat.get("judge")),
-                "waiting_since": session.last_activity,
+                # First seen (the notice's `notified_at`) once the cycle has
+                # been announced; the session's re-stamped `last_activity` is
+                # only a fallback for a cycle no notice covers yet — better a
+                # value that under-reports the wait than an empty column, and
+                # the email reads this same value so the two cannot disagree.
+                "waiting_since": waiting.get(cycle_id) or session.last_activity,
                 "automation_run_id": run.id or False,
                 "automation_id": run.automation_id.id or False,
             })

@@ -283,6 +283,34 @@ class TestApprovalNotification(NotificationCase):
         self.assertIn(NOTICE_NOT_ASSESSED, body)
         self.assertIn("mcp__odoo__odoo_write", body)
 
+    def test_the_emails_waiting_since_is_the_rows_not_the_tick(self):
+        """OTI-6193: the email's 'Waiting since' reads the SAME first-seen value.
+
+        The table's row and the notice's email must not disagree about when
+        the approval started waiting. The cycle gets a notice row with a
+        planted older `notified_at` and the session's `last_activity` is then
+        re-stamped (what every poll tick does); the email rendered afterwards
+        must carry the planted first-seen moment, not the tick's stamp.
+        """
+        session = self.make_session()
+        row = self.env[APPROVAL]._rows_for(session)[0]
+        self.env["turnstone.approval.notice"].sudo().create({
+            "session_id": session.id,
+            "cycle_id": row["cycle_id"],
+            "notified_at": "2026-06-01 00:00:00",
+        })
+        session.last_activity = "2026-06-02 12:00:00"
+
+        row = self.env[APPROVAL]._rows_for(session)[0]
+        values = self.env[APPROVAL]._notice_vals(row)
+
+        self.assertEqual(
+            str(values["waiting_since"]), "2026-06-01 00:00:00",
+            "the email's waiting-since must be the cycle's first-seen moment, "
+            "the same value the table's row shows",
+        )
+        self.assertIn("2026-06-01", values["waiting_since_text"])
+
     def test_a_second_sync_of_the_same_cycle_sends_nothing(self):
         """Criterion 2: the guard is on the CYCLE, so a re-sync is a no-op.
 
