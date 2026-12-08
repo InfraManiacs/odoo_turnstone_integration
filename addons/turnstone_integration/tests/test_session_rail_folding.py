@@ -221,6 +221,20 @@ const hintDrawn = (component, group) => {
 let storage;
 globalThis.__otiStorage = null; // assigned below, before the module is imported
 
+//: What the module bound to the window, through `browser.addEventListener`.
+//: `turnstone_rail.js` imports `browser` only for its `localStorage`, but the
+//: stub is the window seam every module in this bundle shares, so it carries
+//: the listener methods too rather than throw the day one of them binds one.
+const WINDOW_LISTENERS = {};
+globalThis.__otiWindowListeners = {
+    add(name, fn) {
+        (WINDOW_LISTENERS[name] ||= []).push(fn);
+    },
+    remove(name, fn) {
+        WINDOW_LISTENERS[name] = (WINDOW_LISTENERS[name] || []).filter((f) => f !== fn);
+    },
+};
+
 const STUBS = {
     "@odoo/owl": `
         // Owl's useState returns a proxy that lives on the component instance
@@ -249,7 +263,18 @@ const STUBS = {
             );
     `,
     "@web/core/user": `export const user = { userId: 1 };`,
-    "@web/core/browser/browser": `export const browser = { localStorage: globalThis.__otiStorage };`,
+    "@web/core/browser/browser": `
+        // The real object is Odoo's window seam: every window method bound, so a
+        // component that binds a window listener can be driven without a window.
+        // This is the smallest version of that — localStorage, and
+        // add/removeEventListener wired to the harness's own listener table, the
+        // same shape \`test_keepalive_design.py\` uses.
+        export const browser = {
+            localStorage: globalThis.__otiStorage,
+            addEventListener: (name, fn) => globalThis.__otiWindowListeners.add(name, fn),
+            removeEventListener: (name, fn) => globalThis.__otiWindowListeners.remove(name, fn),
+        };
+    `,
 };
 
 const dataUrl = (source) =>
