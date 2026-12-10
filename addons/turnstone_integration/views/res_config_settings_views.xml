@@ -24,6 +24,8 @@
                                  help="Who an automation run is attributed to when its rule runs as 'The automation user' — a cron or a webhook has no user of its own. They must be a Turnstone User who may use the rule's agent, or the run is refused.">
                             <field name="turnstone_automation_user_id"
                                    options="{'no_create': True}"/>
+                            <field name="turnstone_default_automation_user_id"
+                                   options="{'no_create': True}"/>
                         </setting>
                     </block>
                     <block title="Chat" name="turnstone_chat_block">
