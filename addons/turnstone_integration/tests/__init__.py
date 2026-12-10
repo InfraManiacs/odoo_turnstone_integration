@@ -1,4 +1,5 @@
 from . import test_approval_resolution
+from . import test_automation_settings
 from . import test_archive_read_design
 from . import test_archive_read_path
 from . import test_automation_core
