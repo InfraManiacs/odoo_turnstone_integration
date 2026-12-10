@@ -1,5 +1,10 @@
-from odoo import _, fields, models
+from odoo import _, api, fields, models
 from odoo.exceptions import UserError
+
+# The storage key `turnstone.automation._automation_user()` already reads for the
+# identity runs nobody triggered fall back to. Declared here so the field and
+# the validator share one source for the key rather than each spelling it out.
+AUTOMATION_USER_PARAM = "turnstone_integration.automation_user_id"
 
 
 class ResConfigSettings(models.TransientModel):
@@ -38,6 +43,36 @@ class ResConfigSettings(models.TransientModel):
              "Lower is more responsive and more cron wakeups. 1 is the shortest "
              "interval Odoo's scheduler supports.",
     )
+    turnstone_default_automation_user_id = fields.Many2one(
+        "res.users",
+        string="Default Automation User",
+        config_parameter=AUTOMATION_USER_PARAM,
+        help="The identity runs nobody triggered fall back to. A rule set to "
+             "\"Automation User\" and a launch with no triggering user both "
+             "resolve through this value (see "
+             "turnstone.automation._automation_user); the referenced user must "
+             "exist and be active, or saving refuses the setting.",
+    )
+
+    @api.constrains("turnstone_default_automation_user_id")
+    def _check_turnstone_default_automation_user(self):
+        """Refuse a referenced user that is gone or inactive.
+
+        `_automation_user()` already refuses a missing id at run time, but a
+        bad setting left to fail only on the next unattended run is a setting
+        that quietly breaks at the worst moment. Checking here means an
+        administrator who picks an archived user learns it on Save, not in a
+        run log hours later.
+        """
+        for settings in self:
+            user = settings.turnstone_default_automation_user_id
+            if not user:
+                continue
+            if not user.exists() or not user.active:
+                raise UserError(_(
+                    "The default automation user must be an existing, active "
+                    "user. Clear the field or pick another before saving."
+                ))
 
     def set_values(self):
         """Push the drain interval onto its cron row after the settings are saved.
