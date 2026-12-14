@@ -44,7 +44,11 @@
                     <group>
                         <group string="Connection">
                             <field name="base_url" placeholder="https://turnstone.example.com"/>
-                            <field name="api_token" password="True"
+                            <field name="api_token_hint" invisible="not id"
+                                   groups="turnstone_integration.group_turnstone_manager"/>
+                            <field name="api_token_new" password="True"
+                                   required="not id"
+                                   placeholder="Paste a token to replace the current one"
                                    groups="turnstone_integration.group_turnstone_manager"/>
                             <field name="is_default"/>
                             <field name="active" invisible="1"/>
@@ -62,7 +66,11 @@
                                colspan="2"
                                placeholder="Leave empty to allow any Turnstone User"/>
                     </group>
-                    <div class="alert alert-info" role="status" invisible="not status">
+                    <field name="status_ok" invisible="1"/>
+                    <div class="alert alert-success" role="status" invisible="not status or not status_ok">
+                        <field name="status" readonly="1" nolabel="1"/>
+                    </div>
+                    <div class="alert alert-danger" role="status" invisible="not status or status_ok">
                         <field name="status" readonly="1" nolabel="1"/>
                     </div>
                     <notebook>

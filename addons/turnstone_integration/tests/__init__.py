@@ -5,15 +5,16 @@ from . import test_approval_table
 from . import test_approve_from_table
 from . import test_archive_read_design
 from . import test_archive_read_path
+from . import test_auto_continuation
 from . import test_automation_core
 from . import test_automation_launch
 from . import test_automation_ui
 from . import test_automation_user_setting
 from . import test_automation_worker
-from . import test_auto_continuation
 from . import test_chat_local_state
 from . import test_common
 from . import test_composer_attach_button
+from . import test_connection_token
 from . import test_continuation_e2e
 from . import test_conversation_design
 from . import test_dedupe_excludes_failed
@@ -27,6 +28,7 @@ from . import test_queue_drain
 from . import test_queued_message_surface
 from . import test_queued_remove
 from . import test_queued_state
+from . import test_rail_groups_flow
 from . import test_retry_failed_run
 from . import test_retry_on_transient_404
 from . import test_schedule_naive_fix_is_noop
@@ -45,7 +47,6 @@ from . import test_session_persistence
 from . import test_session_preference
 from . import test_session_preview
 from . import test_session_rail_design
-from . import test_rail_groups_flow
 from . import test_session_rail_folding
 from . import test_session_rail_scope
 from . import test_session_rename
@@ -63,4 +64,3 @@ from . import test_trigger_webhook
 from . import test_trigger_website
 from . import test_turn_archive
 from . import test_turn_model
-
