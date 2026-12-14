@@ -523,10 +523,12 @@ class TurnstoneSession(models.Model):
           default kind -- are fully covered.
         """
         self.ensure_one()
-        return str(uuid.uuid5(
+        # Turnstone validates ws_id as 32 lowercase hex chars; the dashed UUID
+        # string is rejected with HTTP 400 "invalid ws_id format".
+        return uuid.uuid5(
             _ID_NAMESPACE,
             "turnstone.session/%d" % self.id,
-        ))
+        ).hex
 
     def _ensure_started(self, first_message=None):
         """Create the workstream on Turnstone if this session has none yet.
@@ -1733,10 +1735,12 @@ class TurnstoneSession(models.Model):
         self.ensure_one()
         if not self.continuation_key:
             return None
-        return str(uuid.uuid5(
+        # Turnstone validates ws_id as 32 lowercase hex chars; the dashed UUID
+        # string is rejected with HTTP 400 "invalid ws_id format".
+        return uuid.uuid5(
             _ID_NAMESPACE,
             "turnstone.session/continuation/%s" % self.continuation_key,
-        ))
+        ).hex
 
     def _continuation_lock(self):
         """Become the one continuation of this conversation, or wait for it.
