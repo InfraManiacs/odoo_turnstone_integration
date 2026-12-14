@@ -43,7 +43,6 @@ server. An implementation that read ``state`` would pass a healthy/failing pair
 picked carelessly and fail all three of these.
 """
 
-from odoo.addons.turnstone_integration.models.turnstone_client import TurnstoneError
 from odoo.tests import TransactionCase, new_test_user, tagged
 
 from .common import MOCK_BASE_URL, TurnstoneTransactionCase
@@ -98,13 +97,13 @@ class ConnectionHealthFixture(TurnstoneTransactionCase):
 
     def setUp(self):
         super().setUp()
-        # `action_test_connection()` writes `status`/`status_ok` FIRST and then
-        # re-raises for the failing one (so the button still shows the error).
-        # The expected raise is therefore caught here, and the stored row — not
-        # the exception — is what every case below reads.
+        # `action_test_connection()` stores `status`/`status_ok` and reports a
+        # failure as a danger notification rather than raising (a raise would
+        # roll the stored verdict back). The stored row is what every case
+        # below reads.
         self.connection.action_test_connection()
-        with self.assertRaises(TurnstoneError):
-            self.failing.action_test_connection()
+        failed = self.failing.action_test_connection()
+        self.assertEqual(failed["params"]["type"], "danger")
         # Sanity on the fixture itself: if these two ever came back the same,
         # every case in this file would pass while proving nothing.
         self.assertNotEqual(self.connection.status_ok, self.failing.status_ok,

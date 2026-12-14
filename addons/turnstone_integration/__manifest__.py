@@ -28,7 +28,7 @@ controllers, which call Turnstone server-side.
     "author": "InfraManiacs",
     "website": "https://github.com/InfraManiacs/odoo_turnstone_integration",
     "category": "Productivity/Agents",
-    "version": "19.0.1.2.0",
+    "version": "19.0.1.2.1",
     "license": "LGPL-3",
     "depends": ["base", "web", "mail"],
     "data": [

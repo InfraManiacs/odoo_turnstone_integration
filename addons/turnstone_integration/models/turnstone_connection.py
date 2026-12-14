@@ -28,6 +28,29 @@ class TurnstoneConnection(models.Model):
         help="Turnstone API token. Readable only by Turnstone Administrators, and never "
              "sent to the browser — the server calls Turnstone on the user's behalf.",
     )
+    # The form never shows `api_token` itself. A password-masked input that is
+    # pre-filled with the stored token makes replacing it a trap: clicking in
+    # puts the caret after the hidden old value, a paste is appended to it, and
+    # the row is saved as old+new — which Turnstone rejects, with nothing on
+    # screen to say why. It also sends the token to the browser, which the help
+    # above promises never happens. So the form shows which token is set
+    # (`api_token_hint`) and takes a replacement in an always-empty field
+    # (`api_token_new`) that is written through to `api_token` on save.
+    api_token_hint = fields.Char(
+        string="Current Token",
+        compute="_compute_api_token_hint",
+        groups="turnstone_integration.group_turnstone_manager",
+        help="The first characters of the stored token — the same prefix Turnstone "
+             "lists for it under the user's API tokens.",
+    )
+    api_token_new = fields.Char(
+        string="Replace Token",
+        compute="_compute_api_token_new",
+        inverse="_inverse_api_token_new",
+        groups="turnstone_integration.group_turnstone_manager",
+        help="Paste a new Turnstone API token to replace the current one. Leave "
+             "empty to keep it.",
+    )
 
     company_id = fields.Many2one(
         "res.company", default=lambda self: self.env.company, required=True
@@ -78,6 +101,36 @@ class TurnstoneConnection(models.Model):
         "unique(base_url, company_id)",
         "A connection to that Turnstone URL already exists for this company.",
     )
+
+    @api.depends("api_token")
+    def _compute_api_token_hint(self):
+        for rec in self:
+            token = rec.api_token or ""
+            rec.api_token_hint = (
+                _("%s… (set)") % token[:8] if len(token) > 12 else
+                _("Set") if token else _("Not set")
+            )
+
+    def _compute_api_token_new(self):
+        for rec in self:
+            rec.api_token_new = False
+
+    def _inverse_api_token_new(self):
+        for rec in self:
+            token = (rec.api_token_new or "").strip()
+            if token:
+                rec.api_token = token
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        # `api_token` is required, and an inverse runs only after the INSERT, so
+        # a row made from the form (which sends `api_token_new`) would fail the
+        # NOT NULL before the inverse could fill it. Move it across first.
+        for vals in vals_list:
+            token = (vals.pop("api_token_new", None) or "").strip()
+            if token:
+                vals["api_token"] = token
+        return super().create(vals_list)
 
     @api.depends("default_skill_id.name", "default_persona_id.name")
     def _compute_default_names(self):
@@ -237,8 +290,11 @@ class TurnstoneConnection(models.Model):
             health = client.health()
             who = client.whoami()
         except UserError as exc:
+            # Reported, not raised. Raising rolls back the request's transaction,
+            # and this write with it, so the row went on showing the previous
+            # verdict — "OK — connected" over a token that had since expired.
             self.sudo().write({"status": str(exc), "status_ok": False})
-            raise
+            return self._check_notification("danger", _("Turnstone check failed"), str(exc))
         perms = (who.get("permissions") or "").split(",")
         self.sudo().write({
             "status": _("OK — connected as %(user)s, %(perms)s permissions, Turnstone %(ver)s")
@@ -255,14 +311,19 @@ class TurnstoneConnection(models.Model):
             self.action_sync_catalog()
         except UserError:
             pass
+        return self._check_notification("success", _("Turnstone reachable"), self.sudo().status)
+
+    def _check_notification(self, kind, title, message):
+        """A toast for a connection check, then reload so the stored status shows."""
         return {
             "type": "ir.actions.client",
             "tag": "display_notification",
             "params": {
-                "type": "success",
-                "title": _("Turnstone reachable"),
-                "message": self.sudo().status,
-                "sticky": False,
+                "type": kind,
+                "title": title,
+                "message": message,
+                "sticky": kind == "danger",
+                "next": {"type": "ir.actions.client", "tag": "soft_reload"},
             },
         }
 
