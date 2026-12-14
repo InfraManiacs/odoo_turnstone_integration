@@ -25,6 +25,13 @@ class ResConfigSettings(models.TransientModel):
              "rule points at is refused when this is saved, because the failure "
              "would otherwise only show up as a run failing unattended.",
     )
+    turnstone_default_automation_user_id = fields.Many2one(
+        "res.users",
+        string="Default Automation User",
+        config_parameter="turnstone_integration.automation_user_id",
+        help="Second settings entry for the same storage key. This field is "
+             "validated on save and refuses an inactive or missing user.",
+    )
     turnstone_poll_interval = fields.Integer(
         string="Refresh Interval (ms)",
         default=2000,
@@ -116,6 +123,14 @@ class ResConfigSettings(models.TransientModel):
                     "reason": exc,
                 }) from exc
         return True
+
+    @api.constrains("turnstone_default_automation_user_id")
+    def _check_turnstone_default_automation_user(self):
+        candidate = self.turnstone_default_automation_user_id
+        if not candidate:
+            raise UserError(_("Pick a user for the default automation user."))
+        if not candidate.active:
+            raise UserError(_("The default automation user must be active."))
 
     def action_open_turnstone_connections(self):
         return {
